@@ -1,0 +1,191 @@
+"""
+Kryex Cloud — Phase 1 service.
+
+Endpoints (see docs/KRYEX-CLOUD-ARCHITECTURE.md in the extension repo):
+    GET  /health                    → liveness + db check
+    POST /license/exchange          → Supabase access token → Kryex license JWT
+    POST /coupons/redeem            → coupon code (+ session) → entitlement + fresh license
+    GET  /license/public-key        → the RS256 public key (PEM) clients pin
+
+Identity is OWNED by Supabase Auth. This service never sees passwords —
+it verifies the caller's Supabase access token against GoTrue, then issues
+Kryex's own RS256 license with tier/quota claims. Licensing is the product;
+identity is plumbing.
+"""
+import os
+import secrets
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+
+import jwt
+import pg8000.native
+import requests
+from dotenv import load_dotenv
+from fastapi import Depends, FastAPI, HTTPException, Header
+from pydantic import BaseModel
+
+load_dotenv()
+
+SUPABASE_URL   = os.environ["SUPABASE_URL"].rstrip("/")
+ANON_KEY       = os.environ["SUPABASE_ANON_KEY"]
+DATABASE_URL   = os.environ["DATABASE_URL"]
+PRIV_KEY_PEM   = open(os.environ.get("JWT_PRIVATE_KEY_PATH", "keys/jwt_private.pem")).read()
+PUB_KEY_PEM    = open(os.environ.get("JWT_PUBLIC_KEY_PATH", "keys/jwt_public.pem")).read()
+
+LICENSE_TTL_HOURS = 24          # extension refreshes daily; 72 h offline grace is client-side
+DEFAULT_TIER      = "free"
+
+# Entitlement templates a coupon can grant. Deliberately data, not code.
+ENTITLEMENT_TEMPLATES = {
+    "pro_1yr_free": {"tier": "pro", "days": 365},
+    "pro_90d":      {"tier": "pro", "days": 90},
+}
+
+QUOTA_CLASSES = {  # tokens/day at the gateway
+    "free": 100_000,
+    "pro": 1_000_000,
+    "enterprise": 0,   # enterprise never uses the hosted gateway
+}
+
+app = FastAPI(title="Kryex Cloud", version="0.1.0")
+
+
+# ── DB ────────────────────────────────────────────────────────────────────────
+def _parse_db_url(url: str) -> dict:
+    # postgresql://user:pass@host:port/db  (password never contains '/' here;
+    # if it ever does, switch to urllib.parse with quoting)
+    rest = url.split("://", 1)[1]
+    creds, hostpart = rest.rsplit("@", 1)
+    user, password = creds.split(":", 1)
+    hostport, db = hostpart.split("/", 1)
+    host, port = hostport.split(":", 1)
+    return dict(user=user, password=password, host=host, port=int(port), database=db)
+
+_DB = _parse_db_url(DATABASE_URL)
+
+@contextmanager
+def db():
+    con = pg8000.native.Connection(
+        _DB["user"], host=_DB["host"], port=_DB["port"],
+        database=_DB["database"], password=_DB["password"],
+        timeout=15, ssl_context=True)
+    try:
+        yield con
+    finally:
+        con.close()
+
+
+# ── Identity: verify a Supabase access token, upsert profile ─────────────────
+def verify_supabase_user(authorization: str = Header(...)) -> dict:
+    """FastAPI dependency: Authorization: Bearer <supabase access token>."""
+    if not authorization.startswith("Bearer "):
+        raise HTTPException(401, "Bearer token required")
+    token = authorization[7:]
+    r = requests.get(
+        f"{SUPABASE_URL}/auth/v1/user",
+        headers={"apikey": ANON_KEY, "Authorization": f"Bearer {token}"},
+        timeout=10,
+    )
+    if r.status_code != 200:
+        raise HTTPException(401, "Invalid or expired session")
+    u = r.json()
+    user_id, email = u["id"], u.get("email") or ""
+    with db() as con:
+        con.run(
+            """insert into kryex.profiles(user_id, email) values (:uid, :email)
+               on conflict (user_id) do update set email = excluded.email""",
+            uid=user_id, email=email)
+        status = con.run(
+            "select status from kryex.profiles where user_id = :uid", uid=user_id)[0][0]
+    if status != "active":
+        raise HTTPException(403, "Account suspended")
+    return {"user_id": user_id, "email": email}
+
+
+# ── Licensing ─────────────────────────────────────────────────────────────────
+def current_tier(con, user_id: str) -> str:
+    rows = con.run(
+        """select tier from kryex.entitlements
+           where user_id = :uid
+             and starts_at <= now()
+             and (ends_at is null or ends_at > now())
+           order by case tier when 'enterprise' then 3 when 'pro' then 2 else 1 end desc
+           limit 1""",
+        uid=user_id)
+    return rows[0][0] if rows else DEFAULT_TIER
+
+def issue_license(user_id: str, email: str, tier: str) -> str:
+    now = datetime.now(timezone.utc)
+    return jwt.encode(
+        {
+            "iss": "kryex-cloud",
+            "sub": user_id,
+            "email": email,
+            "tier": tier,
+            "quota_class": QUOTA_CLASSES.get(tier, 0),
+            "iat": now,
+            "exp": now + timedelta(hours=LICENSE_TTL_HOURS),
+        },
+        PRIV_KEY_PEM, algorithm="RS256")
+
+
+# ── Endpoints ────────────────────────────────────────────────────────────────
+@app.get("/health")
+def health():
+    with db() as con:
+        n = con.run("select count(*) from kryex.profiles")[0][0]
+    return {"ok": True, "service": "kryex-cloud", "profiles": n}
+
+
+@app.get("/license/public-key")
+def public_key():
+    return {"alg": "RS256", "pem": PUB_KEY_PEM}
+
+
+@app.post("/license/exchange")
+def license_exchange(user: dict = Depends(verify_supabase_user)):
+    with db() as con:
+        tier = current_tier(con, user["user_id"])
+    return {
+        "license": issue_license(user["user_id"], user["email"], tier),
+        "tier": tier,
+        "expires_in_hours": LICENSE_TTL_HOURS,
+    }
+
+
+class RedeemBody(BaseModel):
+    code: str
+
+
+@app.post("/coupons/redeem")
+def redeem(body: RedeemBody, user: dict = Depends(verify_supabase_user)):
+    code = body.code.strip().upper()
+    with db() as con:
+        rows = con.run(
+            "select entitlement_template, redeemed_by from kryex.coupons where code = :c",
+            c=code)
+        if not rows:
+            raise HTTPException(404, "Unknown coupon code")
+        template_name, redeemed_by = rows[0]
+        if redeemed_by is not None:
+            raise HTTPException(409, "Coupon already redeemed")
+        template = ENTITLEMENT_TEMPLATES.get(template_name)
+        if not template:
+            raise HTTPException(500, f"Coupon has unknown template '{template_name}'")
+        # Atomic claim: only succeeds if still unredeemed (race-safe).
+        claimed = con.run(
+            """update kryex.coupons set redeemed_by = :uid, redeemed_at = now()
+               where code = :c and redeemed_by is null returning code""",
+            uid=user["user_id"], c=code)
+        if not claimed:
+            raise HTTPException(409, "Coupon already redeemed")
+        con.run(
+            """insert into kryex.entitlements(user_id, tier, source, ends_at)
+               values (:uid, :tier, 'coupon', now() + make_interval(days => :days))""",
+            uid=user["user_id"], tier=template["tier"], days=template["days"])
+        tier = current_tier(con, user["user_id"])
+    return {
+        "redeemed": code,
+        "tier": tier,
+        "license": issue_license(user["user_id"], user["email"], tier),
+    }
