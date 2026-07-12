@@ -24,7 +24,9 @@ from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, HTTPException, Header
 from pydantic import BaseModel
 
-load_dotenv()
+# Explicit path: find_dotenv() frame-walks and breaks under embedded/stdin
+# interpreters (Python 3.14 asserts). Root = one level above app/.
+load_dotenv(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env"))
 
 SUPABASE_URL   = os.environ["SUPABASE_URL"].rstrip("/")
 ANON_KEY       = os.environ["SUPABASE_ANON_KEY"]
