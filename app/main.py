@@ -51,6 +51,8 @@ QUOTA_CLASSES = {  # tokens/day at the gateway
 
 app = FastAPI(title="Kryex Cloud", version="0.1.0")
 
+# Routers are attached at the bottom of this module (they import from here).
+
 
 # ── DB ────────────────────────────────────────────────────────────────────────
 def _parse_db_url(url: str) -> dict:
@@ -191,3 +193,20 @@ def redeem(body: RedeemBody, user: dict = Depends(verify_supabase_user)):
         "tier": tier,
         "license": issue_license(user["user_id"], user["email"], tier),
     }
+
+
+# ── Sub-routers (import late: they import db/keys from this module) ──────────
+from . import gateway as _gateway          # noqa: E402
+from . import admin_api as _admin          # noqa: E402
+from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
+
+app.include_router(_gateway.router)
+app.include_router(_admin.router)
+
+# CORS: the admin panel (Vercel) calls /admin/* from the browser.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],            # tightened to the Vercel domain at deploy
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
