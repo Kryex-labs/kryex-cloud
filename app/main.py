@@ -31,8 +31,18 @@ load_dotenv(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file_
 SUPABASE_URL   = os.environ["SUPABASE_URL"].rstrip("/")
 ANON_KEY       = os.environ["SUPABASE_ANON_KEY"]
 DATABASE_URL   = os.environ["DATABASE_URL"]
-PRIV_KEY_PEM   = open(os.environ.get("JWT_PRIVATE_KEY_PATH", "keys/jwt_private.pem")).read()
-PUB_KEY_PEM    = open(os.environ.get("JWT_PUBLIC_KEY_PATH", "keys/jwt_public.pem")).read()
+
+def _load_pem(env_name: str, path_name: str, default_path: str) -> str:
+    # Railway-friendly: allow pasting PEM contents directly into env vars.
+    pem = os.environ.get(env_name, "").strip()
+    if pem:
+        return pem
+    path = os.environ.get(path_name, default_path)
+    with open(path) as f:
+        return f.read()
+
+PRIV_KEY_PEM   = _load_pem("JWT_PRIVATE_KEY_PEM", "JWT_PRIVATE_KEY_PATH", "keys/jwt_private.pem")
+PUB_KEY_PEM    = _load_pem("JWT_PUBLIC_KEY_PEM", "JWT_PUBLIC_KEY_PATH", "keys/jwt_public.pem")
 
 LICENSE_TTL_HOURS = 24          # extension refreshes daily; 72 h offline grace is client-side
 DEFAULT_TIER      = "free"

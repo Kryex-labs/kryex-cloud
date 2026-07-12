@@ -1,0 +1,51 @@
+# Oracle Free Tier Deploy
+
+This backend is a normal FastAPI app, so the simplest Oracle setup is a small Ubuntu VM on Oracle Cloud Free Tier.
+
+## What you need
+
+- Oracle Cloud Free Tier account
+- Ubuntu VM
+- Python 3.11+ and `pip`
+- Your existing Supabase and database credentials
+- `keys/jwt_private.pem` and `keys/jwt_public.pem`
+
+## Install
+
+```bash
+sudo apt update
+sudo apt install -y python3 python3-venv python3-pip git
+
+git clone https://github.com/Kryex-labs/kryex-cloud.git
+cd kryex-cloud
+
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+```
+
+## Configure
+
+Create `.env` in the repo root with at least:
+
+```env
+SUPABASE_URL=...
+SUPABASE_ANON_KEY=...
+DATABASE_URL=postgresql://...
+ADMIN_TOKEN=...
+JWT_PRIVATE_KEY_PATH=keys/jwt_private.pem
+JWT_PUBLIC_KEY_PATH=keys/jwt_public.pem
+```
+
+Make sure `keys/jwt_private.pem` and `keys/jwt_public.pem` exist on the VM.
+
+## Run
+
+```bash
+source .venv/bin/activate
+uvicorn app.main:app --host 0.0.0.0 --port 8000
+```
+
+## Production note
+
+For a real deployment, put `uvicorn` behind `systemd` and a reverse proxy like Nginx, or use an Oracle load balancer later if needed.
