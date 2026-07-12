@@ -7,21 +7,24 @@ Why these exist:
     Supabase's default (a bare localhost:3000) — this module gives it a real,
     branded, KryexLabs-styled destination: GET /auth/verified.
   • OAuth (Google/Microsoft) with a desktop app can't receive a browser
-    redirect directly — VS isn't a web server. This module implements the
-    standard desktop-OAuth loopback pattern (same shape as gcloud/gh/VS Code):
-        1. extension opens a local loopback listener on 127.0.0.1:<port>
-        2. system browser -> GET /auth/oauth/start (this service)
-        3. -> redirects to Supabase's OAuth authorize endpoint
-        4. -> provider consent -> Supabase redirects back to
+    redirect directly — VS isn't a web server, and running a local listener
+    just to catch one redirect is unnecessary here since the extension
+    backend can poll instead. Flow (no listener, no port, reuses the
+    extension's existing "open URL in system browser" plumbing verbatim):
+        1. extension backend -> POST /auth/oauth/init {provider}
+           -> {authorize_url, state}  (state generated + stored here)
+        2. extension opens `authorize_url` in the SYSTEM browser (same
+           mechanism it already uses for any external link)
+        3. -> provider consent -> Supabase redirects back to
            GET /auth/oauth/callback with the session in the URL FRAGMENT
            (implicit flow — fragments never reach a server, so this route
            is a tiny page whose JS reads location.hash and POSTs it here)
-        5. POST /auth/oauth/complete stores the session server-side keyed by
-           a short-lived, single-use `state` and hands the browser back to
-           the extension's loopback listener
-        6. the extension's local backend calls GET /auth/oauth/poll once to
-           collect the session (deleted immediately after), then proceeds
-           exactly like the password flow (license exchange, model sync)
+        4. POST /auth/oauth/complete stores the session server-side keyed by
+           the single-use `state`, then sends the browser to /auth/verified
+        5. meanwhile the extension backend polls GET /auth/oauth/poll every
+           few seconds; the moment tokens appear it collects them (deleted
+           immediately after — single use) and proceeds exactly like the
+           password flow (license exchange, model sync)
   • `_oauth_store` is an in-memory dict — correct for a single pilot
     instance; the TODO at the bottom is the multi-instance fix (Redis),
     matching the existing note on quota_counters for the same reason.
@@ -31,8 +34,9 @@ import os
 import secrets
 import time
 
-from fastapi import APIRouter, Query, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
+from pydantic import BaseModel
 
 from .main import SUPABASE_URL, ANON_KEY
 
@@ -52,9 +56,9 @@ def _provider_enabled(key: str) -> bool:
     return os.environ.get(f"OAUTH_{key.upper()}_ENABLED", "false").lower() == "true"
 
 
-# state -> {"port": int, "created": ts} while waiting for the browser,
-# then -> {"tokens": {...}, "created": ts} once /complete lands, until
-# /poll consumes it once. TTL keeps this from growing unbounded.
+# state -> {"created": ts} while waiting for the browser, then
+# -> {"tokens": {...}, "created": ts} once /complete lands, until /poll
+# consumes it once. TTL keeps this from growing unbounded.
 _oauth_store: dict[str, dict] = {}
 _OAUTH_TTL = 600  # 10 minutes — plenty for a consent screen, small enough to bound memory
 
@@ -148,19 +152,21 @@ def auth_providers():
                           for k, v in _PROVIDERS.items()]}
 
 
-@router.get("/auth/oauth/start")
-def oauth_start(provider: str, port: int):
+class OAuthInitBody(BaseModel):
+    provider: str
+
+
+@router.post("/auth/oauth/init")
+def oauth_init(body: OAuthInitBody):
     _gc_oauth_store()
+    provider = body.provider
     if provider not in _PROVIDERS:
-        return RedirectResponse(f"{KRYEX_CLOUD_URL}/auth/error?reason=Unknown+provider")
+        raise HTTPException(422, "Unknown provider")
     if not _provider_enabled(provider):
-        return RedirectResponse(
-            f"{KRYEX_CLOUD_URL}/auth/error?reason={provider.title()}+sign-in+isn't+enabled+yet")
-    if not (1024 <= port <= 65535):
-        return RedirectResponse(f"{KRYEX_CLOUD_URL}/auth/error?reason=Invalid+callback+port")
+        raise HTTPException(409, f"{_PROVIDERS[provider]['label']} sign-in isn't enabled yet")
 
     state = secrets.token_urlsafe(24)
-    _oauth_store[state] = {"port": port, "created": time.time()}
+    _oauth_store[state] = {"created": time.time()}
     # Kryex's own `state` rides inside `redirect_to` as a query param —
     # Supabase preserves redirect_to verbatim, so it comes back on the
     # callback URL even though the session itself lands in the fragment.
@@ -169,7 +175,7 @@ def oauth_start(provider: str, port: int):
         f"?provider={_PROVIDERS[provider]['supabase']}"
         f"&redirect_to={KRYEX_CLOUD_URL}/auth/oauth/callback%3Fstate={state}"
     )
-    return RedirectResponse(authorize_url)
+    return {"ok": True, "authorize_url": authorize_url, "state": state}
 
 
 @router.get("/auth/oauth/callback", response_class=HTMLResponse)
@@ -218,7 +224,7 @@ async def oauth_complete(request: Request):
     body = await request.json()
     state = body.get("state", "")
     entry = _oauth_store.get(state)
-    if not entry or "port" not in entry:
+    if not entry:
         return {"ok": False, "error": "Sign-in session expired — try again"}
     entry["tokens"] = {
         "access_token": body.get("access_token", ""),
