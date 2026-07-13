@@ -11,7 +11,7 @@ from datetime import date, timedelta
 from fastapi import APIRouter, Depends, HTTPException, Header
 from pydantic import BaseModel
 
-from .main import db, current_tier
+from .main import db, current_tier, QUOTA_CLASSES
 
 router = APIRouter(prefix="/admin")
 
@@ -189,6 +189,137 @@ def usage_summary(days: int = 14):
             "recent": [{"ts": r[0], "email": r[1], "model": r[2], "tokens_in": r[3],
                         "tokens_out": r[4], "duration_ms": r[5], "status": r[6]}
                        for r in recent]}
+
+
+# ── Tier / entitlements ──────────────────────────────────────────────────────
+class EntitlementBody(BaseModel):
+    user_id: str
+    tier: str                  # free | pro | enterprise
+    days: int | None = None    # None = no expiry
+
+
+@router.post("/entitlements/set", dependencies=[Depends(admin_auth)])
+def set_entitlement(body: EntitlementBody):
+    if body.tier not in QUOTA_CLASSES:
+        raise HTTPException(422, f"tier must be one of {list(QUOTA_CLASSES)}")
+    if body.days is not None and body.days < 1:
+        raise HTTPException(422, "days must be >= 1")
+    with db() as con:
+        exists = con.run("select 1 from kryex.profiles where user_id=:u", u=body.user_id)
+        if not exists:
+            raise HTTPException(404, "user not found")
+        if body.days:
+            con.run("""insert into kryex.entitlements(user_id, tier, source, ends_at)
+                       values (:u, :t, 'manual', now() + make_interval(days => :d))""",
+                    u=body.user_id, t=body.tier, d=body.days)
+        else:
+            con.run("""insert into kryex.entitlements(user_id, tier, source, ends_at)
+                       values (:u, :t, 'manual', null)""",
+                    u=body.user_id, t=body.tier)
+        tier = current_tier(con, body.user_id)
+    return {"ok": True, "tier": tier}
+
+
+# ── Per-user daily quota (tier-based, global) ────────────────────────────────
+class UserIdBody(BaseModel):
+    user_id: str
+
+
+@router.post("/quota/reset-today", dependencies=[Depends(admin_auth)])
+def reset_today(body: UserIdBody):
+    """Zero out today's global tier-quota counter — an immediate one-time
+    unblock, independent of any per-model override below."""
+    with db() as con:
+        con.run("""insert into kryex.quota_counters(user_id, day, tokens_used)
+                   values (:u, current_date, 0)
+                   on conflict (user_id, day) do update set tokens_used = 0""",
+                u=body.user_id)
+    return {"ok": True}
+
+
+# ── Per-user, per-model quota overrides ──────────────────────────────────────
+@router.get("/users/{user_id}/quota", dependencies=[Depends(admin_auth)])
+def user_quota(user_id: str):
+    with db() as con:
+        exists = con.run("select 1 from kryex.profiles where user_id=:u", u=user_id)
+        if not exists:
+            raise HTTPException(404, "user not found")
+        tier = current_tier(con, user_id)
+        global_used = con.run(
+            "select coalesce(tokens_used,0) from kryex.quota_counters "
+            "where user_id=:u and day=current_date", u=user_id)
+        overrides = con.run(
+            """select model_key, limit_tokens, reset_hours, window_start::text,
+                      tokens_used, updated_at::text
+                 from kryex.user_model_quota where user_id=:u order by model_key""",
+            u=user_id)
+    return {
+        "tier": tier,
+        "tier_quota": QUOTA_CLASSES.get(tier, 0),
+        "tokens_today": global_used[0][0] if global_used else 0,
+        "overrides": [{"model_key": r[0], "limit_tokens": r[1], "reset_hours": r[2],
+                       "window_start": r[3], "tokens_used": r[4], "updated_at": r[5]}
+                      for r in overrides],
+    }
+
+
+class QuotaOverrideBody(BaseModel):
+    user_id: str
+    model_key: str
+    limit_tokens: int          # 0 = unlimited
+    reset_hours: int = 24
+
+
+@router.post("/quota/override", dependencies=[Depends(admin_auth)])
+def set_quota_override(body: QuotaOverrideBody):
+    if body.limit_tokens < 0:
+        raise HTTPException(422, "limit_tokens must be >= 0")
+    if body.reset_hours < 1:
+        raise HTTPException(422, "reset_hours must be >= 1")
+    with db() as con:
+        if not con.run("select 1 from kryex.profiles where user_id=:u", u=body.user_id):
+            raise HTTPException(404, "user not found")
+        if not con.run("select 1 from kryex.gateway_models where key=:k", k=body.model_key):
+            raise HTTPException(404, f"Unknown model '{body.model_key}'")
+        # Setting/extending a limit is meant to unblock the user right away —
+        # start a fresh window rather than carrying over old usage.
+        con.run("""insert into kryex.user_model_quota
+                     (user_id, model_key, limit_tokens, reset_hours, window_start,
+                      tokens_used, updated_by)
+                   values (:u,:m,:lt,:rh,now(),0,'admin')
+                   on conflict (user_id, model_key) do update set
+                     limit_tokens=:lt, reset_hours=:rh, window_start=now(),
+                     tokens_used=0, updated_at=now(), updated_by='admin'""",
+                u=body.user_id, m=body.model_key, lt=body.limit_tokens, rh=body.reset_hours)
+    return {"ok": True}
+
+
+class QuotaModelBody(BaseModel):
+    user_id: str
+    model_key: str
+
+
+@router.post("/quota/override/clear", dependencies=[Depends(admin_auth)])
+def clear_quota_override(body: QuotaModelBody):
+    """Remove the override entirely — the user reverts to the tier-based
+    global daily quota for this model, same as before it was ever set."""
+    with db() as con:
+        con.run("delete from kryex.user_model_quota where user_id=:u and model_key=:m",
+                u=body.user_id, m=body.model_key)
+    return {"ok": True}
+
+
+@router.post("/quota/override/reset", dependencies=[Depends(admin_auth)])
+def reset_quota_override(body: QuotaModelBody):
+    """Reset the usage window now without changing the configured limit/interval."""
+    with db() as con:
+        n = con.run("""update kryex.user_model_quota
+                          set tokens_used=0, window_start=now(), updated_at=now()
+                        where user_id=:u and model_key=:m returning user_id""",
+                    u=body.user_id, m=body.model_key)
+    if not n:
+        raise HTTPException(404, "No override exists for this user/model")
+    return {"ok": True}
 
 
 @router.get("/coupons", dependencies=[Depends(admin_auth)])

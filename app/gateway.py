@@ -12,7 +12,7 @@ Anthropic-style upstreams) → record usage + bump quota counter.
 """
 import json
 import time
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import jwt
 import requests
@@ -85,12 +85,33 @@ async def chat_completions(request: Request, user: dict = Depends(license_user))
         if not rows:
             raise HTTPException(404, f"Model '{model_key}' not available on your plan")
         _, _, kind, base_url, upstream_model, api_key, api_version = rows[0]
-        used = con.run(
-            "select coalesce(tokens_used,0) from kryex.quota_counters "
-            "where user_id=:uid and day=:d", uid=user_id, d=date.today())
-        used = used[0][0] if used else 0
-        if quota and used >= quota:
-            raise HTTPException(429, "Daily token quota exhausted. Resets at midnight UTC.")
+
+        # Admin-set per-user-per-model override takes precedence over the
+        # tier-based global daily quota for this model when present. Checked
+        # live (not from the JWT) so an admin change takes effect immediately,
+        # same reasoning as the live suspension check in license_user().
+        override = con.run(
+            """select limit_tokens, reset_hours, window_start, tokens_used
+                 from kryex.user_model_quota
+                where user_id=:uid and model_key=:mk""",
+            uid=user_id, mk=model_key)
+        if override:
+            limit_tokens, reset_hours, window_start, used_in_window = override[0]
+            now = datetime.now(timezone.utc)
+            window_expired = (now - window_start) >= timedelta(hours=reset_hours)
+            used = 0 if window_expired else used_in_window
+            if limit_tokens and used >= limit_tokens:
+                reset_at = (now if window_expired else window_start) + timedelta(hours=reset_hours)
+                raise HTTPException(
+                    429, f"Model quota exhausted for {model_key}. "
+                         f"Resets at {reset_at.strftime('%Y-%m-%d %H:%M UTC')}.")
+        else:
+            used = con.run(
+                "select coalesce(tokens_used,0) from kryex.quota_counters "
+                "where user_id=:uid and day=:d", uid=user_id, d=date.today())
+            used = used[0][0] if used else 0
+            if quota and used >= quota:
+                raise HTTPException(429, "Daily token quota exhausted. Resets at midnight UTC.")
 
     t0 = time.time()
     if kind == "anthropic":
@@ -114,6 +135,17 @@ def _record(user_id, model_key, tin, tout, t0, status="ok"):
                        on conflict (user_id, day)
                        do update set tokens_used = kryex.quota_counters.tokens_used + :t""",
                     u=user_id, d=date.today(), t=tin+tout)
+            # No-op (0 rows) unless an admin previously created an override
+            # row for this (user, model) — default users are never touched.
+            con.run("""update kryex.user_model_quota
+                          set tokens_used = case
+                                when now() - window_start >= make_interval(hours => reset_hours)
+                                then :t else tokens_used + :t end,
+                              window_start = case
+                                when now() - window_start >= make_interval(hours => reset_hours)
+                                then now() else window_start end
+                        where user_id=:u and model_key=:m""",
+                    u=user_id, m=model_key, t=tin+tout)
     except Exception:
         pass   # accounting must never break a completion
 
