@@ -175,6 +175,20 @@ class RedeemBody(BaseModel):
 def redeem(body: RedeemBody, user: dict = Depends(verify_supabase_user)):
     code = body.code.strip().upper()
     with db() as con:
+        # One coupon per account, period — without this, a single person
+        # just redeems every code they can get their hands on from the
+        # same account instead of "sharing" one, which defeats the entire
+        # point of a per-person allowance. (Someone determined to create
+        # throwaway accounts can still work around this — that needs real
+        # identity verification, out of scope here — but this closes the
+        # trivial "same account, N different codes" loophole completely.)
+        prior = con.run(
+            "select code from kryex.coupons where redeemed_by = :uid limit 1",
+            uid=user["user_id"])
+        if prior:
+            raise HTTPException(
+                409, f"This account already redeemed a coupon ({prior[0][0]}) — "
+                     "one coupon per account.")
         rows = con.run(
             "select entitlement_template, redeemed_by from kryex.coupons where code = :c",
             c=code)
@@ -186,13 +200,17 @@ def redeem(body: RedeemBody, user: dict = Depends(verify_supabase_user)):
         template = ENTITLEMENT_TEMPLATES.get(template_name)
         if not template:
             raise HTTPException(500, f"Coupon has unknown template '{template_name}'")
-        # Atomic claim: only succeeds if still unredeemed (race-safe).
+        # Atomic claim: only succeeds if still unredeemed AND this account
+        # hasn't claimed one in the meantime (closes the race between the
+        # check above and this write, e.g. two tabs submitting at once).
         claimed = con.run(
             """update kryex.coupons set redeemed_by = :uid, redeemed_at = now()
-               where code = :c and redeemed_by is null returning code""",
+               where code = :c and redeemed_by is null
+                 and not exists (select 1 from kryex.coupons where redeemed_by = :uid)
+               returning code""",
             uid=user["user_id"], c=code)
         if not claimed:
-            raise HTTPException(409, "Coupon already redeemed")
+            raise HTTPException(409, "Coupon already redeemed, or this account already has one")
         con.run(
             """insert into kryex.entitlements(user_id, tier, source, ends_at)
                values (:uid, :tier, 'coupon', now() + make_interval(days => :days))""",
