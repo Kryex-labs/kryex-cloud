@@ -193,10 +193,15 @@ def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
         up["temperature"] = body["temperature"]
 
     url = base_url
-    headers = {"Content-Type": "application/json"}
+    # anthropic-version is part of the Messages API protocol itself, not
+    # something Azure's own api-version query param substitutes for —
+    # Azure-hosted Anthropic (the pilot pool) rejects requests without it
+    # exactly like the direct API does: "anthropic-version: header is
+    # required". Confirmed live in production (kryex/opus-4.5 failing
+    # 400 on every call before this fix).
+    headers = {"Content-Type": "application/json", "anthropic-version": "2023-06-01"}
     if "anthropic.com" in url:
         headers["x-api-key"] = api_key
-        headers["anthropic-version"] = "2023-06-01"
     else:                                # Azure-hosted Anthropic (the pilot pool)
         headers["Authorization"] = f"Bearer {api_key}"
         if api_version:
