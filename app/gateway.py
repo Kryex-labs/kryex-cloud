@@ -73,6 +73,35 @@ def list_models(user: dict = Depends(license_user)):
                       "display_name": r[1]} for r in rows]}
 
 
+@router.post("/v1/access-request")
+def request_access(body: dict, user: dict = Depends(license_user)):
+    """Extension calls this when a chat call hits a quota 429 and the user
+    clicks "Request more access". Idempotent — a second click while one
+    request is still pending is a no-op (enforced by the DB's partial
+    unique index), so the admin never sees duplicate notifications for the
+    same user+model."""
+    model_key = str(body.get("model_key") or "")
+    if not model_key:
+        raise HTTPException(422, "model_key required")
+    with db() as con:
+        if not con.run("select 1 from kryex.gateway_models where key=:k", k=model_key):
+            raise HTTPException(404, f"Unknown model '{model_key}'")
+        row = con.run(
+            """insert into kryex.access_requests(user_id, model_key)
+               values (:u, :m)
+               on conflict (user_id, model_key) where status = 'pending' do nothing
+               returning id""",
+            u=user["sub"], m=model_key)
+        if row:
+            return {"ok": True, "created": True}
+        existing = con.run(
+            """select status from kryex.access_requests
+                where user_id=:u and model_key=:m order by created_at desc limit 1""",
+            u=user["sub"], m=model_key)
+    return {"ok": True, "created": False,
+            "status": existing[0][0] if existing else "pending"}
+
+
 @router.post("/v1/chat/completions")
 async def chat_completions(request: Request, user: dict = Depends(license_user)):
     body = await request.json()

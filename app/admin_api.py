@@ -154,12 +154,23 @@ class GrantBody(BaseModel):
     model_key: str
 
 
+def _auto_resolve_requests(con, user_id: str, model_key: str):
+    """Granting access or extending a quota for (user, model) implicitly
+    answers any pending access request for that same pair — the admin
+    shouldn't have to separately dismiss it too."""
+    con.run("""update kryex.access_requests set status='granted', resolved_at=now(),
+                 resolved_by='admin'
+               where user_id=:u and model_key=:m and status='pending'""",
+            u=user_id, m=model_key)
+
+
 @router.post("/access/grant", dependencies=[Depends(admin_auth)])
 def grant(body: GrantBody):
     with db() as con:
         con.run("""insert into kryex.user_model_access(user_id, model_key)
                    values (:u,:m) on conflict do nothing""",
                 u=body.user_id, m=body.model_key)
+        _auto_resolve_requests(con, body.user_id, body.model_key)
     return {"ok": True}
 
 
@@ -291,6 +302,7 @@ def set_quota_override(body: QuotaOverrideBody):
                      limit_tokens=:lt, reset_hours=:rh, window_start=now(),
                      tokens_used=0, updated_at=now(), updated_by='admin'""",
                 u=body.user_id, m=body.model_key, lt=body.limit_tokens, rh=body.reset_hours)
+        _auto_resolve_requests(con, body.user_id, body.model_key)
     return {"ok": True}
 
 
@@ -319,6 +331,43 @@ def reset_quota_override(body: QuotaModelBody):
                     u=body.user_id, m=body.model_key)
     if not n:
         raise HTTPException(404, "No override exists for this user/model")
+    return {"ok": True}
+
+
+# ── Access requests (user asked admin for more, from the extension) ─────────
+@router.get("/access-requests", dependencies=[Depends(admin_auth)])
+def access_requests(status: str = "pending"):
+    with db() as con:
+        rows = con.run(
+            """select r.id, r.user_id::text, p.email, r.model_key, m.display_name,
+                      r.status, r.created_at::text, r.resolved_at::text
+                 from kryex.access_requests r
+                 join kryex.profiles p on p.user_id = r.user_id
+                 join kryex.gateway_models m on m.key = r.model_key
+                where r.status = :s
+                order by r.created_at desc""",
+            s=status)
+    return {"requests": [{
+        "id": r[0], "user_id": r[1], "email": r[2], "model_key": r[3],
+        "model_display_name": r[4], "status": r[5], "created_at": r[6],
+        "resolved_at": r[7],
+    } for r in rows]}
+
+
+class RequestIdBody(BaseModel):
+    id: int
+
+
+@router.post("/access-requests/dismiss", dependencies=[Depends(admin_auth)])
+def dismiss_access_request(body: RequestIdBody):
+    with db() as con:
+        n = con.run(
+            """update kryex.access_requests set status='dismissed', resolved_at=now(),
+                 resolved_by='admin'
+               where id=:i and status='pending' returning id""",
+            i=body.id)
+    if not n:
+        raise HTTPException(404, "No pending request with that id")
     return {"ok": True}
 
 
