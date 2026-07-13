@@ -129,6 +129,7 @@ async def chat_completions(request: Request, user: dict = Depends(license_user))
             now = datetime.now(timezone.utc)
             window_expired = (now - window_start) >= timedelta(hours=reset_hours)
             used = 0 if window_expired else used_in_window
+            quota_info = {"used": used, "limit": limit_tokens, "source": "override"}
             if limit_tokens and used >= limit_tokens:
                 reset_at = (now if window_expired else window_start) + timedelta(hours=reset_hours)
                 raise HTTPException(
@@ -139,15 +140,16 @@ async def chat_completions(request: Request, user: dict = Depends(license_user))
                 "select coalesce(tokens_used,0) from kryex.quota_counters "
                 "where user_id=:uid and day=:d", uid=user_id, d=date.today())
             used = used[0][0] if used else 0
+            quota_info = {"used": used, "limit": quota, "source": "tier"}
             if quota and used >= quota:
                 raise HTTPException(429, "Daily token quota exhausted. Resets at midnight UTC.")
 
     t0 = time.time()
     if kind == "anthropic":
         return _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
-                                user_id, model_key, t0)
+                                user_id, model_key, t0, quota_info)
     return _proxy_openai(body, base_url, upstream_model, api_key,
-                         user_id, model_key, t0)
+                         user_id, model_key, t0, quota_info)
 
 
 # ── Accounting ───────────────────────────────────────────────────────────────
@@ -184,7 +186,8 @@ def _est(txt) -> int:
 
 
 # ── OpenAI-compatible upstream: pure passthrough ─────────────────────────────
-def _proxy_openai(body, base_url, upstream_model, api_key, user_id, model_key, t0):
+def _proxy_openai(body, base_url, upstream_model, api_key, user_id, model_key, t0,
+                  quota_info=None):
     up_body = dict(body)
     up_body["model"] = upstream_model
     stream = bool(up_body.get("stream"))
@@ -207,10 +210,13 @@ def _proxy_openai(body, base_url, upstream_model, api_key, user_id, model_key, t
                 int(u.get("prompt_tokens") or _est(body.get("messages"))),
                 int(u.get("completion_tokens") or 0), t0)
         data["model"] = model_key         # clients see the Kryex id, not upstream
+        if quota_info:
+            data["kryex_quota"] = quota_info
         return data
 
     def pump():
         tin = tout = 0
+        done_seen = False
         try:
             for line in r.iter_lines(decode_unicode=False):
                 if not line:
@@ -225,7 +231,18 @@ def _proxy_openai(body, base_url, upstream_model, api_key, user_id, model_key, t
                         tout = int(u.get("completion_tokens") or tout)
                     except Exception:
                         pass
+                # Inject the pre-call quota snapshot right before [DONE] so
+                # the client (Kryex extension only — an extra unknown key is
+                # harmless to any spec-compliant OpenAI client) can show an
+                # "approaching your limit" warning without a second round
+                # trip. Must land BEFORE [DONE]: clients stop reading the
+                # instant they see it.
+                if quota_info and line.strip() == b"data: [DONE]":
+                    done_seen = True
+                    yield ("data: " + json.dumps({"kryex_quota": quota_info}) + "\n\n").encode()
                 yield line + b"\n"
+            if quota_info and not done_seen:
+                yield ("data: " + json.dumps({"kryex_quota": quota_info}) + "\n\n").encode()
         finally:
             if tin == 0:
                 tin = _est(body.get("messages"))
@@ -235,7 +252,7 @@ def _proxy_openai(body, base_url, upstream_model, api_key, user_id, model_key, t
 
 # ── Anthropic-style upstream: OpenAI <-> Messages translation ────────────────
 def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
-                     user_id, model_key, t0):
+                     user_id, model_key, t0, quota_info=None):
     msgs, system = [], []
     for m in body.get("messages") or []:
         role, content = m.get("role"), m.get("content")
@@ -288,12 +305,15 @@ def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
         u = data.get("usage") or {}
         tin, tout = int(u.get("input_tokens") or 0), int(u.get("output_tokens") or 0)
         _record(user_id, model_key, tin, tout, t0)
-        return {"id": rid, "object": "chat.completion", "created": created,
+        out = {"id": rid, "object": "chat.completion", "created": created,
                 "model": model_key,
                 "choices": [{"index": 0, "finish_reason": "stop",
                              "message": {"role": "assistant", "content": text}}],
                 "usage": {"prompt_tokens": tin, "completion_tokens": tout,
                           "total_tokens": tin + tout}}
+        if quota_info:
+            out["kryex_quota"] = quota_info
+        return out
 
     def chunk(delta, finish=None):
         return ("data: " + json.dumps(
@@ -324,6 +344,8 @@ def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
                 elif et == "message_delta":
                     tout = int((ev.get("usage") or {}).get("output_tokens") or tout)
             yield chunk({}, finish="stop")
+            if quota_info:
+                yield ("data: " + json.dumps({"kryex_quota": quota_info}) + "\n\n").encode()
             yield b"data: [DONE]\n\n"
         finally:
             _record(user_id, model_key, tin, tout, t0)
