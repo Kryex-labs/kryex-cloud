@@ -36,6 +36,17 @@ def license_user(authorization: str = Header(...)) -> dict:
         raise HTTPException(401, "License expired — sign in again")
     except Exception:
         raise HTTPException(401, "Invalid license")
+    # The JWT signature alone only proves the license WAS valid when issued
+    # (it's valid for LICENSE_TTL_HOURS = 24h) — it says nothing about
+    # whether the account has since been suspended. Suspending someone in
+    # the admin panel must take effect immediately, not up to 24h later, so
+    # every gateway call re-checks the LIVE profile status, same as
+    # verify_supabase_user already does for /license/exchange.
+    with db() as con:
+        status = con.run(
+            "select status from kryex.profiles where user_id = :uid", uid=claims["sub"])
+    if not status or status[0][0] != "active":
+        raise HTTPException(403, "Account suspended")
     return claims   # sub, email, tier, quota_class
 
 
