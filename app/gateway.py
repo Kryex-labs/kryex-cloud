@@ -250,17 +250,98 @@ def _proxy_openai(body, base_url, upstream_model, api_key, user_id, model_key, t
     return StreamingResponse(pump(), media_type="text/event-stream")
 
 
+# ── OpenAI <-> Anthropic tool-calling translation ─────────────────────────────
+# Kryex's wire format to the extension is always OpenAI-compatible, even for
+# Anthropic-backed models like kryex/opus-4.5 — _proxy_anthropic exists to
+# translate both directions live. Tool calling was never wired through here
+# at all (neither direction): the model never saw `tools`, so it could only
+# hallucinate prose describing what it WOULD do instead of actually calling
+# anything, and any tool_use block a client somehow ended up with had no
+# translation path back into OpenAI's tool_calls shape either. Confirmed live
+# against production before writing this fix — see the code review that
+# reproduced it with a real request.
+def _openai_tools_to_anthropic(tools):
+    out = []
+    for t in tools or []:
+        fn = t.get("function") or t
+        out.append({
+            "name": fn.get("name"),
+            "description": fn.get("description") or "",
+            "input_schema": fn.get("parameters") or {"type": "object", "properties": {}},
+        })
+    return out
+
+
+def _openai_tool_choice_to_anthropic(tool_choice):
+    if not tool_choice or tool_choice == "auto":
+        return None   # Anthropic defaults to auto — no need to set explicitly
+    if tool_choice == "required":
+        return {"type": "any"}
+    if tool_choice == "none":
+        return {"type": "none"}
+    if isinstance(tool_choice, dict):
+        fn = (tool_choice.get("function") or {}).get("name")
+        if fn:
+            return {"type": "tool", "name": fn}
+    return None
+
+
+def _openai_messages_to_anthropic(messages):
+    """Translate an OpenAI-format message list (system/user/assistant/tool,
+    assistant.tool_calls, tool.tool_call_id) into Anthropic's Messages format
+    (system string + user/assistant turns with tool_use/tool_result content
+    blocks). A `tool` message becomes a tool_result block folded into the
+    PRECEDING user turn if one is already open for that purpose (Anthropic
+    requires tool_results to ride along with — not as a separate turn from —
+    other user content), otherwise a new user turn is started."""
+    msgs, system = [], []
+    for m in messages or []:
+        role = m.get("role")
+        content = m.get("content")
+        if role == "system":
+            system.append(content if isinstance(content, str) else json.dumps(content))
+            continue
+        if role == "tool":
+            block = {
+                "type": "tool_result",
+                "tool_use_id": m.get("tool_call_id") or "",
+                "content": content if isinstance(content, str) else json.dumps(content),
+            }
+            if msgs and msgs[-1]["role"] == "user" and msgs[-1].get("_tool_result_turn"):
+                msgs[-1]["content"].append(block)
+            else:
+                msgs.append({"role": "user", "content": [block], "_tool_result_turn": True})
+            continue
+        if role == "assistant":
+            blocks = []
+            if content:
+                blocks.append({"type": "text", "text": content if isinstance(content, str) else json.dumps(content)})
+            for tc in m.get("tool_calls") or []:
+                fn = tc.get("function") or {}
+                try:
+                    args = json.loads(fn.get("arguments") or "{}")
+                except Exception:
+                    args = {}
+                blocks.append({
+                    "type": "tool_use",
+                    "id": tc.get("id") or "",
+                    "name": fn.get("name") or "",
+                    "input": args,
+                })
+            msgs.append({"role": "assistant", "content": blocks or [{"type": "text", "text": ""}]})
+            continue
+        # Plain user turn (text or already-block content, e.g. images).
+        msgs.append({"role": "user", "content": content})
+    # Strip the internal marker before handing off to the upstream call.
+    for m in msgs:
+        m.pop("_tool_result_turn", None)
+    return msgs, system
+
+
 # ── Anthropic-style upstream: OpenAI <-> Messages translation ────────────────
 def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
                      user_id, model_key, t0, quota_info=None):
-    msgs, system = [], []
-    for m in body.get("messages") or []:
-        role, content = m.get("role"), m.get("content")
-        if role == "system":
-            system.append(content if isinstance(content, str) else json.dumps(content))
-        else:
-            msgs.append({"role": "assistant" if role == "assistant" else "user",
-                         "content": content})
+    msgs, system = _openai_messages_to_anthropic(body.get("messages"))
     up = {"model": upstream_model,
           "max_tokens": int(body.get("max_tokens") or 4096),
           "messages": msgs,
@@ -269,6 +350,11 @@ def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
         up["system"] = "\n".join(system)
     if body.get("temperature") is not None:
         up["temperature"] = body["temperature"]
+    if body.get("tools"):
+        up["tools"] = _openai_tools_to_anthropic(body["tools"])
+        choice = _openai_tool_choice_to_anthropic(body.get("tool_choice"))
+        if choice:
+            up["tool_choice"] = choice
 
     url = base_url
     # anthropic-version is part of the Messages API protocol itself, not
@@ -298,17 +384,32 @@ def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
     created = int(datetime.now(timezone.utc).timestamp())
     rid = f"chatcmpl-kryex-{created}"
 
+    # Anthropic's stop_reason -> OpenAI's finish_reason. "tool_use" is the
+    # one that mattered: hardcoding "stop" here (the old behavior) told the
+    # client the turn was simply over, even when the model was actually
+    # trying to call a tool — the client had no signal to go look for one.
+    _FINISH_MAP = {"tool_use": "tool_calls", "max_tokens": "length",
+                  "end_turn": "stop", "stop_sequence": "stop"}
+
     if not up["stream"]:
         data = r.json()
         text = "".join(b.get("text", "") for b in data.get("content", [])
                        if b.get("type") == "text")
+        tool_calls = [{
+            "id": b.get("id") or "", "type": "function",
+            "function": {"name": b.get("name") or "", "arguments": json.dumps(b.get("input") or {})},
+        } for b in data.get("content", []) if b.get("type") == "tool_use"]
         u = data.get("usage") or {}
         tin, tout = int(u.get("input_tokens") or 0), int(u.get("output_tokens") or 0)
         _record(user_id, model_key, tin, tout, t0)
+        message = {"role": "assistant", "content": text}
+        if tool_calls:
+            message["tool_calls"] = tool_calls
         out = {"id": rid, "object": "chat.completion", "created": created,
                 "model": model_key,
-                "choices": [{"index": 0, "finish_reason": "stop",
-                             "message": {"role": "assistant", "content": text}}],
+                "choices": [{"index": 0,
+                             "finish_reason": _FINISH_MAP.get(data.get("stop_reason"), "stop"),
+                             "message": message}],
                 "usage": {"prompt_tokens": tin, "completion_tokens": tout,
                           "total_tokens": tin + tout}}
         if quota_info:
@@ -324,6 +425,15 @@ def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
 
     def pump():
         tin = tout = 0
+        stop_reason = "end_turn"
+        # index (Anthropic's content-block index) -> {"tool_call_index": N}.
+        # Anthropic emits potentially several content blocks (text and/or
+        # multiple tool_use calls) per turn, each with its own index in
+        # content_block_start/delta/stop — OpenAI's tool_calls array is
+        # ALSO index-addressed, so this just remaps one index space to the
+        # other as blocks open, rather than assuming a single tool call.
+        block_kind = {}
+        next_tool_idx = [0]
         try:
             yield chunk({"role": "assistant"})
             for line in r.iter_lines(decode_unicode=True):
@@ -334,16 +444,39 @@ def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
                 except Exception:
                     continue
                 et = ev.get("type")
-                if et == "content_block_delta":
-                    txt = (ev.get("delta") or {}).get("text") or ""
-                    if txt:
-                        yield chunk({"content": txt})
+                if et == "content_block_start":
+                    idx = ev.get("index")
+                    cb = ev.get("content_block") or {}
+                    if cb.get("type") == "tool_use":
+                        tool_idx = next_tool_idx[0]
+                        next_tool_idx[0] += 1
+                        block_kind[idx] = tool_idx
+                        yield chunk({"tool_calls": [{
+                            "index": tool_idx, "id": cb.get("id") or "",
+                            "type": "function",
+                            "function": {"name": cb.get("name") or "", "arguments": ""},
+                        }]})
+                elif et == "content_block_delta":
+                    idx = ev.get("index")
+                    delta = ev.get("delta") or {}
+                    if delta.get("type") == "input_json_delta" and idx in block_kind:
+                        yield chunk({"tool_calls": [{
+                            "index": block_kind[idx],
+                            "function": {"arguments": delta.get("partial_json") or ""},
+                        }]})
+                    else:
+                        txt = delta.get("text") or ""
+                        if txt:
+                            yield chunk({"content": txt})
                 elif et == "message_start":
                     tin = int(((ev.get("message") or {}).get("usage") or {})
                               .get("input_tokens") or 0)
                 elif et == "message_delta":
                     tout = int((ev.get("usage") or {}).get("output_tokens") or tout)
-            yield chunk({}, finish="stop")
+                    sr = (ev.get("delta") or {}).get("stop_reason")
+                    if sr:
+                        stop_reason = sr
+            yield chunk({}, finish=_FINISH_MAP.get(stop_reason, "stop"))
             if quota_info:
                 yield ("data: " + json.dumps({"kryex_quota": quota_info}) + "\n\n").encode()
             yield b"data: [DONE]\n\n"
