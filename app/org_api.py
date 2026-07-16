@@ -1,0 +1,393 @@
+"""
+Control-plane API for org structure, connection registry, grants, and
+approvals (Architecture Spec v1.0 §3.1, §5, §6). Mounted under /admin/*
+next to admin_api.py — same X-Admin-Token auth, same pg8000 patterns.
+
+Everything here is ADDITIVE: no existing endpoint changes. Every mutation
+writes an audit event and bumps affected users' manifest versions so live
+agent sessions pick the change up on their next turn.
+
+Vertical-slice scope: connection type 'postgres' is built in (Kryex itself
+is the MCP-equivalent server: one 'query' tool, per-call SQL classification).
+Generic MCP endpoints reuse the exact same tables when the introspector
+lands — that's why tool rows exist even for the builtin type.
+"""
+import json
+
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel
+
+from .admin_api import admin_auth
+from .main import db
+from . import policy
+
+router = APIRouter(prefix="/admin")
+
+DEFAULT_ORG = policy.DEFAULT_ORG
+ROOT_SCOPE = "00000000-0000-0000-0000-000000000002"
+
+
+# ── Connections ──────────────────────────────────────────────────────────────
+class ConnBody(BaseModel):
+    type: str                    # 'postgres' (vertical slice) | 'generic_mcp'
+    name: str
+    description: str = ""
+    credentials: dict = {}       # postgres: {host, port, database, user, password}
+    endpoint: str = ""
+
+
+_pg_connect = policy.pg_connect
+
+
+@router.post("/connections", dependencies=[Depends(admin_auth)])
+def create_connection(body: ConnBody):
+    if body.type != "postgres":
+        raise HTTPException(400, "vertical slice supports type 'postgres'")
+    for k in ("host", "database", "user", "password"):
+        if not body.credentials.get(k):
+            raise HTTPException(400, f"credentials.{k} required")
+    # Prove the connection works BEFORE registering — a dead connection in
+    # the registry would surface to developers as confusing tool failures.
+    try:
+        c = _pg_connect(body.credentials)
+        c.run("select 1")
+        c.close()
+    except Exception as e:
+        raise HTTPException(400, f"connection test failed: {e}")
+    with db() as con:
+        row = con.run(
+            """insert into kryex.connections
+                   (org_id, type, name, description, credentials,
+                    last_introspected_at)
+               values (cast(:org as uuid), :type, :name, :descr,
+                       cast(:creds as jsonb), now())
+               returning id""",
+            org=DEFAULT_ORG, type=body.type, name=body.name,
+            descr=body.description, creds=json.dumps(body.credentials))
+        cid = str(row[0][0])
+        # Builtin postgres exposes one tool. op_class 'unknown' = "classified
+        # per call by the SQL classifier", and it starts ACTIVE because the
+        # admin explicitly registered it (quarantine is for upstream drift).
+        con.run(
+            """insert into kryex.connection_tools
+                   (connection_id, tool_name, description, schema_json,
+                    op_class, status)
+               values (cast(:cid as uuid), 'query',
+                       'Run SQL against this database. Reads and writes are '
+                       'authorized separately per your access level.',
+                       cast(:schema as jsonb), 'unknown', 'active')
+               on conflict (connection_id, tool_name) do nothing""",
+            cid=cid, schema=json.dumps({
+                "type": "object",
+                "properties": {"sql": {"type": "string",
+                                       "description": "SQL to execute"}},
+                "required": ["sql"]}))
+        policy.audit_event(con, "admin", "admin", "connection.created",
+                           {"connection_id": cid, "name": body.name,
+                            "type": body.type})
+    return {"ok": True, "id": cid}
+
+
+@router.get("/connections", dependencies=[Depends(admin_auth)])
+def list_connections():
+    with db() as con:
+        rows = con.run(
+            """select c.id, c.name, c.description, c.type, c.status,
+                      c.created_at, c.last_introspected_at,
+                      (select count(*) from kryex.connection_tools t
+                        where t.connection_id = c.id)                as tools,
+                      (select count(*) from kryex.grants g
+                        where g.resource_kind = 'connection'
+                          and g.resource_id = cast(c.id as text)
+                          and g.revoked_at is null)                  as grants
+                 from kryex.connections c order by c.name""")
+    return [{"id": str(r[0]), "name": r[1], "description": r[2],
+             "type": r[3], "status": r[4], "created_at": str(r[5]),
+             "last_introspected_at": str(r[6]) if r[6] else None,
+             "tools": r[7], "grants": r[8]} for r in rows]
+
+
+class ConnToggleBody(BaseModel):
+    id: str
+    status: str          # active | disabled
+
+
+@router.post("/connections/toggle", dependencies=[Depends(admin_auth)])
+def toggle_connection(body: ConnToggleBody):
+    if body.status not in ("active", "disabled"):
+        raise HTTPException(400, "status must be active|disabled")
+    with db() as con:
+        con.run("""update kryex.connections set status = :st
+                   where id = cast(:id as uuid)""", st=body.status, id=body.id)
+        policy.audit_event(con, "admin", "admin", "connection.toggled",
+                           {"connection_id": body.id, "status": body.status})
+        _bump_all_manifests(con)
+    return {"ok": True}
+
+
+def _bump_all_manifests(con):
+    uids = con.run("select user_id from kryex.profiles where status='active'")
+    for (uid,) in uids:
+        policy.bump_manifest(con, str(uid))
+
+
+# ── Grants ───────────────────────────────────────────────────────────────────
+class GrantToolBody(BaseModel):
+    user_id: str
+    connection_id: str
+    capability: str              # none | read | write | admin
+    approve_first: bool = False
+
+
+@router.post("/grants", dependencies=[Depends(admin_auth)])
+def create_grant(body: GrantToolBody):
+    if body.capability not in policy.CAP:
+        raise HTTPException(400, "bad capability")
+    with db() as con:
+        # One active grant per (user, connection): revoke any prior first so
+        # the history stays queryable and the PDP never sees conflicts.
+        con.run(
+            """update kryex.grants
+                  set revoked_at = now(), revoked_by = 'admin (superseded)'
+                where principal_kind = 'user'
+                  and principal_id = cast(:uid as uuid)
+                  and resource_kind = 'connection'
+                  and resource_id = :cid and revoked_at is null""",
+            uid=body.user_id, cid=body.connection_id)
+        row = con.run(
+            """insert into kryex.grants
+                   (org_id, principal_kind, principal_id, resource_kind,
+                    resource_id, capability, approve_first, scope_id,
+                    created_by)
+               values (cast(:org as uuid), 'user', cast(:uid as uuid),
+                       'connection', :cid, :cap, :appr,
+                       cast(:scope as uuid), 'admin')
+               returning id""",
+            org=DEFAULT_ORG, uid=body.user_id, cid=body.connection_id,
+            cap=body.capability, appr=body.approve_first, scope=ROOT_SCOPE)
+        gid = row[0][0]
+        policy.audit_event(con, "admin", "admin", "grant.created",
+                           {"grant_id": gid, "user_id": body.user_id,
+                            "connection_id": body.connection_id,
+                            "capability": body.capability,
+                            "approve_first": body.approve_first})
+        policy.bump_manifest(con, body.user_id)
+        # auto-resolve any pending access request this grant satisfies
+        con.run(
+            """update kryex.approvals
+                  set status = 'approved', decided_by = 'admin (via grant)',
+                      decided_at = now()
+                where kind = 'access_request' and status = 'pending'
+                  and requested_by = cast(:uid as uuid)
+                  and subject->>'connection_id' = :cid""",
+            uid=body.user_id, cid=body.connection_id)
+    return {"ok": True, "grant_id": gid}
+
+
+class RevokeBody(BaseModel):
+    grant_id: int
+
+
+@router.post("/grants/revoke", dependencies=[Depends(admin_auth)])
+def revoke_grant(body: RevokeBody):
+    with db() as con:
+        row = con.run(
+            """update kryex.grants
+                  set revoked_at = now(), revoked_by = 'admin'
+                where id = :gid and revoked_at is null
+               returning principal_id""", gid=body.grant_id)
+        if not row:
+            raise HTTPException(404, "grant not found or already revoked")
+        policy.audit_event(con, "admin", "admin", "grant.revoked",
+                           {"grant_id": body.grant_id})
+        policy.bump_manifest(con, str(row[0][0]))
+    return {"ok": True}
+
+
+@router.get("/grants", dependencies=[Depends(admin_auth)])
+def list_grants(connection_id: str = ""):
+    q = """select g.id, g.principal_id, p.email, g.resource_id, c.name,
+                  g.capability, g.approve_first, g.created_at
+             from kryex.grants g
+             join kryex.profiles p on p.user_id = g.principal_id
+             left join kryex.connections c on cast(c.id as text) = g.resource_id
+            where g.revoked_at is null and g.principal_kind = 'user'
+              and g.resource_kind = 'connection'"""
+    with db() as con:
+        rows = (con.run(q + " and g.resource_id = :cid order by p.email",
+                        cid=connection_id)
+                if connection_id else con.run(q + " order by p.email"))
+    return [{"grant_id": r[0], "user_id": str(r[1]), "email": r[2],
+             "connection_id": r[3], "connection": r[4], "capability": r[5],
+             "approve_first": r[6], "created_at": str(r[7])} for r in rows]
+
+
+# ── Approvals (tool access requests + held actions) ──────────────────────────
+@router.get("/approvals", dependencies=[Depends(admin_auth)])
+def list_approvals(status: str = "pending"):
+    with db() as con:
+        rows = con.run(
+            """select a.id, a.kind, a.subject, a.requested_by, p.email,
+                      a.status, a.created_at
+                 from kryex.approvals a
+                 join kryex.profiles p on p.user_id = a.requested_by
+                where a.status = :st order by a.created_at desc limit 100""",
+            st=status)
+    return [{"id": r[0], "kind": r[1], "subject": r[2],
+             "user_id": str(r[3]), "email": r[4], "status": r[5],
+             "created_at": str(r[6])} for r in rows]
+
+
+class DecideBody(BaseModel):
+    id: int
+    approve: bool
+    capability: str = "read"     # for access_request approvals
+
+
+@router.post("/approvals/decide", dependencies=[Depends(admin_auth)])
+def decide_approval(body: DecideBody):
+    with db() as con:
+        row = con.run(
+            """update kryex.approvals
+                  set status = :st, decided_by = 'admin', decided_at = now()
+                where id = :id and status = 'pending'
+               returning kind, subject, requested_by""",
+            st="approved" if body.approve else "denied", id=body.id)
+        if not row:
+            raise HTTPException(404, "approval not found or already decided")
+        kind, subject, uid = row[0][0], row[0][1], str(row[0][2])
+        if kind == "access_request" and body.approve:
+            create_grant(GrantToolBody(
+                user_id=uid, connection_id=subject["connection_id"],
+                capability=body.capability))
+        policy.audit_event(con, "admin", "admin", "approval.decided",
+                           {"approval_id": body.id, "approved": body.approve,
+                            "kind": kind, "subject": subject})
+    return {"ok": True}
+
+
+# ── Org structure (scopes, teams, chart) ─────────────────────────────────────
+class ScopeBody(BaseModel):
+    name: str
+    kind: str = "team"           # dept | team | project
+    parent_id: str = ROOT_SCOPE
+
+
+@router.post("/scopes", dependencies=[Depends(admin_auth)])
+def create_scope(body: ScopeBody):
+    if body.kind not in ("dept", "team", "project"):
+        raise HTTPException(400, "kind must be dept|team|project")
+    with db() as con:
+        row = con.run(
+            """insert into kryex.scopes (org_id, parent_id, kind, name)
+               values (cast(:org as uuid), cast(:parent as uuid), :kind, :name)
+               on conflict (org_id, parent_id, name) do nothing
+               returning id""",
+            org=DEFAULT_ORG, parent=body.parent_id, kind=body.kind,
+            name=body.name)
+        if not row:
+            raise HTTPException(409, "a sibling scope with that name exists")
+        policy.audit_event(con, "admin", "admin", "scope.created",
+                           {"scope_id": str(row[0][0]), "name": body.name,
+                            "kind": body.kind, "parent": body.parent_id})
+    return {"ok": True, "id": str(row[0][0])}
+
+
+class AssignBody(BaseModel):
+    user_id: str
+    scope_id: str
+    role: str = "developer"      # builtin role name
+
+
+@router.post("/org/assign", dependencies=[Depends(admin_auth)])
+def assign_user(body: AssignBody):
+    with db() as con:
+        role = con.run(
+            """select id from kryex.roles
+                where org_id is null and name = :name""", name=body.role)
+        if not role:
+            raise HTTPException(400, f"unknown role '{body.role}'")
+        # A user sits in ONE scope on the chart: replace prior placements.
+        con.run(
+            """delete from kryex.role_bindings
+                where principal_kind = 'user'
+                  and principal_id = cast(:uid as uuid)""", uid=body.user_id)
+        con.run(
+            """insert into kryex.role_bindings
+                   (principal_kind, principal_id, role_id, scope_id)
+               values ('user', cast(:uid as uuid), :rid,
+                       cast(:sid as uuid))
+               on conflict do nothing""",
+            uid=body.user_id, rid=str(role[0][0]), sid=body.scope_id)
+        policy.audit_event(con, "admin", "admin", "org.assigned",
+                           {"user_id": body.user_id, "scope_id": body.scope_id,
+                            "role": body.role})
+    return {"ok": True}
+
+
+@router.get("/org/tree", dependencies=[Depends(admin_auth)])
+def org_tree():
+    """Everything the org-chart canvas needs in one call: the scope tree,
+    every user with their placement + role, and a per-user access summary
+    (model count + per-connection capability)."""
+    with db() as con:
+        scopes = con.run(
+            """select id, parent_id, kind, name from kryex.scopes
+                where org_id = cast(:org as uuid) order by created_at""",
+            org=DEFAULT_ORG)
+        users = con.run(
+            """select p.user_id, p.email, p.status, p.created_at,
+                      rb.scope_id, r.name
+                 from kryex.profiles p
+                 left join kryex.role_bindings rb
+                        on rb.principal_kind = 'user'
+                       and rb.principal_id = p.user_id
+                 left join kryex.roles r on r.id = rb.role_id
+                order by p.email""")
+        model_counts = dict(
+            (str(r[0]), r[1]) for r in con.run(
+                """select user_id, count(*) from kryex.user_model_access
+                    group by user_id"""))
+        open_models = con.run(
+            """select count(*) from kryex.gateway_models
+                where enabled and open_to_all""")[0][0]
+        tool_grants = con.run(
+            """select g.principal_id, c.name, g.capability, g.approve_first
+                 from kryex.grants g
+                 join kryex.connections c on cast(c.id as text) = g.resource_id
+                where g.revoked_at is null and g.principal_kind = 'user'
+                  and g.resource_kind = 'connection'""")
+    tg = {}
+    for uid, cname, cap, appr in tool_grants:
+        tg.setdefault(str(uid), []).append(
+            {"connection": cname, "capability": cap, "approve_first": appr})
+    return {
+        "scopes": [{"id": str(s[0]),
+                    "parent_id": str(s[1]) if s[1] else None,
+                    "kind": s[2], "name": s[3]} for s in scopes],
+        "users": [{"user_id": str(u[0]), "email": u[1], "status": u[2],
+                   "created_at": str(u[3]),
+                   "scope_id": str(u[4]) if u[4] else None,
+                   "role": u[5] or "developer",
+                   "models": model_counts.get(str(u[0]), 0) + open_models,
+                   "tools": tg.get(str(u[0]), [])} for u in users],
+    }
+
+
+@router.get("/audit", dependencies=[Depends(admin_auth)])
+def audit_log(limit: int = 100, kind: str = "", session_id: str = ""):
+    q = """select id, ts, actor_kind, actor_id, kind, session_id, payload,
+                  prev_hash, hash
+             from kryex.audit_events where true"""
+    args = {}
+    if kind:
+        q += " and kind = :kind"; args["kind"] = kind
+    if session_id:
+        q += " and session_id = :sid"; args["sid"] = session_id
+    q += " order by id desc limit :lim"; args["lim"] = min(limit, 500)
+    with db() as con:
+        rows = con.run(q, **args)
+    return [{"id": r[0], "ts": str(r[1]), "actor_kind": r[2],
+             "actor_id": r[3], "kind": r[4], "session_id": r[5],
+             "payload": r[6], "prev_hash": r[7], "hash": r[8]}
+            for r in rows]

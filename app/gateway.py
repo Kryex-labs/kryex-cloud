@@ -483,3 +483,164 @@ def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
         finally:
             _record(user_id, model_key, tin, tout, t0)
     return StreamingResponse(pump(), media_type="text/event-stream")
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Tool proxy — the HANDS chokepoint (Architecture Spec v1.0 §3.2, §8.1).
+# Every governed tool call from any agent session lands here: authenticate
+# license → find connection + tool → classify the operation → PDP decision →
+# execute with registry credentials (allow) / structured refusal (deny) /
+# hold for a human (approve-first). Every path writes an audit event.
+# Developers never hold customer-DB credentials; they live in the registry
+# and are used only inside this process.
+# ═══════════════════════════════════════════════════════════════════════════
+from . import policy as _policy   # noqa: E402  (late import, mirrors main.py style)
+
+_ROW_CAP = 200          # rows returned to the model — context, not a dump
+
+
+def _find_connection(con, ref: str):
+    """Accept a connection by name or uuid; active only."""
+    rows = con.run(
+        """select id, name, credentials, type from kryex.connections
+            where status = 'active'
+              and (name = :ref or cast(id as text) = :ref)""", ref=ref)
+    return rows[0] if rows else None
+
+
+@router.get("/v1/manifest")
+def get_manifest(user: dict = Depends(license_user)):
+    """Per-user tool manifest: what this user's agent may call, plus denied
+    stubs for discoverability. The agent composes its system context from
+    this — nobody hand-edits prompts when connections change."""
+    with db() as con:
+        return _policy.build_manifest(con, user["sub"])
+
+
+@router.post("/v1/tools/call")
+def tool_call(body: dict, user: dict = Depends(license_user)):
+    ref = str(body.get("connection") or "")
+    tool = str(body.get("tool") or "")
+    args = body.get("arguments") or {}
+    session_id = str(body.get("session_id") or "") or None
+    if not ref or not tool:
+        raise HTTPException(400, "connection and tool required")
+
+    with db() as con:
+        row = _find_connection(con, ref)
+        if not row:
+            raise HTTPException(404, f"unknown connection '{ref}'")
+        cid, cname, creds, ctype = str(row[0]), row[1], row[2], row[3]
+        trow = con.run(
+            """select id, status from kryex.connection_tools
+                where connection_id = cast(:cid as uuid)
+                  and tool_name = :tool""", cid=cid, tool=tool)
+        if not trow:
+            raise HTTPException(404, f"unknown tool '{tool}' on '{cname}'")
+        if trow[0][1] != "active":
+            # quarantined = schema drift not yet re-approved → capability NONE
+            return {"decision": "denied", "connection": cname, "tool": tool,
+                    "reason": "tool is quarantined pending admin re-approval"}
+
+        sql = str(args.get("sql") or "")
+        required = _policy.classify_sql(sql) if tool == "query" else "admin"
+        d = _policy.resolve(con, user["sub"], cid, required,
+                            tool_row_id=trow[0][0])
+
+        base = {"connection": cname, "tool": tool, "op_class": required,
+                "capability": d["capability"], "reason": d["reason"]}
+
+        if d["decision"] == "deny":
+            _policy.audit_event(
+                con, "agent", user.get("email", user["sub"]), "tool.decision",
+                dict(base, decision="deny", sql_head=sql[:200],
+                     grant_id=d.get("grant_id")), session_id=session_id)
+            return dict(base, decision="denied", request_access=True,
+                        hint="ask your admin, or send /v1/tools/access-request")
+
+        if d["decision"] == "approve":
+            ap = con.run(
+                """insert into kryex.approvals
+                       (org_id, kind, subject, requested_by)
+                   values (cast(:org as uuid), 'action_approval',
+                           cast(:subj as jsonb), cast(:uid as uuid))
+                   returning id""",
+                org=_policy.DEFAULT_ORG, uid=user["sub"],
+                subj=json.dumps({"connection_id": cid, "connection": cname,
+                                 "tool": tool, "op_class": required,
+                                 "sql": sql[:2000],
+                                 "session_id": session_id}))
+            _policy.audit_event(
+                con, "agent", user.get("email", user["sub"]), "tool.decision",
+                dict(base, decision="approve", approval_id=ap[0][0],
+                     sql_head=sql[:200]), session_id=session_id)
+            return dict(base, decision="pending_approval",
+                        approval_id=ap[0][0],
+                        hint="an approver has been notified — retry after "
+                             "approval or continue with something else")
+
+        # ALLOW — execute against the registered database.
+        result = {"ok": True}
+        try:
+            target = _policy.pg_connect(creds)
+            try:
+                rows = target.run(sql)
+                cols = [c["name"] for c in (target.columns or [])]
+                result["columns"] = cols
+                result["rows"] = [[str(v) if v is not None else None
+                                   for v in r] for r in (rows or [])[:_ROW_CAP]]
+                result["row_count"] = (target.row_count
+                                       if target.row_count is not None
+                                       and target.row_count >= 0
+                                       else len(result["rows"]))
+                result["truncated"] = bool(rows and len(rows) > _ROW_CAP)
+            finally:
+                target.close()
+        except Exception as e:
+            result = {"ok": False, "error": str(e)[:500]}
+        _policy.audit_event(
+            con, "agent", user.get("email", user["sub"]), "tool.decision",
+            dict(base, decision="allow", grant_id=d.get("grant_id"),
+                 ok=result.get("ok"), sql_head=sql[:200],
+                 row_count=result.get("row_count")), session_id=session_id)
+        return dict(base, decision="allowed", result=result,
+                    grant_id=d.get("grant_id"))
+
+
+@router.post("/v1/tools/access-request")
+def tool_access_request(body: dict, user: dict = Depends(license_user)):
+    """Tool counterpart of the model access-request flow: idempotent — one
+    pending request per (user, connection)."""
+    ref = str(body.get("connection") or "")
+    capability = str(body.get("capability") or "read")
+    if capability not in _policy.CAP:
+        raise HTTPException(400, "bad capability")
+    with db() as con:
+        row = _find_connection(con, ref)
+        if not row:
+            raise HTTPException(404, f"unknown connection '{ref}'")
+        cid, cname = str(row[0]), row[1]
+        pending = con.run(
+            """select id from kryex.approvals
+                where kind = 'access_request' and status = 'pending'
+                  and requested_by = cast(:uid as uuid)
+                  and subject->>'connection_id' = :cid""",
+            uid=user["sub"], cid=cid)
+        if pending:
+            return {"ok": True, "status": "already_pending",
+                    "approval_id": pending[0][0]}
+        ap = con.run(
+            """insert into kryex.approvals
+                   (org_id, kind, subject, requested_by)
+               values (cast(:org as uuid), 'access_request',
+                       cast(:subj as jsonb), cast(:uid as uuid))
+               returning id""",
+            org=_policy.DEFAULT_ORG, uid=user["sub"],
+            subj=json.dumps({"connection_id": cid, "connection": cname,
+                             "capability": capability}))
+        _policy.audit_event(
+            con, "user", user.get("email", user["sub"]),
+            "access_request.created",
+            {"connection": cname, "capability": capability,
+             "approval_id": ap[0][0]})
+    return {"ok": True, "status": "pending", "approval_id": ap[0][0]}

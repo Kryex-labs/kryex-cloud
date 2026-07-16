@@ -1,0 +1,267 @@
+"""
+Kryex policy engine (PDP) + manifest resolver + audit writer.
+
+This is the single decision engine described in Architecture Spec v1.0 §3.2:
+the Tool Proxy (gateway /v1/tools/call), the control plane (admin_api), and —
+later — the local runtime all ask the same three questions here:
+
+    classify_sql(sql)                       what class of operation is this?
+    resolve(con, user_id, connection_id, c) may THIS user do THIS class here?
+    build_manifest(con, user_id)            what should this user's agent see?
+
+Design invariants (see migrations/006):
+  * default DENY — no grant row means no access
+  * explicit 'none' grant beats everything (explicit deny > allow)
+  * most-specific resource wins: tool > tool_class > connection
+  * approve_first on the winning grant turns ALLOW into PENDING_APPROVAL
+  * every decision is audit-able: resolve() returns the grant that fired and
+    a human-readable reason, and audit_event() hash-chains it per session
+"""
+import hashlib
+import json
+
+import pg8000.native
+
+CAP = {"none": 0, "read": 1, "write": 2, "admin": 3}
+DEFAULT_ORG = "00000000-0000-0000-0000-000000000001"
+
+def pg_connect(creds: dict, timeout=10):
+    """Open a connection to a REGISTERED (customer) database using the
+    registry credentials — used by the connection test and the tool proxy.
+    Never used for Kryex's own DB (that's main.db())."""
+    return pg8000.native.Connection(
+        creds["user"], host=creds["host"], port=int(creds.get("port", 5432)),
+        database=creds["database"], password=creds["password"],
+        timeout=timeout, ssl_context=True)
+
+
+# ── SQL classifier ────────────────────────────────────────────────────────────
+# Fail closed: anything we can't confidently call read/write is 'admin'.
+_READ_KW = {"select", "show", "explain", "table", "values"}
+_WRITE_KW = {"insert", "update", "merge", "copy"}
+# delete is grouped with DDL on purpose: destroying rows is the exact action
+# the vertical-slice demo must block for read/write-only users.
+_ADMIN_KW = {"delete", "drop", "alter", "truncate", "create", "grant",
+             "revoke", "vacuum", "reindex", "cluster", "comment", "set",
+             "call", "do", "lock", "reset", "security"}
+
+
+def _strip_sql(sql: str) -> str:
+    """Remove comments and string literals so keyword sniffing can't be fooled
+    by  /* delete */ select ...  or  select 'drop table' ..."""
+    out, i, n = [], 0, len(sql)
+    while i < n:
+        ch = sql[i]
+        if ch == "-" and sql[i:i + 2] == "--":
+            j = sql.find("\n", i)
+            i = n if j < 0 else j + 1
+        elif ch == "/" and sql[i:i + 2] == "/*":
+            j = sql.find("*/", i)
+            i = n if j < 0 else j + 2
+        elif ch == "'":
+            j = i + 1
+            while j < n:
+                if sql[j] == "'" and sql[j:j + 2] == "''":
+                    j += 2
+                elif sql[j] == "'":
+                    break
+                else:
+                    j += 1
+            out.append("''")
+            i = j + 1
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def classify_sql(sql: str) -> str:
+    """Return 'read' | 'write' | 'admin' for a SQL string (multi-statement =
+    the most privileged class of any statement — one governed call can't
+    smuggle a DROP behind a SELECT)."""
+    cleaned = _strip_sql(sql or "")
+    worst = "read"
+    saw_any = False
+    for stmt in cleaned.split(";"):
+        words = stmt.split()
+        if not words:
+            continue
+        saw_any = True
+        kw = words[0].lower()
+        if kw == "with":
+            # CTE: the class is decided by the top-level verb after the CTEs.
+            lowered = [w.lower() for w in words]
+            kw = "select"
+            depth = 0
+            for w in lowered[1:]:
+                depth += w.count("(") - w.count(")")
+                base = w.strip("(),")
+                if depth <= 0 and base in (_WRITE_KW | _ADMIN_KW | {"select"}):
+                    kw = base
+                    break
+        if kw in _ADMIN_KW:
+            return "admin"
+        if kw in _WRITE_KW:
+            worst = "write"
+        elif kw not in _READ_KW:
+            return "admin"          # unknown verb → fail closed
+    return worst if saw_any else "admin"
+
+
+# ── Grant resolution ─────────────────────────────────────────────────────────
+def _principal_ids(con, user_id: str):
+    """user_id plus every group the user belongs to."""
+    gids = con.run(
+        "select group_id from kryex.group_members where user_id = :uid",
+        uid=user_id)
+    return [str(user_id)] + [str(g[0]) for g in gids]
+
+
+def _grants_for(con, user_id: str, connection_id: str):
+    """Active grant rows for this user (direct or via groups) touching this
+    connection at any specificity."""
+    pids = _principal_ids(con, user_id)
+    return con.run(
+        """select id, principal_kind, resource_kind, resource_id,
+                  capability, approve_first
+             from kryex.grants
+            where revoked_at is null
+              and principal_id = any(cast(:pids as uuid[]))
+              and (   (resource_kind = 'connection' and resource_id = :cid)
+                   or (resource_kind = 'tool_class' and resource_id like :cls)
+                   or (resource_kind = 'tool'       and resource_id in (
+                          select cast(id as text) from kryex.connection_tools
+                           where connection_id = cast(:cid as uuid))))""",
+        pids=pids, cid=str(connection_id), cls=f"{connection_id}:%")
+
+
+_SPECIFICITY = {"tool": 3, "tool_class": 2, "connection": 1}
+
+
+def resolve(con, user_id: str, connection_id: str, required: str,
+            tool_row_id=None) -> dict:
+    """The decision. required is the op class the call needs ('read'/'write'/
+    'admin'). Returns {decision, capability, grant_id, approve_first, reason}
+    with decision in 'allow' | 'deny' | 'approve'."""
+    rows = _grants_for(con, user_id, connection_id)
+    if not rows:
+        return {"decision": "deny", "capability": "none", "grant_id": None,
+                "reason": "no grant — you have no access to this connection"}
+
+    # keep only rows addressing this tool when tool-specific rows exist
+    best_spec = 0
+    for r in rows:
+        spec = _SPECIFICITY[r[2]]
+        if r[2] == "tool" and tool_row_id is not None \
+                and r[3] != str(tool_row_id):
+            continue
+        best_spec = max(best_spec, spec)
+    winners = [r for r in rows
+               if _SPECIFICITY[r[2]] == best_spec
+               and not (r[2] == "tool" and tool_row_id is not None
+                        and r[3] != str(tool_row_id))]
+    if not winners:
+        return {"decision": "deny", "capability": "none", "grant_id": None,
+                "reason": "no grant — you have no access to this connection"}
+
+    # explicit deny beats everything at the winning specificity
+    for r in winners:
+        if r[4] == "none":
+            return {"decision": "deny", "capability": "none",
+                    "grant_id": r[0],
+                    "reason": "access explicitly denied by policy"}
+
+    eff = max(winners, key=lambda r: CAP[r[4]])
+    cap, grant_id, approve_first = eff[4], eff[0], eff[5]
+    if CAP[cap] < CAP[required]:
+        return {"decision": "deny", "capability": cap, "grant_id": grant_id,
+                "reason": f"capability {cap.upper()} < required "
+                          f"{required.upper()}"}
+    if approve_first:
+        return {"decision": "approve", "capability": cap,
+                "grant_id": grant_id, "approve_first": True,
+                "reason": f"{cap.upper()} allowed with approval — "
+                          "waiting for an approver"}
+    return {"decision": "allow", "capability": cap, "grant_id": grant_id,
+            "approve_first": False,
+            "reason": f"grant #{grant_id} ({cap.upper()}) covers "
+                      f"{required.upper()}"}
+
+
+# ── Manifest ─────────────────────────────────────────────────────────────────
+def build_manifest(con, user_id: str) -> dict:
+    """Per-user tool manifest: granted connections carry their tools + the
+    user's effective capability; everything else appears as a denied stub
+    (name + description only) so the agent can say 'that exists, request
+    access' instead of 'what database?'."""
+    org = con.run("select org_id from kryex.profiles where user_id = :uid",
+                  uid=user_id)
+    org_id = str(org[0][0]) if org and org[0][0] else DEFAULT_ORG
+    conns = con.run(
+        """select id, name, description, type from kryex.connections
+            where org_id = cast(:org as uuid) and status = 'active'
+            order by name""", org=org_id)
+    granted, stubs = [], []
+    for cid, name, desc, ctype in conns:
+        probe = resolve(con, user_id, str(cid), "read")
+        if probe["decision"] == "deny" and probe["capability"] == "none":
+            stubs.append({"connection": name, "description": desc,
+                          "access": "none",
+                          "hint": "request access from your admin"})
+            continue
+        tools = con.run(
+            """select id, tool_name, description, schema_json, op_class
+                 from kryex.connection_tools
+                where connection_id = :cid and status = 'active'
+                order by tool_name""", cid=str(cid))
+        granted.append({
+            "connection": name, "connection_id": str(cid), "type": ctype,
+            "description": desc, "capability": probe["capability"],
+            "approve_first": bool(probe.get("approve_first")),
+            "tools": [{"id": t[0], "name": t[1], "description": t[2],
+                       "schema": t[3], "op_class": t[4]} for t in tools]})
+    ver = con.run(
+        """insert into kryex.manifest_versions (user_id) values (:uid)
+           on conflict (user_id) do update set user_id = excluded.user_id
+           returning version""", uid=user_id)
+    return {"version": ver[0][0], "granted": granted, "no_access": stubs}
+
+
+def bump_manifest(con, user_id: str):
+    con.run("""insert into kryex.manifest_versions (user_id, version)
+               values (:uid, 2)
+               on conflict (user_id) do update
+                 set version = kryex.manifest_versions.version + 1,
+                     computed_at = now()""", uid=user_id)
+
+
+# ── Audit ────────────────────────────────────────────────────────────────────
+def audit_event(con, actor_kind: str, actor_id: str, kind: str,
+                payload: dict, org_id: str = DEFAULT_ORG,
+                session_id: str = None, scope_id: str = None):
+    """Append one hash-chained event. Chain key = session_id when present,
+    else the org (admin/policy events chain org-wide)."""
+    if session_id:
+        prev = con.run(
+            """select hash from kryex.audit_events
+                where session_id = :sid order by id desc limit 1""",
+            sid=session_id)
+    else:
+        prev = con.run(
+            """select hash from kryex.audit_events
+                where org_id = cast(:org as uuid) and session_id is null
+                order by id desc limit 1""", org=org_id)
+    prev_hash = prev[0][0] if prev else ""
+    body = json.dumps(payload, sort_keys=True, default=str)
+    digest = hashlib.sha256(
+        (prev_hash + kind + actor_id + body).encode()).hexdigest()
+    con.run(
+        """insert into kryex.audit_events
+               (org_id, actor_kind, actor_id, kind, scope_id, session_id,
+                payload, prev_hash, hash)
+           values (cast(:org as uuid), :ak, :aid, :kind,
+                   cast(:scope as uuid), :sid, cast(:payload as jsonb),
+                   :prev, :hash)""",
+        org=org_id, ak=actor_kind, aid=actor_id, kind=kind,
+        scope=scope_id, sid=session_id, payload=body,
+        prev=prev_hash, hash=digest)
