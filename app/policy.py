@@ -35,9 +35,97 @@ def pg_connect(creds: dict, timeout=10):
         timeout=timeout, ssl_context=True)
 
 
+# ── Multi-database support ───────────────────────────────────────────────────
+# One governed 'query' tool, several wire protocols. A connection's `type`
+# maps to a driver family; anything wire-compatible shares a family (TiDB
+# and MariaDB speak MySQL protocol; Supabase and CockroachDB speak Postgres).
+# MSSQL/Oracle are NOT here on purpose — no bundled driver yet, and faking
+# support would surface as confusing runtime failures instead of an honest
+# "not yet" at registration time.
+DB_FAMILIES = {
+    "postgres": "pg", "supabase": "pg", "cockroachdb": "pg",
+    "mysql": "mysql", "tidb": "mysql", "mariadb": "mysql",
+}
+SUPPORTED_DB_TYPES = sorted(DB_FAMILIES)
+
+
+def _default_port(ctype: str) -> int:
+    fam = DB_FAMILIES.get(ctype, "pg")
+    if fam == "mysql":
+        return 4000 if ctype == "tidb" else 3306
+    return 5432
+
+
+def _mysql_connect(creds: dict, timeout=10):
+    import pymysql  # pure-python, in requirements; imported lazily so the
+    #                 postgres path never depends on it being importable
+    return pymysql.connect(
+        host=creds["host"], port=int(creds.get("port") or 3306),
+        user=creds["user"], password=creds["password"],
+        database=creds["database"], connect_timeout=timeout,
+        read_timeout=timeout * 4, write_timeout=timeout * 4,
+        ssl={"ssl": True} if creds.get("ssl", True) else None,
+        autocommit=True)
+
+
+def db_execute(ctype: str, creds: dict, sql: str, row_cap: int = 200) -> dict:
+    """Execute SQL against a registered connection of any supported type.
+    Returns the tool-proxy result shape: {ok, columns, rows, row_count,
+    truncated} on success, {ok: False, error} on failure. Never raises."""
+    fam = DB_FAMILIES.get(ctype or "postgres")
+    if fam is None:
+        return {"ok": False, "error": f"unsupported connection type '{ctype}'"}
+    try:
+        if fam == "pg":
+            con = pg_connect(creds)
+            try:
+                rows = con.run(sql)
+                cols = [c["name"] for c in (con.columns or [])]
+                rc = (con.row_count if con.row_count is not None
+                      and con.row_count >= 0 else len(rows or []))
+            finally:
+                con.close()
+        else:
+            con = _mysql_connect(creds)
+            try:
+                cur = con.cursor()
+                cur.execute(sql)
+                cols = [d[0] for d in (cur.description or [])]
+                rows = list(cur.fetchall()) if cur.description else []
+                rc = cur.rowcount if cur.rowcount >= 0 else len(rows)
+                cur.close()
+            finally:
+                con.close()
+        out_rows = [[None if v is None else str(v) for v in r]
+                    for r in (rows or [])[:row_cap]]
+        return {"ok": True, "columns": cols, "rows": out_rows,
+                "row_count": rc, "truncated": bool(rows and len(rows) > row_cap)}
+    except Exception as e:
+        return {"ok": False, "error": str(e)[:500]}
+
+
+def db_test(ctype: str, creds: dict) -> dict:
+    """Live connectivity test. {ok, latency_ms} or {ok: False, error}."""
+    import time as _t
+    t0 = _t.time()
+    r = db_execute(ctype, creds, "select 1", row_cap=1)
+    ms = int((_t.time() - t0) * 1000)
+    if r.get("ok"):
+        return {"ok": True, "latency_ms": ms}
+    return {"ok": False, "error": r.get("error", "unknown"), "latency_ms": ms}
+
+
 # ── SQL classifier ────────────────────────────────────────────────────────────
 # Fail closed: anything we can't confidently call read/write is 'admin'.
-_READ_KW = {"select", "show", "explain", "table", "values"}
+# Transaction-control verbs are read-class: they can't touch data by
+# themselves (the statements INSIDE the transaction each get classified on
+# their own — multi-statement = worst class wins), and every /v1/tools/call
+# runs on a fresh connection anyway so a lone BEGIN is a no-op. Without
+# this, an agent that politely opens a transaction before its INSERT gets
+# told it needs ADMIN for the BEGIN — observed live, very confusing.
+_READ_KW = {"select", "show", "explain", "table", "values",
+            "begin", "commit", "rollback", "savepoint", "release",
+            "start", "end", "abort"}
 _WRITE_KW = {"insert", "update", "merge", "copy"}
 # delete is grouped with DDL on purpose: destroying rows is the exact action
 # the vertical-slice demo must block for read/write-only users.

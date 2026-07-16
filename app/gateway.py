@@ -579,25 +579,10 @@ def tool_call(body: dict, user: dict = Depends(license_user)):
                         hint="an approver has been notified — retry after "
                              "approval or continue with something else")
 
-        # ALLOW — execute against the registered database.
-        result = {"ok": True}
-        try:
-            target = _policy.pg_connect(creds)
-            try:
-                rows = target.run(sql)
-                cols = [c["name"] for c in (target.columns or [])]
-                result["columns"] = cols
-                result["rows"] = [[str(v) if v is not None else None
-                                   for v in r] for r in (rows or [])[:_ROW_CAP]]
-                result["row_count"] = (target.row_count
-                                       if target.row_count is not None
-                                       and target.row_count >= 0
-                                       else len(result["rows"]))
-                result["truncated"] = bool(rows and len(rows) > _ROW_CAP)
-            finally:
-                target.close()
-        except Exception as e:
-            result = {"ok": False, "error": str(e)[:500]}
+        # ALLOW — execute against the registered database. db_execute
+        # dispatches by connection type (postgres family via pg8000, mysql
+        # family via pymysql) and never raises.
+        result = _policy.db_execute(ctype, creds, sql, row_cap=_ROW_CAP)
         _policy.audit_event(
             con, "agent", user.get("email", user["sub"]), "tool.decision",
             dict(base, decision="allow", grant_id=d.get("grant_id"),

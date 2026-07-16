@@ -29,31 +29,45 @@ ROOT_SCOPE = "00000000-0000-0000-0000-000000000002"
 
 # ── Connections ──────────────────────────────────────────────────────────────
 class ConnBody(BaseModel):
-    type: str                    # 'postgres' (vertical slice) | 'generic_mcp'
+    type: str                    # any of policy.SUPPORTED_DB_TYPES
     name: str
     description: str = ""
-    credentials: dict = {}       # postgres: {host, port, database, user, password}
+    credentials: dict = {}       # {host, port, database, user, password}
     endpoint: str = ""
 
 
-_pg_connect = policy.pg_connect
+def _validate_conn_input(ctype: str, credentials: dict):
+    if ctype not in policy.DB_FAMILIES:
+        raise HTTPException(
+            400, f"unsupported type '{ctype}' — supported: "
+                 f"{', '.join(policy.SUPPORTED_DB_TYPES)} (MSSQL/Oracle coming soon)")
+    for k in ("host", "database", "user", "password"):
+        if not credentials.get(k):
+            raise HTTPException(400, f"credentials.{k} required")
+    credentials.setdefault("port", policy._default_port(ctype))
+
+
+class TestBody(BaseModel):
+    type: str
+    credentials: dict = {}
+
+
+@router.post("/connections/test", dependencies=[Depends(admin_auth)])
+def test_connection(body: TestBody):
+    """Live connectivity test WITHOUT saving anything — powers the 'Test
+    connection' button in the register/edit forms."""
+    _validate_conn_input(body.type, body.credentials)
+    return policy.db_test(body.type, body.credentials)
 
 
 @router.post("/connections", dependencies=[Depends(admin_auth)])
 def create_connection(body: ConnBody):
-    if body.type != "postgres":
-        raise HTTPException(400, "vertical slice supports type 'postgres'")
-    for k in ("host", "database", "user", "password"):
-        if not body.credentials.get(k):
-            raise HTTPException(400, f"credentials.{k} required")
+    _validate_conn_input(body.type, body.credentials)
     # Prove the connection works BEFORE registering — a dead connection in
     # the registry would surface to developers as confusing tool failures.
-    try:
-        c = _pg_connect(body.credentials)
-        c.run("select 1")
-        c.close()
-    except Exception as e:
-        raise HTTPException(400, f"connection test failed: {e}")
+    t = policy.db_test(body.type, body.credentials)
+    if not t.get("ok"):
+        raise HTTPException(400, f"connection test failed: {t.get('error')}")
     with db() as con:
         row = con.run(
             """insert into kryex.connections
@@ -105,6 +119,52 @@ def list_connections():
              "type": r[3], "status": r[4], "created_at": str(r[5]),
              "last_introspected_at": str(r[6]) if r[6] else None,
              "tools": r[7], "grants": r[8]} for r in rows]
+
+
+class ConnUpdateBody(BaseModel):
+    id: str
+    name: str = ""               # empty = unchanged
+    description: str | None = None
+    credentials: dict | None = None   # full replacement; tested before saving
+
+
+@router.post("/connections/update", dependencies=[Depends(admin_auth)])
+def update_connection(body: ConnUpdateBody):
+    """Edit a registered connection in place. Credentials are always
+    live-tested before they replace the stored ones — an admin can't
+    accidentally brick a connection every developer is using."""
+    with db() as con:
+        row = con.run("""select type, name from kryex.connections
+                          where id = cast(:id as uuid)""", id=body.id)
+        if not row:
+            raise HTTPException(404, "connection not found")
+        ctype, old_name = row[0][0], row[0][1]
+        changed = {}
+        if body.credentials is not None:
+            _validate_conn_input(ctype, body.credentials)
+            t = policy.db_test(ctype, body.credentials)
+            if not t.get("ok"):
+                raise HTTPException(400, f"connection test failed: {t.get('error')}")
+            con.run("""update kryex.connections
+                          set credentials = cast(:c as jsonb),
+                              last_introspected_at = now()
+                        where id = cast(:id as uuid)""",
+                    c=json.dumps(body.credentials), id=body.id)
+            changed["credentials"] = "rotated"
+        if body.description is not None:
+            con.run("""update kryex.connections set description = :d
+                        where id = cast(:id as uuid)""",
+                    d=body.description, id=body.id)
+            changed["description"] = True
+        if body.name and body.name != old_name:
+            con.run("""update kryex.connections set name = :n
+                        where id = cast(:id as uuid)""", n=body.name, id=body.id)
+            changed["name"] = {"from": old_name, "to": body.name}
+        if changed:
+            policy.audit_event(con, "admin", "admin", "connection.updated",
+                               {"connection_id": body.id, "changed": changed})
+            _bump_all_manifests(con)
+    return {"ok": True, "changed": changed}
 
 
 class ConnToggleBody(BaseModel):
