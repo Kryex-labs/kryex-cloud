@@ -339,23 +339,62 @@ class DecideBody(BaseModel):
 
 @router.post("/approvals/decide", dependencies=[Depends(admin_auth)])
 def decide_approval(body: DecideBody):
+    """Decide a pending approval.
+
+    kind='access_request': approving creates the grant (unchanged).
+
+    kind='action_approval': this is a HELD TOOL CALL — the agent already
+    proposed a specific SQL statement and is blocked waiting. Approving
+    must not just flip a status flag; the whole point of approve-first is
+    that the call actually runs once a human signs off. So on approve we
+    EXECUTE the held query right here, against the connection's real
+    credentials, and store the result on the approval row — the agent's
+    next retry of the identical call (matched below in gateway.py) picks
+    up that stored result instead of creating another stuck pending
+    approval. Denying stores no result; the agent's retry sees 'denied'
+    and stops asking."""
     with db() as con:
         row = con.run(
-            """update kryex.approvals
-                  set status = :st, decided_by = 'admin', decided_at = now()
-                where id = :id and status = 'pending'
-               returning kind, subject, requested_by""",
-            st="approved" if body.approve else "denied", id=body.id)
+            """select kind, subject, requested_by from kryex.approvals
+                where id = :id and status = 'pending'""", id=body.id)
         if not row:
             raise HTTPException(404, "approval not found or already decided")
         kind, subject, uid = row[0][0], row[0][1], str(row[0][2])
+
+        if kind == "action_approval" and body.approve:
+            cid = subject.get("connection_id")
+            conn_row = con.run(
+                """select type, credentials from kryex.connections
+                    where id = cast(:cid as uuid)""", cid=cid)
+            if not conn_row:
+                raise HTTPException(404, "connection no longer exists")
+            ctype, creds = conn_row[0][0], conn_row[0][1]
+            result = policy.db_execute(ctype, creds, subject.get("sql", ""))
+            subject = {**subject, "result": result}
+            policy.audit_event(
+                con, "admin", "admin", "tool.decision",
+                {"connection": subject.get("connection"),
+                 "tool": subject.get("tool"), "decision": "allow",
+                 "via": "approval", "approval_id": body.id,
+                 "sql_head": subject.get("sql", "")[:200],
+                 "ok": result.get("ok")},
+                session_id=subject.get("session_id"))
+
+        con.run(
+            """update kryex.approvals
+                  set status = :st, decided_by = 'admin', decided_at = now(),
+                      subject = cast(:subj as jsonb)
+                where id = :id""",
+            st="approved" if body.approve else "denied", id=body.id,
+            subj=json.dumps(subject))
+
         if kind == "access_request" and body.approve:
             create_grant(GrantToolBody(
                 user_id=uid, connection_id=subject["connection_id"],
                 capability=body.capability))
         policy.audit_event(con, "admin", "admin", "approval.decided",
                            {"approval_id": body.id, "approved": body.approve,
-                            "kind": kind, "subject": subject})
+                            "kind": kind})
     return {"ok": True}
 
 

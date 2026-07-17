@@ -559,6 +559,44 @@ def tool_call(body: dict, user: dict = Depends(license_user)):
                         hint="ask your admin, or send /v1/tools/access-request")
 
         if d["decision"] == "approve":
+            # A retry of the EXACT SAME held call (same session + connection
+            # + sql) may already have been decided by an admin since the
+            # last attempt — check before creating another stuck pending
+            # row. Without this, every retry of an approved call spawned a
+            # brand-new pending approval forever, and approving one never
+            # actually let anything through (the real bug this replaces).
+            existing = con.run(
+                """select id, status, subject from kryex.approvals
+                    where kind = 'action_approval'
+                      and requested_by = cast(:uid as uuid)
+                      and subject->>'session_id' = :sid
+                      and subject->>'connection_id' = :cid
+                      and subject->>'sql' = :sql
+                    order by id desc limit 1""",
+                uid=user["sub"], sid=session_id or "", cid=cid, sql=sql[:2000])
+            if existing:
+                eid, estatus, esubject = existing[0]
+                if estatus == "approved" and "result" in (esubject or {}):
+                    _policy.audit_event(
+                        con, "agent", user.get("email", user["sub"]),
+                        "tool.decision",
+                        dict(base, decision="allow", via="approval",
+                             approval_id=eid, sql_head=sql[:200]),
+                        session_id=session_id)
+                    return dict(base, decision="allowed",
+                                result=esubject["result"], approval_id=eid)
+                if estatus == "denied":
+                    return dict(base, decision="denied",
+                                reason="the held call was denied by an admin",
+                                approval_id=eid)
+                # still pending — fall through to the same "wait" response
+                # below without inserting a duplicate row.
+                return dict(base, decision="pending_approval",
+                            approval_id=eid,
+                            hint="still waiting on admin approval — retry "
+                                 "after it's decided or continue with "
+                                 "something else")
+
             ap = con.run(
                 """insert into kryex.approvals
                        (org_id, kind, subject, requested_by)
