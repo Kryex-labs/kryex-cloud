@@ -50,14 +50,26 @@ def _validate_conn_input(ctype: str, credentials: dict):
 class TestBody(BaseModel):
     type: str
     credentials: dict = {}
+    id: str | None = None   # editing an existing connection: merge with its
+                             # stored creds so a blank password still tests
+                             # using the one already on file
 
 
 @router.post("/connections/test", dependencies=[Depends(admin_auth)])
 def test_connection(body: TestBody):
     """Live connectivity test WITHOUT saving anything — powers the 'Test
-    connection' button in the register/edit forms."""
-    _validate_conn_input(body.type, body.credentials)
-    return policy.db_test(body.type, body.credentials)
+    connection' button in both the register wizard (full creds required)
+    and the edit form (id given: merges onto the stored creds, so testing
+    a host change doesn't also require re-typing the password)."""
+    creds = dict(body.credentials)
+    if body.id:
+        with db() as con:
+            row = con.run("""select credentials from kryex.connections
+                              where id = cast(:id as uuid)""", id=body.id)
+        if row:
+            creds = {**(row[0][0] or {}), **{k: v for k, v in creds.items() if v}}
+    _validate_conn_input(body.type, creds)
+    return policy.db_test(body.type, creds)
 
 
 @router.post("/connections", dependencies=[Depends(admin_auth)])
@@ -102,12 +114,24 @@ def create_connection(body: ConnBody):
     return {"ok": True, "id": cid}
 
 
+_SAFE_CRED_FIELDS = ("host", "port", "database", "user")  # never 'password'
+
+
+def _safe_creds(creds: dict) -> dict:
+    """Everything an admin needs to recognize/edit a connection EXCEPT the
+    secret — host/port/database/user aren't sensitive the same way a
+    password is, and hiding them made the Configuration tab useless for
+    answering 'what is this actually pointed at'. password stays
+    write-only forever: never selected, never returned, by any endpoint."""
+    return {k: creds.get(k) for k in _SAFE_CRED_FIELDS}
+
+
 @router.get("/connections", dependencies=[Depends(admin_auth)])
 def list_connections():
     with db() as con:
         rows = con.run(
             """select c.id, c.name, c.description, c.type, c.status,
-                      c.created_at, c.last_introspected_at,
+                      c.created_at, c.last_introspected_at, c.credentials,
                       (select count(*) from kryex.connection_tools t
                         where t.connection_id = c.id)                as tools,
                       (select count(*) from kryex.grants g
@@ -118,39 +142,48 @@ def list_connections():
     return [{"id": str(r[0]), "name": r[1], "description": r[2],
              "type": r[3], "status": r[4], "created_at": str(r[5]),
              "last_introspected_at": str(r[6]) if r[6] else None,
-             "tools": r[7], "grants": r[8]} for r in rows]
+             "credentials": _safe_creds(r[7] or {}),
+             "tools": r[8], "grants": r[9]} for r in rows]
 
 
 class ConnUpdateBody(BaseModel):
     id: str
     name: str = ""               # empty = unchanged
     description: str | None = None
-    credentials: dict | None = None   # full replacement; tested before saving
+    credentials: dict | None = None   # merged with stored creds; tested before saving
 
 
 @router.post("/connections/update", dependencies=[Depends(admin_auth)])
 def update_connection(body: ConnUpdateBody):
     """Edit a registered connection in place. Credentials are always
     live-tested before they replace the stored ones — an admin can't
-    accidentally brick a connection every developer is using."""
+    accidentally brick a connection every developer is using.
+
+    body.credentials only needs to carry the fields being CHANGED — a blank
+    or omitted password means "keep the current one". This lets an admin
+    fix e.g. a typo'd host without having to know/retype a secret they
+    aren't rotating; whatever ends up merged is what actually gets tested,
+    so a stale password still fails loudly rather than saving silently."""
     with db() as con:
-        row = con.run("""select type, name from kryex.connections
+        row = con.run("""select type, name, credentials
+                          from kryex.connections
                           where id = cast(:id as uuid)""", id=body.id)
         if not row:
             raise HTTPException(404, "connection not found")
-        ctype, old_name = row[0][0], row[0][1]
+        ctype, old_name, existing_creds = row[0][0], row[0][1], (row[0][2] or {})
         changed = {}
         if body.credentials is not None:
-            _validate_conn_input(ctype, body.credentials)
-            t = policy.db_test(ctype, body.credentials)
+            merged = {**existing_creds, **{k: v for k, v in body.credentials.items() if v}}
+            _validate_conn_input(ctype, merged)
+            t = policy.db_test(ctype, merged)
             if not t.get("ok"):
                 raise HTTPException(400, f"connection test failed: {t.get('error')}")
             con.run("""update kryex.connections
                           set credentials = cast(:c as jsonb),
                               last_introspected_at = now()
                         where id = cast(:id as uuid)""",
-                    c=json.dumps(body.credentials), id=body.id)
-            changed["credentials"] = "rotated"
+                    c=json.dumps(merged), id=body.id)
+            changed["credentials"] = "updated"
         if body.description is not None:
             con.run("""update kryex.connections set description = :d
                         where id = cast(:id as uuid)""",
