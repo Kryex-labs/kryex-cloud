@@ -289,25 +289,46 @@ def build_manifest(con, user_id: str) -> dict:
         """select id, name, description, type from kryex.connections
             where org_id = cast(:org as uuid) and status = 'active'
             order by name""", org=org_id)
+    # Pending access-requests this user already has open, keyed by connection.
+    # Surfaced on every entry so the client can (a) shade the "request access"
+    # button instead of letting the user spam it, and (b) tell the agent it
+    # already asked — both without a second round-trip. Server-side idempotency
+    # (one pending per user+connection) still holds regardless; this is just
+    # making that state visible.
+    pend_rows = con.run(
+        """select subject->>'connection_id', subject->>'capability', id
+             from kryex.approvals
+            where kind = 'access_request' and status = 'pending'
+              and requested_by = cast(:uid as uuid)""", uid=user_id)
+    pending = {r[0]: {"capability": r[1], "approval_id": r[2]}
+               for r in pend_rows if r[0]}
     granted, stubs = [], []
     for cid, name, desc, ctype in conns:
         probe = resolve(con, user_id, str(cid), "read")
+        pr = pending.get(str(cid))
         if probe["decision"] == "deny" and probe["capability"] == "none":
-            stubs.append({"connection": name, "description": desc,
-                          "access": "none",
-                          "hint": "request access from your admin"})
+            stub = {"connection": name, "description": desc,
+                    "access": "none",
+                    "hint": "request access from your admin"}
+            if pr:
+                stub["pending_request"] = pr
+            stubs.append(stub)
             continue
         tools = con.run(
             """select id, tool_name, description, schema_json, op_class
                  from kryex.connection_tools
                 where connection_id = :cid and status = 'active'
                 order by tool_name""", cid=str(cid))
-        granted.append({
+        entry = {
             "connection": name, "connection_id": str(cid), "type": ctype,
             "description": desc, "capability": probe["capability"],
             "approve_first": bool(probe.get("approve_first")),
             "tools": [{"id": t[0], "name": t[1], "description": t[2],
-                       "schema": t[3], "op_class": t[4]} for t in tools]})
+                       "schema": t[3], "op_class": t[4]} for t in tools]}
+        if pr:
+            # A pending upgrade request (e.g. has read, asked for write).
+            entry["pending_request"] = pr
+        granted.append(entry)
     ver = con.run(
         """insert into kryex.manifest_versions (user_id) values (:uid)
            on conflict (user_id) do update set user_id = excluded.user_id

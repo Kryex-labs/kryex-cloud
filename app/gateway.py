@@ -112,7 +112,17 @@ async def chat_completions(request: Request, user: dict = Depends(license_user))
     with db() as con:
         rows = [r for r in _allowed_models(con, user_id) if r[0] == model_key]
         if not rows:
-            raise HTTPException(404, f"Model '{model_key}' not available on your plan")
+            # 403, not 404: the model EXISTS — the caller just isn't granted
+            # it (revoked, or never granted). 404 read as "unknown model" and
+            # the client surfaced it as a mystery error instead of an access
+            # issue. A structured `code` lets the client show a precise
+            # "request access" affordance rather than guessing from the text.
+            raise HTTPException(403, detail={
+                "code": "model_access_denied",
+                "message": f"You don't have access to '{model_key}'. "
+                           "Request access from your admin, or pick another model.",
+                "model": model_key,
+            })
         _, _, kind, base_url, upstream_model, api_key, api_version = rows[0]
 
         # Admin-set per-user-per-model override takes precedence over the
@@ -636,6 +646,10 @@ def tool_access_request(body: dict, user: dict = Depends(license_user)):
     pending request per (user, connection)."""
     ref = str(body.get("connection") or "")
     capability = str(body.get("capability") or "read")
+    # Business justification for the approver. Enterprise access reviews need
+    # a documented reason — capped so a runaway agent/client can't bloat the
+    # approval row. Stored on the approval subject so the admin sees WHY.
+    reason = str(body.get("reason") or "").strip()[:1000]
     if capability not in _policy.CAP:
         raise HTTPException(400, "bad capability")
     with db() as con:
@@ -652,6 +666,10 @@ def tool_access_request(body: dict, user: dict = Depends(license_user)):
         if pending:
             return {"ok": True, "status": "already_pending",
                     "approval_id": pending[0][0]}
+        subj = {"connection_id": cid, "connection": cname,
+                "capability": capability}
+        if reason:
+            subj["reason"] = reason
         ap = con.run(
             """insert into kryex.approvals
                    (org_id, kind, subject, requested_by)
@@ -659,11 +677,10 @@ def tool_access_request(body: dict, user: dict = Depends(license_user)):
                        cast(:subj as jsonb), cast(:uid as uuid))
                returning id""",
             org=_policy.DEFAULT_ORG, uid=user["sub"],
-            subj=json.dumps({"connection_id": cid, "connection": cname,
-                             "capability": capability}))
+            subj=json.dumps(subj))
         _policy.audit_event(
             con, "user", user.get("email", user["sub"]),
             "access_request.created",
             {"connection": cname, "capability": capability,
-             "approval_id": ap[0][0]})
+             "reason": reason, "approval_id": ap[0][0]})
     return {"ok": True, "status": "pending", "approval_id": ap[0][0]}
