@@ -27,7 +27,11 @@ _UPSTREAM_TIMEOUT = (5, 300)   # connect, read
 
 
 # ── License auth ─────────────────────────────────────────────────────────────
+_debug_timing_ctx: "contextvars.ContextVar" = __import__("contextvars").ContextVar("_debug_timing_ctx", default=None)
+
+
 def license_user(authorization: str = Header(...)) -> dict:
+    _t0 = time.time()
     if not authorization.startswith("Bearer "):
         raise HTTPException(401, "Bearer license required")
     try:
@@ -36,6 +40,7 @@ def license_user(authorization: str = Header(...)) -> dict:
         raise HTTPException(401, "License expired — sign in again")
     except Exception:
         raise HTTPException(401, "Invalid license")
+    _t_decode = time.time() - _t0
     # The JWT signature alone only proves the license WAS valid when issued
     # (it's valid for LICENSE_TTL_HOURS = 24h) — it says nothing about
     # whether the account has since been suspended. Suspending someone in
@@ -45,6 +50,11 @@ def license_user(authorization: str = Header(...)) -> dict:
     with db() as con:
         status = con.run(
             "select status from kryex.profiles where user_id = :uid", uid=claims["sub"])
+    _t_status = time.time() - _t0
+    try:
+        _debug_timing_ctx.set({"jwt_decode": round(_t_decode, 3), "status_db": round(_t_status - _t_decode, 3)})
+    except Exception:
+        pass
     if not status or status[0][0] != "active":
         raise HTTPException(403, "Account suspended")
     return claims   # sub, email, tier, quota_class
@@ -541,9 +551,12 @@ def _browser_tool_call(con, user: dict, cid: str, cname: str, tool: str,
     <webview> runs on the user's own desktop, so an "allowed" response
     carries no result payload — it's purely the go-ahead for the desktop
     app to perform the action locally."""
+    import time as _time
+    _t0 = _time.time()
     url = str(args.get("url") or "")
     required = _policy.classify_browser_action(tool)
     d = _policy.resolve(con, user["sub"], cid, required, tool_row_id=tool_row_id)
+    _t_resolve = _time.time() - _t0
     base = {"connection": cname, "tool": tool, "op_class": required,
             "capability": d["capability"], "reason": d["reason"]}
 
@@ -620,11 +633,19 @@ def _browser_tool_call(con, user: dict, cid: str, cname: str, tool: str,
                      grant_id=d.get("grant_id")), session_id=session_id)
             return dict(base, decision="denied", reason=domain["reason"])
 
+    _t_domain = _time.time() - _t0
     _policy.audit_event(
         con, "agent", user.get("email", user["sub"]), "tool.decision",
         dict(base, decision="allow", url=url, grant_id=d.get("grant_id")),
         session_id=session_id)
-    return dict(base, decision="allowed", grant_id=d.get("grant_id"))
+    _t_audit = _time.time() - _t0
+    _lic_timing = _debug_timing_ctx.get()
+    return dict(base, decision="allowed", grant_id=d.get("grant_id"),
+                _debug_timing={"license_user": _lic_timing,
+                               "resolve": round(_t_resolve, 3),
+                               "domain_check": round(_t_domain - _t_resolve, 3),
+                               "audit_event": round(_t_audit - _t_domain, 3),
+                               "total_in_handler": round(_t_audit, 3)})
 
 
 @router.post("/v1/tools/call")
