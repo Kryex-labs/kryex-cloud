@@ -237,7 +237,18 @@ def _host_matches(host: str, pattern: str) -> bool:
     """Exact match, or a '*.example.com' pattern matching any subdomain —
     deliberately NOT the bare apex too (an explicit 'example.com' entry
     covers that separately), matching the convention most enterprise proxy
-    allowlists already use so admins aren't learning a new syntax."""
+    allowlists already use so admins aren't learning a new syntax.
+
+    One deliberate exception to "no implicit apex/subdomain coverage": a
+    bare 'www.' prefix is treated as the same site as its apex in EITHER
+    direction. Reproduced live: an admin added 'youtube.com' to an
+    allowlist and a real navigate to it got redirected/typed as
+    'www.youtube.com' (the overwhelmingly common real-world address for
+    that and most consumer sites) and was denied as "not on the approved
+    domain list" despite the admin's obvious intent. Every OTHER subdomain
+    still requires its own explicit '*.sub.example.com' entry — only the
+    single 'www.' case is folded in, since it's not really a different
+    site, just the historical default hostname convention."""
     host = (host or "").lower()
     pattern = (pattern or "").lower().strip()
     if not pattern:
@@ -245,7 +256,10 @@ def _host_matches(host: str, pattern: str) -> bool:
     if pattern.startswith("*."):
         suffix = pattern[1:]                      # ".example.com"
         return host.endswith(suffix) and host != suffix.lstrip(".")
-    return host == pattern
+    if host == pattern:
+        return True
+    strip_www = lambda h: h[4:] if h.startswith("www.") else h
+    return strip_www(host) == strip_www(pattern)
 
 
 def browser_domain_check(credentials: dict, url: str) -> dict:
@@ -257,8 +271,21 @@ def browser_domain_check(credentials: dict, url: str) -> dict:
     from urllib.parse import urlparse
     creds = credentials or {}
     mode = creds.get("domain_mode", "full")
+    raw = (url or "").strip()
+    # urlparse only recognizes a host when a scheme is present — "youtube.com"
+    # parses with hostname=None (the whole string lands in .path instead),
+    # so every schemeless call was failing closed as "no navigable host"
+    # regardless of domain_mode/allowlist content. Reproduced live: a real
+    # session got "[Browser access denied by org policy] no navigable host
+    # in URL" for both 'youtube.com' and 'github.com', even though both were
+    # on the allowlist — the desktop's own browser_navigate tool explicitly
+    # documents bare hosts as valid ("scheme is added automatically" by the
+    # LOCAL navigate()), so this check must normalize the same way or it's
+    # strictly stricter than what actually gets navigated to.
+    if raw and "://" not in raw:
+        raw = "https://" + raw
     try:
-        host = (urlparse(url or "").hostname or "").lower()
+        host = (urlparse(raw).hostname or "").lower()
     except Exception:
         host = ""
     if not host:
