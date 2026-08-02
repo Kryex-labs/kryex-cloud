@@ -209,9 +209,10 @@ def classify_sql(sql: str) -> str:
 #   {"domain_mode": "blocked" | "allowlist" | "full",
 #    "domains": ["example.com", "*.example.com"],
 #    "allow_localhost": true}
-BROWSER_WRITE_ACTIONS = {"click", "type", "new_tab", "switch_tab", "close_tab"}
+BROWSER_WRITE_ACTIONS = {"click", "type"}
 BROWSER_READ_ACTIONS = {"navigate", "read_page", "get_console",
-                        "network_requests", "screenshot", "list_tabs"}
+                        "network_requests", "screenshot", "list_tabs",
+                        "new_tab", "switch_tab", "close_tab"}
 BROWSER_DOMAIN_MODES = ("blocked", "allowlist", "full")
 
 

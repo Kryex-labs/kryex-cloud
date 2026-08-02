@@ -91,9 +91,9 @@ BROWSER_TOOL_DEFS = [
     ("list_tabs", "List every currently open browser tab.", "read"),
     ("click", "Click an element on the current page.", "write"),
     ("type", "Set the value of an input/textarea/select on the current page.", "write"),
-    ("new_tab", "Open a new browser tab, optionally navigating it.", "write"),
-    ("switch_tab", "Make a different open tab the active one.", "write"),
-    ("close_tab", "Close an open browser tab.", "write"),
+    ("new_tab", "Open a new browser tab, optionally navigating it. Window/tab management, not page interaction — same tier as navigate.", "read"),
+    ("switch_tab", "Make a different open tab the active one. Window/tab management, not page interaction.", "read"),
+    ("close_tab", "Close an open browser tab. Window/tab management, not page interaction.", "read"),
 ]
 
 
