@@ -394,7 +394,7 @@ def build_manifest(con, user_id: str) -> dict:
         probe = resolve(con, user_id, str(cid), "read")
         pr = pending.get(str(cid))
         if probe["decision"] == "deny" and probe["capability"] == "none":
-            stub = {"connection": name, "description": desc,
+            stub = {"connection": name, "description": desc, "type": ctype,
                     "access": "none",
                     "hint": "request access from your admin"}
             if pr:
