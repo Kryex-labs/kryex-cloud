@@ -550,6 +550,30 @@ def _find_connection(con, ref: str):
     return rows[0] if rows else None
 
 
+def _find_connection_and_tool(con, ref: str, tool: str):
+    """tool_call()'s hot-path lookup, merged into one round-trip instead of
+    two (find_connection, then a separate connection_tools query) — one of
+    several such merges made after real production timing (via the
+    TEMPORARY _debug_timing instrumentation above) showed the per-stage
+    cost here is dominated by Postgres round-trip count, not query
+    complexity: Supabase sits in ap-southeast-1 while Railway's compute
+    region is elsewhere, so every extra query pays a full cross-region RTT
+    (~350-400ms observed). A LEFT JOIN so 'connection doesn't exist' and
+    'tool doesn't exist on this connection' can still be told apart from a
+    single row (tool columns come back NULL in the former case) — same
+    distinction the two-query version made via two separate 404s."""
+    rows = con.run(
+        """select c.id, c.name, c.credentials, c.type,
+                  ct.id, ct.status
+             from kryex.connections c
+             left join kryex.connection_tools ct
+               on ct.connection_id = c.id and ct.tool_name = :tool
+            where c.status = 'active'
+              and (c.name = :ref or cast(c.id as text) = :ref)""",
+        ref=ref, tool=tool)
+    return rows[0] if rows else None
+
+
 @router.get("/v1/manifest")
 def get_manifest(user: dict = Depends(license_user)):
     """Per-user tool manifest: what this user's agent may call, plus denied
@@ -683,25 +707,22 @@ def tool_call(body: dict, user: dict = Depends(license_user)):
     t_total0 = time.monotonic()   # TEMPORARY diagnostic
     t0 = time.monotonic()   # TEMPORARY diagnostic
     with db() as con:
-        row = _find_connection(con, ref)
+        row = _find_connection_and_tool(con, ref, tool)
+        _dbg_mark(st, "lookup_db", t0)   # TEMPORARY diagnostic
         if not row:
             raise HTTPException(404, f"unknown connection '{ref}'")
-        cid, cname, creds, ctype = str(row[0]), row[1], row[2], row[3]
-        trow = con.run(
-            """select id, status from kryex.connection_tools
-                where connection_id = cast(:cid as uuid)
-                  and tool_name = :tool""", cid=cid, tool=tool)
-        _dbg_mark(st, "lookup_db", t0)   # TEMPORARY diagnostic
-        if not trow:
+        cid, cname, creds, ctype, tool_id, tool_status = row
+        cid = str(cid)
+        if tool_id is None:
             raise HTTPException(404, f"unknown tool '{tool}' on '{cname}'")
-        if trow[0][1] != "active":
+        if tool_status != "active":
             # quarantined = schema drift not yet re-approved → capability NONE
             return {"decision": "denied", "connection": cname, "tool": tool,
                     "reason": "tool is quarantined pending admin re-approval"}
 
         if ctype == "browser_mcp":
             resp = _browser_tool_call(con, user, cid, cname, tool, args,
-                                      trow[0][0], creds, session_id, st)
+                                      tool_id, creds, session_id, st)
             if isinstance(resp, dict) and "_debug_timing" in resp:   # TEMPORARY diagnostic
                 resp["_debug_timing"]["total_handler"] = round(
                     time.monotonic() - t_total0, 3)
@@ -710,7 +731,7 @@ def tool_call(body: dict, user: dict = Depends(license_user)):
         sql = str(args.get("sql") or "")
         required = _policy.classify_sql(sql) if tool == "query" else "admin"
         d = _policy.resolve(con, user["sub"], cid, required,
-                            tool_row_id=trow[0][0])
+                            tool_row_id=tool_id)
 
         base = {"connection": cname, "tool": tool, "op_class": required,
                 "capability": d["capability"], "reason": d["reason"]}

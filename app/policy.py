@@ -322,20 +322,29 @@ def _principal_ids(con, user_id: str):
 
 def _grants_for(con, user_id: str, connection_id: str):
     """Active grant rows for this user (direct or via groups) touching this
-    connection at any specificity."""
-    pids = _principal_ids(con, user_id)
+    connection at any specificity. Merged into one round-trip (was
+    _principal_ids's own query + this one, 2 RTT) via a CTE — real
+    production timing (kryex-desktop's TEMPORARY _debug_timing round)
+    showed round-trip COUNT, not query complexity, dominates cost here
+    (Supabase in ap-southeast-1, Railway compute elsewhere, no query
+    pipelining — every extra query pays a full cross-region RTT)."""
     return con.run(
-        """select id, principal_kind, resource_kind, resource_id,
+        """with pids as (
+               select cast(:uid as uuid) as pid
+               union
+               select group_id from kryex.group_members where user_id = :uid
+           )
+           select id, principal_kind, resource_kind, resource_id,
                   capability, approve_first
              from kryex.grants
             where revoked_at is null
-              and principal_id = any(cast(:pids as uuid[]))
+              and principal_id in (select pid from pids)
               and (   (resource_kind = 'connection' and resource_id = :cid)
                    or (resource_kind = 'tool_class' and resource_id like :cls)
                    or (resource_kind = 'tool'       and resource_id in (
                           select cast(id as text) from kryex.connection_tools
                            where connection_id = cast(:cid as uuid))))""",
-        pids=pids, cid=str(connection_id), cls=f"{connection_id}:%")
+        uid=user_id, cid=str(connection_id), cls=f"{connection_id}:%")
 
 
 _SPECIFICITY = {"tool": 3, "tool_class": 2, "connection": 1}
