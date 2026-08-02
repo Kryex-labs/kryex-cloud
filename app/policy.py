@@ -1,16 +1,16 @@
 """
 Kryex policy engine (PDP) + manifest resolver + audit writer.
 
-This is the single decision engine described in Architecture Spec v1.0 §3.2:
-the Tool Proxy (gateway /v1/tools/call), the control plane (admin_api), and —
-later — the local runtime all ask the same three questions here:
+This is the single decision engine described in Architecture Spec v1.0 Â§3.2:
+the Tool Proxy (gateway /v1/tools/call), the control plane (admin_api), and â€”
+later â€” the local runtime all ask the same three questions here:
 
     classify_sql(sql)                       what class of operation is this?
     resolve(con, user_id, connection_id, c) may THIS user do THIS class here?
     build_manifest(con, user_id)            what should this user's agent see?
 
 Design invariants (see migrations/006):
-  * default DENY — no grant row means no access
+  * default DENY â€” no grant row means no access
   * explicit 'none' grant beats everything (explicit deny > allow)
   * most-specific resource wins: tool > tool_class > connection
   * approve_first on the winning grant turns ALLOW into PENDING_APPROVAL
@@ -27,7 +27,7 @@ DEFAULT_ORG = "00000000-0000-0000-0000-000000000001"
 
 def pg_connect(creds: dict, timeout=10):
     """Open a connection to a REGISTERED (customer) database using the
-    registry credentials — used by the connection test and the tool proxy.
+    registry credentials â€” used by the connection test and the tool proxy.
     Never used for Kryex's own DB (that's main.db())."""
     return pg8000.native.Connection(
         creds["user"], host=creds["host"], port=int(creds.get("port", 5432)),
@@ -35,11 +35,11 @@ def pg_connect(creds: dict, timeout=10):
         timeout=timeout, ssl_context=True)
 
 
-# ── Multi-database support ───────────────────────────────────────────────────
+# â”€â”€ Multi-database support  â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 # One governed 'query' tool, several wire protocols. A connection's `type`
 # maps to a driver family; anything wire-compatible shares a family (TiDB
 # and MariaDB speak MySQL protocol; Supabase and CockroachDB speak Postgres).
-# MSSQL/Oracle are NOT here on purpose — no bundled driver yet, and faking
+# MSSQL/Oracle are NOT here on purpose â€” no bundled driver yet, and faking
 # support would surface as confusing runtime failures instead of an honest
 # "not yet" at registration time.
 DB_FAMILIES = {
@@ -115,14 +115,14 @@ def db_test(ctype: str, creds: dict) -> dict:
     return {"ok": False, "error": r.get("error", "unknown"), "latency_ms": ms}
 
 
-# ── SQL classifier ────────────────────────────────────────────────────────────
+# â”€â”€ SQL classifier â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 # Fail closed: anything we can't confidently call read/write is 'admin'.
 # Transaction-control verbs are read-class: they can't touch data by
 # themselves (the statements INSIDE the transaction each get classified on
-# their own — multi-statement = worst class wins), and every /v1/tools/call
+# their own â€” multi-statement = worst class wins), and every /v1/tools/call
 # runs on a fresh connection anyway so a lone BEGIN is a no-op. Without
 # this, an agent that politely opens a transaction before its INSERT gets
-# told it needs ADMIN for the BEGIN — observed live, very confusing.
+# told it needs ADMIN for the BEGIN â€” observed live, very confusing.
 _READ_KW = {"select", "show", "explain", "table", "values",
             "begin", "commit", "rollback", "savepoint", "release",
             "start", "end", "abort"}
@@ -165,7 +165,7 @@ def _strip_sql(sql: str) -> str:
 
 def classify_sql(sql: str) -> str:
     """Return 'read' | 'write' | 'admin' for a SQL string (multi-statement =
-    the most privileged class of any statement — one governed call can't
+    the most privileged class of any statement â€” one governed call can't
     smuggle a DROP behind a SELECT)."""
     cleaned = _strip_sql(sql or "")
     worst = "read"
@@ -192,11 +192,98 @@ def classify_sql(sql: str) -> str:
         if kw in _WRITE_KW:
             worst = "write"
         elif kw not in _READ_KW:
-            return "admin"          # unknown verb → fail closed
+            return "admin"          # unknown verb â†’ fail closed
     return worst if saw_any else "admin"
 
 
-# ── Grant resolution ─────────────────────────────────────────────────────────
+# -- Browser access ----------------------------------------------------------
+# Governs the agent's browser tool (browser_navigate/click/type/...) the same
+# way classify_sql+resolve govern SQL, with one structural difference: there
+# is nothing for kryex-cloud to itself EXECUTE here. The real <webview> runs
+# on the user's own desktop machine — this is a pure decision point. A
+# browser_mcp tool_call's "allowed" response carries no result payload; it
+# just means the desktop app may proceed to perform the action locally.
+#
+# A browser_mcp connection's `credentials` jsonb holds a domain policy
+# instead of DB creds:
+#   {"domain_mode": "blocked" | "allowlist" | "full",
+#    "domains": ["example.com", "*.example.com"],
+#    "allow_localhost": true}
+BROWSER_WRITE_ACTIONS = {"click", "type", "new_tab", "switch_tab", "close_tab"}
+BROWSER_READ_ACTIONS = {"navigate", "read_page", "get_console",
+                        "network_requests", "screenshot", "list_tabs"}
+BROWSER_DOMAIN_MODES = ("blocked", "allowlist", "full")
+
+
+def classify_browser_action(tool: str) -> str:
+    """Return 'read' | 'write' | 'admin' for a browser tool name. An
+    unrecognized name fails closed to 'admin' (the highest bar) — same
+    invariant as classify_sql's unknown-verb handling: a future desktop-app
+    update that adds a new browser action must never silently resolve as
+    low-privilege just because this classifier hasn't been taught it yet."""
+    t = (tool or "").strip().lower()
+    if t in BROWSER_WRITE_ACTIONS:
+        return "write"
+    if t in BROWSER_READ_ACTIONS:
+        return "read"
+    return "admin"
+
+
+_LOCALHOST_HOSTS = {"localhost", "127.0.0.1", "0.0.0.0", "::1"}
+
+
+def _host_matches(host: str, pattern: str) -> bool:
+    """Exact match, or a '*.example.com' pattern matching any subdomain —
+    deliberately NOT the bare apex too (an explicit 'example.com' entry
+    covers that separately), matching the convention most enterprise proxy
+    allowlists already use so admins aren't learning a new syntax."""
+    host = (host or "").lower()
+    pattern = (pattern or "").lower().strip()
+    if not pattern:
+        return False
+    if pattern.startswith("*."):
+        suffix = pattern[1:]                      # ".example.com"
+        return host.endswith(suffix) and host != suffix.lstrip(".")
+    return host == pattern
+
+
+def browser_domain_check(credentials: dict, url: str) -> dict:
+    """Evaluate a target URL against a browser_mcp connection's stored
+    domain policy. Returns {"allowed": bool, "reason": str}. Fails CLOSED
+    on anything unparseable rather than letting a malformed URL slip
+    through — the same default-deny invariant every grant resolution in
+    this file already follows."""
+    from urllib.parse import urlparse
+    creds = credentials or {}
+    mode = creds.get("domain_mode", "full")
+    try:
+        host = (urlparse(url or "").hostname or "").lower()
+    except Exception:
+        host = ""
+    if not host:
+        return {"allowed": False, "reason": "no navigable host in URL"}
+
+    if host in _LOCALHOST_HOSTS and creds.get("allow_localhost", True):
+        return {"allowed": True,
+                "reason": "localhost is always allowed unless explicitly disabled"}
+
+    if mode == "full":
+        return {"allowed": True, "reason": "policy mode is full (open internet)"}
+    if mode == "blocked":
+        return {"allowed": False,
+                "reason": "policy mode is blocked — no external browsing permitted"}
+    if mode == "allowlist":
+        for pattern in (creds.get("domains") or []):
+            if _host_matches(host, pattern):
+                return {"allowed": True,
+                        "reason": f"host matches allowlist entry '{pattern}'"}
+        return {"allowed": False,
+                "reason": f"'{host}' is not on the approved domain list"}
+    # Unknown/malformed mode — fail closed rather than silently allowing.
+    return {"allowed": False, "reason": f"unrecognized domain_mode '{mode}'"}
+
+
+# â”€â”€ Grant resolution â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 def _principal_ids(con, user_id: str):
     """user_id plus every group the user belongs to."""
     gids = con.run(
@@ -234,7 +321,7 @@ def resolve(con, user_id: str, connection_id: str, required: str,
     rows = _grants_for(con, user_id, connection_id)
     if not rows:
         return {"decision": "deny", "capability": "none", "grant_id": None,
-                "reason": "no grant — you have no access to this connection"}
+                "reason": "no grant â€” you have no access to this connection"}
 
     # keep only rows addressing this tool when tool-specific rows exist
     best_spec = 0
@@ -250,7 +337,7 @@ def resolve(con, user_id: str, connection_id: str, required: str,
                         and r[3] != str(tool_row_id))]
     if not winners:
         return {"decision": "deny", "capability": "none", "grant_id": None,
-                "reason": "no grant — you have no access to this connection"}
+                "reason": "no grant â€” you have no access to this connection"}
 
     # explicit deny beats everything at the winning specificity
     for r in winners:
@@ -268,7 +355,7 @@ def resolve(con, user_id: str, connection_id: str, required: str,
     if approve_first:
         return {"decision": "approve", "capability": cap,
                 "grant_id": grant_id, "approve_first": True,
-                "reason": f"{cap.upper()} allowed with approval — "
+                "reason": f"{cap.upper()} allowed with approval â€” "
                           "waiting for an approver"}
     return {"decision": "allow", "capability": cap, "grant_id": grant_id,
             "approve_first": False,
@@ -276,7 +363,7 @@ def resolve(con, user_id: str, connection_id: str, required: str,
                       f"{required.upper()}"}
 
 
-# ── Manifest ─────────────────────────────────────────────────────────────────
+# â”€â”€ Manifest â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 def build_manifest(con, user_id: str) -> dict:
     """Per-user tool manifest: granted connections carry their tools + the
     user's effective capability; everything else appears as a denied stub
@@ -292,7 +379,7 @@ def build_manifest(con, user_id: str) -> dict:
     # Pending access-requests this user already has open, keyed by connection.
     # Surfaced on every entry so the client can (a) shade the "request access"
     # button instead of letting the user spam it, and (b) tell the agent it
-    # already asked — both without a second round-trip. Server-side idempotency
+    # already asked â€” both without a second round-trip. Server-side idempotency
     # (one pending per user+connection) still holds regardless; this is just
     # making that state visible.
     pend_rows = con.run(
@@ -344,7 +431,7 @@ def bump_manifest(con, user_id: str):
                      computed_at = now()""", uid=user_id)
 
 
-# ── Audit ────────────────────────────────────────────────────────────────────
+# â”€â”€ Audit â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 def audit_event(con, actor_kind: str, actor_id: str, kind: str,
                 payload: dict, org_id: str = DEFAULT_ORG,
                 session_id: str = None, scope_id: str = None):

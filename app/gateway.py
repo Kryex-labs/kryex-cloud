@@ -527,6 +527,106 @@ def get_manifest(user: dict = Depends(license_user)):
         return _policy.build_manifest(con, user["sub"])
 
 
+def _browser_tool_call(con, user: dict, cid: str, cname: str, tool: str,
+                       args: dict, tool_row_id, creds: dict,
+                       session_id: str | None) -> dict:
+    """The browser_mcp counterpart of the SQL path in tool_call() below —
+    same decision shapes (denied/pending_approval/allowed), same approval-
+    dance and audit_event calls, but classified by _policy.classify_browser_
+    action instead of classify_sql, and with a SECOND, orthogonal check
+    (_policy.browser_domain_check) for calls that carry a target url —
+    capability answers "can this user's agent take this KIND of action at
+    all", domain policy answers "is THIS SPECIFIC destination reachable".
+    Unlike the SQL path, there is nothing to execute here: the real
+    <webview> runs on the user's own desktop, so an "allowed" response
+    carries no result payload — it's purely the go-ahead for the desktop
+    app to perform the action locally."""
+    url = str(args.get("url") or "")
+    required = _policy.classify_browser_action(tool)
+    d = _policy.resolve(con, user["sub"], cid, required, tool_row_id=tool_row_id)
+    base = {"connection": cname, "tool": tool, "op_class": required,
+            "capability": d["capability"], "reason": d["reason"]}
+
+    if d["decision"] == "deny":
+        _policy.audit_event(
+            con, "agent", user.get("email", user["sub"]), "tool.decision",
+            dict(base, decision="deny", url=url,
+                 grant_id=d.get("grant_id")), session_id=session_id)
+        return dict(base, decision="denied", request_access=True,
+                    hint="ask your admin, or send /v1/tools/access-request")
+
+    if d["decision"] == "approve":
+        # Same retry-dedup pattern as the SQL path (see its own comment) —
+        # keyed on url instead of sql.
+        existing = con.run(
+            """select id, status, subject from kryex.approvals
+                where kind = 'action_approval'
+                  and requested_by = cast(:uid as uuid)
+                  and subject->>'session_id' = :sid
+                  and subject->>'connection_id' = :cid
+                  and subject->>'tool' = :tool
+                  and subject->>'url' = :url
+                order by id desc limit 1""",
+            uid=user["sub"], sid=session_id or "", cid=cid, tool=tool, url=url)
+        if existing:
+            eid, estatus, _esubject = existing[0]
+            if estatus == "approved":
+                _policy.audit_event(
+                    con, "agent", user.get("email", user["sub"]),
+                    "tool.decision",
+                    dict(base, decision="allow", via="approval",
+                         approval_id=eid, url=url), session_id=session_id)
+                return dict(base, decision="allowed", approval_id=eid)
+            if estatus == "denied":
+                return dict(base, decision="denied",
+                            reason="the held call was denied by an admin",
+                            approval_id=eid)
+            return dict(base, decision="pending_approval", approval_id=eid,
+                        hint="still waiting on admin approval — retry "
+                             "after it's decided or continue with "
+                             "something else")
+
+        ap = con.run(
+            """insert into kryex.approvals
+                   (org_id, kind, subject, requested_by)
+               values (cast(:org as uuid), 'action_approval',
+                       cast(:subj as jsonb), cast(:uid as uuid))
+               returning id""",
+            org=_policy.DEFAULT_ORG, uid=user["sub"],
+            subj=json.dumps({"connection_id": cid, "connection": cname,
+                             "tool": tool, "op_class": required, "url": url,
+                             "session_id": session_id}))
+        _policy.audit_event(
+            con, "agent", user.get("email", user["sub"]), "tool.decision",
+            dict(base, decision="approve", approval_id=ap[0][0], url=url),
+            session_id=session_id)
+        return dict(base, decision="pending_approval", approval_id=ap[0][0],
+                    hint="an approver has been notified — retry after "
+                         "approval or continue with something else")
+
+    # ALLOW on capability — still subject to the domain policy for any call
+    # that names a target url (navigate today; future actions that accept
+    # one inherit this for free). Actions with no url (click/type/read_page/
+    # get_console/...) act on whatever page is already loaded, which was
+    # itself only reachable because an earlier navigate already cleared
+    # this same check — nothing new to evaluate here.
+    if url:
+        domain = _policy.browser_domain_check(creds, url)
+        if not domain["allowed"]:
+            _policy.audit_event(
+                con, "agent", user.get("email", user["sub"]), "tool.decision",
+                dict(base, decision="deny", url=url,
+                     domain_reason=domain["reason"],
+                     grant_id=d.get("grant_id")), session_id=session_id)
+            return dict(base, decision="denied", reason=domain["reason"])
+
+    _policy.audit_event(
+        con, "agent", user.get("email", user["sub"]), "tool.decision",
+        dict(base, decision="allow", url=url, grant_id=d.get("grant_id")),
+        session_id=session_id)
+    return dict(base, decision="allowed", grant_id=d.get("grant_id"))
+
+
 @router.post("/v1/tools/call")
 def tool_call(body: dict, user: dict = Depends(license_user)):
     ref = str(body.get("connection") or "")
@@ -551,6 +651,10 @@ def tool_call(body: dict, user: dict = Depends(license_user)):
             # quarantined = schema drift not yet re-approved → capability NONE
             return {"decision": "denied", "connection": cname, "tool": tool,
                     "reason": "tool is quarantined pending admin re-approval"}
+
+        if ctype == "browser_mcp":
+            return _browser_tool_call(con, user, cid, cname, tool, args,
+                                      trow[0][0], creds, session_id)
 
         sql = str(args.get("sql") or "")
         required = _policy.classify_sql(sql) if tool == "query" else "admin"

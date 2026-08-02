@@ -36,6 +36,9 @@ class ConnBody(BaseModel):
     endpoint: str = ""
 
 
+BROWSER_CONN_TYPE = "browser_mcp"
+
+
 def _validate_conn_input(ctype: str, credentials: dict):
     if ctype not in policy.DB_FAMILIES:
         raise HTTPException(
@@ -47,6 +50,26 @@ def _validate_conn_input(ctype: str, credentials: dict):
     credentials.setdefault("port", policy._default_port(ctype))
 
 
+def _validate_browser_conn_input(credentials: dict):
+    """Browser connections carry a domain policy instead of DB creds — see
+    policy.browser_domain_check's docstring for the exact shape. There's no
+    live connectivity to prove here (unlike a DB host:port), so this is
+    pure shape validation, mutating `credentials` in place to fill in
+    defaults the same way _validate_conn_input does for `port`."""
+    mode = credentials.get("domain_mode", "full")
+    if mode not in policy.BROWSER_DOMAIN_MODES:
+        raise HTTPException(
+            400, f"domain_mode must be one of "
+                 f"{', '.join(policy.BROWSER_DOMAIN_MODES)}")
+    domains = credentials.get("domains") or []
+    if not isinstance(domains, list) or not all(isinstance(d, str) for d in domains):
+        raise HTTPException(400, "domains must be a list of strings")
+    if mode == "allowlist" and not domains:
+        raise HTTPException(400, "allowlist mode requires at least one domain")
+    credentials["domains"] = domains
+    credentials.setdefault("allow_localhost", True)
+
+
 class TestBody(BaseModel):
     type: str
     credentials: dict = {}
@@ -55,12 +78,36 @@ class TestBody(BaseModel):
                              # using the one already on file
 
 
+# tool_name, description, op_class — mirrors the single 'query' tool a DB
+# connection gets, except a browser connection's action set is fixed and
+# known up front (unlike SQL, there's nothing to introspect), so every row
+# is pre-classified rather than carrying 'unknown' for per-call classification.
+BROWSER_TOOL_DEFS = [
+    ("navigate", "Open a URL in the Browser pane, subject to this connection's domain policy.", "read"),
+    ("read_page", "Get a text snapshot of the current page's interactive elements.", "read"),
+    ("get_console", "Get recent browser console messages from the current page.", "read"),
+    ("network_requests", "Get recent network requests made by the current page.", "read"),
+    ("screenshot", "Capture a PNG screenshot of the current page.", "read"),
+    ("list_tabs", "List every currently open browser tab.", "read"),
+    ("click", "Click an element on the current page.", "write"),
+    ("type", "Set the value of an input/textarea/select on the current page.", "write"),
+    ("new_tab", "Open a new browser tab, optionally navigating it.", "write"),
+    ("switch_tab", "Make a different open tab the active one.", "write"),
+    ("close_tab", "Close an open browser tab.", "write"),
+]
+
+
 @router.post("/connections/test", dependencies=[Depends(admin_auth)])
 def test_connection(body: TestBody):
     """Live connectivity test WITHOUT saving anything — powers the 'Test
     connection' button in both the register wizard (full creds required)
     and the edit form (id given: merges onto the stored creds, so testing
-    a host change doesn't also require re-typing the password)."""
+    a host change doesn't also require re-typing the password).
+
+    Browser connections have nothing to dial — a domain policy isn't a
+    network endpoint — so this is shape-validation only, returning the same
+    {"ok": true} shape a successful DB dial would, so the wizard's 'Test
+    connection' button behaves identically regardless of type."""
     creds = dict(body.credentials)
     if body.id:
         with db() as con:
@@ -68,18 +115,26 @@ def test_connection(body: TestBody):
                               where id = cast(:id as uuid)""", id=body.id)
         if row:
             creds = {**(row[0][0] or {}), **{k: v for k, v in creds.items() if v}}
+    if body.type == BROWSER_CONN_TYPE:
+        _validate_browser_conn_input(creds)
+        return {"ok": True}
     _validate_conn_input(body.type, creds)
     return policy.db_test(body.type, creds)
 
 
 @router.post("/connections", dependencies=[Depends(admin_auth)])
 def create_connection(body: ConnBody):
-    _validate_conn_input(body.type, body.credentials)
-    # Prove the connection works BEFORE registering — a dead connection in
-    # the registry would surface to developers as confusing tool failures.
-    t = policy.db_test(body.type, body.credentials)
-    if not t.get("ok"):
-        raise HTTPException(400, f"connection test failed: {t.get('error')}")
+    is_browser = body.type == BROWSER_CONN_TYPE
+    if is_browser:
+        _validate_browser_conn_input(body.credentials)
+    else:
+        _validate_conn_input(body.type, body.credentials)
+        # Prove the connection works BEFORE registering — a dead connection
+        # in the registry would surface to developers as confusing tool
+        # failures. No equivalent live check exists for a domain policy.
+        t = policy.db_test(body.type, body.credentials)
+        if not t.get("ok"):
+            raise HTTPException(400, f"connection test failed: {t.get('error')}")
     with db() as con:
         row = con.run(
             """insert into kryex.connections
@@ -91,23 +146,36 @@ def create_connection(body: ConnBody):
             org=DEFAULT_ORG, type=body.type, name=body.name,
             descr=body.description, creds=json.dumps(body.credentials))
         cid = str(row[0][0])
-        # Builtin postgres exposes one tool. op_class 'unknown' = "classified
-        # per call by the SQL classifier", and it starts ACTIVE because the
-        # admin explicitly registered it (quarantine is for upstream drift).
-        con.run(
-            """insert into kryex.connection_tools
-                   (connection_id, tool_name, description, schema_json,
-                    op_class, status)
-               values (cast(:cid as uuid), 'query',
-                       'Run SQL against this database. Reads and writes are '
-                       'authorized separately per your access level.',
-                       cast(:schema as jsonb), 'unknown', 'active')
-               on conflict (connection_id, tool_name) do nothing""",
-            cid=cid, schema=json.dumps({
-                "type": "object",
-                "properties": {"sql": {"type": "string",
-                                       "description": "SQL to execute"}},
-                "required": ["sql"]}))
+        if is_browser:
+            for tool_name, descr, op_class in BROWSER_TOOL_DEFS:
+                con.run(
+                    """insert into kryex.connection_tools
+                           (connection_id, tool_name, description,
+                            schema_json, op_class, status)
+                       values (cast(:cid as uuid), :tool, :descr,
+                               cast(:schema as jsonb), :op_class, 'active')
+                       on conflict (connection_id, tool_name) do nothing""",
+                    cid=cid, tool=tool_name, descr=descr, op_class=op_class,
+                    schema=json.dumps({"type": "object", "properties": {}}))
+        else:
+            # Builtin postgres exposes one tool. op_class 'unknown' =
+            # "classified per call by the SQL classifier", and it starts
+            # ACTIVE because the admin explicitly registered it (quarantine
+            # is for upstream drift).
+            con.run(
+                """insert into kryex.connection_tools
+                       (connection_id, tool_name, description, schema_json,
+                        op_class, status)
+                   values (cast(:cid as uuid), 'query',
+                           'Run SQL against this database. Reads and writes are '
+                           'authorized separately per your access level.',
+                           cast(:schema as jsonb), 'unknown', 'active')
+                   on conflict (connection_id, tool_name) do nothing""",
+                cid=cid, schema=json.dumps({
+                    "type": "object",
+                    "properties": {"sql": {"type": "string",
+                                           "description": "SQL to execute"}},
+                    "required": ["sql"]}))
         policy.audit_event(con, "admin", "admin", "connection.created",
                            {"connection_id": cid, "name": body.name,
                             "type": body.type})
@@ -115,15 +183,19 @@ def create_connection(body: ConnBody):
 
 
 _SAFE_CRED_FIELDS = ("host", "port", "database", "user")  # never 'password'
+_SAFE_BROWSER_CRED_FIELDS = ("domain_mode", "domains", "allow_localhost")
 
 
-def _safe_creds(creds: dict) -> dict:
-    """Everything an admin needs to recognize/edit a connection EXCEPT the
+def _safe_creds(ctype: str, creds: dict) -> dict:
+    """Everything an admin needs to recognize/edit a connection EXCEPT a
     secret — host/port/database/user aren't sensitive the same way a
     password is, and hiding them made the Configuration tab useless for
-    answering 'what is this actually pointed at'. password stays
-    write-only forever: never selected, never returned, by any endpoint."""
-    return {k: creds.get(k) for k in _SAFE_CRED_FIELDS}
+    answering 'what is this actually pointed at'. password stays write-only
+    forever: never selected, never returned, by any endpoint. A browser
+    connection's domain policy has no secret at all — every field is safe
+    to round-trip to the admin UI."""
+    fields = _SAFE_BROWSER_CRED_FIELDS if ctype == BROWSER_CONN_TYPE else _SAFE_CRED_FIELDS
+    return {k: creds.get(k) for k in fields}
 
 
 @router.get("/connections", dependencies=[Depends(admin_auth)])
@@ -142,7 +214,7 @@ def list_connections():
     return [{"id": str(r[0]), "name": r[1], "description": r[2],
              "type": r[3], "status": r[4], "created_at": str(r[5]),
              "last_introspected_at": str(r[6]) if r[6] else None,
-             "credentials": _safe_creds(r[7] or {}),
+             "credentials": _safe_creds(r[3], r[7] or {}),
              "tools": r[8], "grants": r[9]} for r in rows]
 
 
@@ -173,11 +245,23 @@ def update_connection(body: ConnUpdateBody):
         ctype, old_name, existing_creds = row[0][0], row[0][1], (row[0][2] or {})
         changed = {}
         if body.credentials is not None:
-            merged = {**existing_creds, **{k: v for k, v in body.credentials.items() if v}}
-            _validate_conn_input(ctype, merged)
-            t = policy.db_test(ctype, merged)
-            if not t.get("ok"):
-                raise HTTPException(400, f"connection test failed: {t.get('error')}")
+            if ctype == BROWSER_CONN_TYPE:
+                # A domain policy has no secret worth "leave blank to keep" —
+                # every field the admin sends is an explicit new value,
+                # including a falsy one (turning allow_localhost off,
+                # clearing the domain list back to empty). The DB path's
+                # `if v` truthy filter below would silently drop exactly
+                # those intentional changes, so this merges on `is not None`
+                # (payload omission) instead of truthiness.
+                merged = {**existing_creds,
+                         **{k: v for k, v in body.credentials.items() if v is not None}}
+                _validate_browser_conn_input(merged)
+            else:
+                merged = {**existing_creds, **{k: v for k, v in body.credentials.items() if v}}
+                _validate_conn_input(ctype, merged)
+                t = policy.db_test(ctype, merged)
+                if not t.get("ok"):
+                    raise HTTPException(400, f"connection test failed: {t.get('error')}")
             con.run("""update kryex.connections
                           set credentials = cast(:c as jsonb),
                               last_introspected_at = now()
