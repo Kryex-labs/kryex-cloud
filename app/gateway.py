@@ -10,6 +10,7 @@ Per request: verify license → resolve model + access → daily-quota check →
 proxy (pure passthrough for OpenAI-compatible upstreams; live translation for
 Anthropic-style upstreams) → record usage + bump quota counter.
 """
+import contextvars
 import json
 import time
 from datetime import date, datetime, timedelta, timezone
@@ -25,26 +26,55 @@ router = APIRouter()
 
 _UPSTREAM_TIMEOUT = (5, 300)   # connect, read
 
+# ── TEMPORARY diagnostic instrumentation ────────────────────────────────────
+# Re-added to pinpoint exactly which stage of /v1/tools/call is spending the
+# ~4.5s of server-side latency that survived the connection-pool fix. Unlike
+# the last round (commit abeec90, reverted as 9e85a64), this also covers
+# license_user's own db() round-trip and tool_call's connection-lookup
+# queries — the two stages that were dark last time and absorbed the
+# unexplained ~3.6s gap between the instrumented total and the client-
+# measured total. Remove this whole block (and its call sites, marked with
+# the same comment) once the real bottleneck is found and fixed.
+_stage_times: "contextvars.ContextVar[dict | None]" = contextvars.ContextVar(
+    "stage_times", default=None)
+
+
+def _dbg_start():
+    st = {}
+    _stage_times.set(st)
+    return st
+
+
+def _dbg_mark(st, name, t0):
+    if st is not None:
+        st[name] = round(time.monotonic() - t0, 3)
+# ─────────────────────────────────────────────────────────────────────────
+
 
 # ── License auth ─────────────────────────────────────────────────────────────
 def license_user(authorization: str = Header(...)) -> dict:
+    st = _dbg_start()   # TEMPORARY diagnostic
     if not authorization.startswith("Bearer "):
         raise HTTPException(401, "Bearer license required")
+    t0 = time.monotonic()   # TEMPORARY diagnostic
     try:
         claims = jwt.decode(authorization[7:], PUB_KEY_PEM, algorithms=["RS256"])
     except jwt.ExpiredSignatureError:
         raise HTTPException(401, "License expired — sign in again")
     except Exception:
         raise HTTPException(401, "Invalid license")
+    _dbg_mark(st, "jwt_decode", t0)   # TEMPORARY diagnostic
     # The JWT signature alone only proves the license WAS valid when issued
     # (it's valid for LICENSE_TTL_HOURS = 24h) — it says nothing about
     # whether the account has since been suspended. Suspending someone in
     # the admin panel must take effect immediately, not up to 24h later, so
     # every gateway call re-checks the LIVE profile status, same as
     # verify_supabase_user already does for /license/exchange.
+    t0 = time.monotonic()   # TEMPORARY diagnostic
     with db() as con:
         status = con.run(
             "select status from kryex.profiles where user_id = :uid", uid=claims["sub"])
+    _dbg_mark(st, "license_db", t0)   # TEMPORARY diagnostic
     if not status or status[0][0] != "active":
         raise HTTPException(403, "Account suspended")
     return claims   # sub, email, tier, quota_class
@@ -541,9 +571,12 @@ def _browser_tool_call(con, user: dict, cid: str, cname: str, tool: str,
     <webview> runs on the user's own desktop, so an "allowed" response
     carries no result payload — it's purely the go-ahead for the desktop
     app to perform the action locally."""
+    st = _stage_times.get()   # TEMPORARY diagnostic
     url = str(args.get("url") or "")
     required = _policy.classify_browser_action(tool)
+    t0 = time.monotonic()   # TEMPORARY diagnostic
     d = _policy.resolve(con, user["sub"], cid, required, tool_row_id=tool_row_id)
+    _dbg_mark(st, "resolve", t0)   # TEMPORARY diagnostic
     base = {"connection": cname, "tool": tool, "op_class": required,
             "capability": d["capability"], "reason": d["reason"]}
 
@@ -611,20 +644,28 @@ def _browser_tool_call(con, user: dict, cid: str, cname: str, tool: str,
     # itself only reachable because an earlier navigate already cleared
     # this same check — nothing new to evaluate here.
     if url:
+        t0 = time.monotonic()   # TEMPORARY diagnostic
         domain = _policy.browser_domain_check(creds, url)
+        _dbg_mark(st, "domain_check", t0)   # TEMPORARY diagnostic
         if not domain["allowed"]:
+            t0 = time.monotonic()   # TEMPORARY diagnostic
             _policy.audit_event(
                 con, "agent", user.get("email", user["sub"]), "tool.decision",
                 dict(base, decision="deny", url=url,
                      domain_reason=domain["reason"],
                      grant_id=d.get("grant_id")), session_id=session_id)
-            return dict(base, decision="denied", reason=domain["reason"])
+            _dbg_mark(st, "audit_event", t0)   # TEMPORARY diagnostic
+            return dict(base, decision="denied", reason=domain["reason"],
+                        _debug_timing=st)   # TEMPORARY diagnostic
 
+    t0 = time.monotonic()   # TEMPORARY diagnostic
     _policy.audit_event(
         con, "agent", user.get("email", user["sub"]), "tool.decision",
         dict(base, decision="allow", url=url, grant_id=d.get("grant_id")),
         session_id=session_id)
-    return dict(base, decision="allowed", grant_id=d.get("grant_id"))
+    _dbg_mark(st, "audit_event", t0)   # TEMPORARY diagnostic
+    return dict(base, decision="allowed", grant_id=d.get("grant_id"),
+                _debug_timing=st)   # TEMPORARY diagnostic
 
 
 @router.post("/v1/tools/call")
@@ -636,6 +677,9 @@ def tool_call(body: dict, user: dict = Depends(license_user)):
     if not ref or not tool:
         raise HTTPException(400, "connection and tool required")
 
+    st = _stage_times.get()   # TEMPORARY diagnostic
+    t_total0 = time.monotonic()   # TEMPORARY diagnostic
+    t0 = time.monotonic()   # TEMPORARY diagnostic
     with db() as con:
         row = _find_connection(con, ref)
         if not row:
@@ -645,6 +689,7 @@ def tool_call(body: dict, user: dict = Depends(license_user)):
             """select id, status from kryex.connection_tools
                 where connection_id = cast(:cid as uuid)
                   and tool_name = :tool""", cid=cid, tool=tool)
+        _dbg_mark(st, "lookup_db", t0)   # TEMPORARY diagnostic
         if not trow:
             raise HTTPException(404, f"unknown tool '{tool}' on '{cname}'")
         if trow[0][1] != "active":
@@ -653,8 +698,12 @@ def tool_call(body: dict, user: dict = Depends(license_user)):
                     "reason": "tool is quarantined pending admin re-approval"}
 
         if ctype == "browser_mcp":
-            return _browser_tool_call(con, user, cid, cname, tool, args,
+            resp = _browser_tool_call(con, user, cid, cname, tool, args,
                                       trow[0][0], creds, session_id)
+            if isinstance(resp, dict) and "_debug_timing" in resp:   # TEMPORARY diagnostic
+                resp["_debug_timing"]["total_handler"] = round(
+                    time.monotonic() - t_total0, 3)
+            return resp
 
         sql = str(args.get("sql") or "")
         required = _policy.classify_sql(sql) if tool == "query" else "admin"
