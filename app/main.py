@@ -13,6 +13,7 @@ Kryex's own RS256 license with tier/quota claims. Licensing is the product;
 identity is plumbing.
 """
 import os
+import queue
 import secrets
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -77,16 +78,66 @@ def _parse_db_url(url: str) -> dict:
 
 _DB = _parse_db_url(DATABASE_URL)
 
-@contextmanager
-def db():
-    con = pg8000.native.Connection(
+def _new_connection():
+    return pg8000.native.Connection(
         _DB["user"], host=_DB["host"], port=_DB["port"],
         database=_DB["database"], password=_DB["password"],
         timeout=15, ssl_context=True)
+
+
+# Every db() call used to open a brand-new pg8000 connection — a full
+# TCP+TLS handshake to Supabase, from scratch, every single time. Measured
+# live: /v1/tools/call (which opens db() TWICE — once inside license_user's
+# own dependency, once in the route handler itself) was taking 7-8s per
+# call, even though the actual queries it runs are sub-100ms once
+# connected (verified separately). That's connection-setup cost, not query
+# cost, and it was hitting EVERY governed check — manifest fetches, browser
+# domain checks, DB tool calls — everywhere db() is called, which is why
+# fixing the query count earlier (the N+1 in build_manifest) never fully
+# closed the gap.
+#
+# This is a minimal, thread-safe pool: FastAPI's sync endpoints (this file
+# has no `async def` routes) run in a worker threadpool, so concurrent
+# checkout/return across threads is real, not hypothetical — queue.Queue
+# is what makes that safe (get() removes a connection from circulation
+# until put() returns it, so two threads can never hold the same one).
+# Bounded size so a burst of concurrent requests doesn't accumulate
+# unbounded open connections against Supabase's own connection limit.
+_POOL_SIZE = int(os.environ.get("DB_POOL_SIZE", "8"))
+_pool: "queue.Queue" = queue.Queue(maxsize=_POOL_SIZE)
+
+
+@contextmanager
+def db():
+    con = None
+    try:
+        con = _pool.get_nowait()
+        con.run("select 1")   # cheap health check — a pooled connection can have been closed server-side (idle timeout) since it was returned; far cheaper than a failed query mid-request
+    except queue.Empty:
+        con = None
+    except Exception:
+        try: con.close()
+        except Exception: pass
+        con = None
+    if con is None:
+        con = _new_connection()
+    ok = True
     try:
         yield con
+    except Exception:
+        ok = False
+        raise
     finally:
-        con.close()
+        if ok:
+            try:
+                _pool.put_nowait(con)
+            except queue.Full:
+                con.close()
+        else:
+            # Don't return a connection that may be mid-transaction or in
+            # an unknown state back into circulation for someone else.
+            try: con.close()
+            except Exception: pass
 
 
 # ── Identity: verify a Supabase access token, upsert profile ─────────────────
