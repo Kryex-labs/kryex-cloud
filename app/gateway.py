@@ -10,7 +10,6 @@ Per request: verify license → resolve model + access → daily-quota check →
 proxy (pure passthrough for OpenAI-compatible upstreams; live translation for
 Anthropic-style upstreams) → record usage + bump quota counter.
 """
-import contextvars
 import json
 import time
 from datetime import date, datetime, timedelta, timezone
@@ -33,18 +32,20 @@ _UPSTREAM_TIMEOUT = (5, 300)   # connect, read
 # license_user's own db() round-trip and tool_call's connection-lookup
 # queries — the two stages that were dark last time and absorbed the
 # unexplained ~3.6s gap between the instrumented total and the client-
-# measured total. Remove this whole block (and its call sites, marked with
-# the same comment) once the real bottleneck is found and fixed.
-_stage_times: "contextvars.ContextVar[dict | None]" = contextvars.ContextVar(
-    "stage_times", default=None)
-
-
-def _dbg_start():
-    st = {}
-    _stage_times.set(st)
-    return st
-
-
+# measured total.
+#
+# NOT a contextvar this time: license_user (a FastAPI dependency) and
+# tool_call (the route handler) each run via anyio's run_in_threadpool,
+# which calls contextvars.copy_context() independently for each of them —
+# a .set() done inside license_user's worker thread never propagates back
+# to tool_call's. First version of this round used a ContextVar and every
+# call 500'd with "'NoneType' object does not support item assignment"
+# because of exactly that. Passed explicitly instead: license_user stashes
+# its timings on the returned claims dict under a throwaway key, tool_call
+# reads it back out.
+#
+# Remove this whole block (and its call sites, marked with the same
+# comment) once the real bottleneck is found and fixed.
 def _dbg_mark(st, name, t0):
     if st is not None:
         st[name] = round(time.monotonic() - t0, 3)
@@ -53,7 +54,7 @@ def _dbg_mark(st, name, t0):
 
 # ── License auth ─────────────────────────────────────────────────────────────
 def license_user(authorization: str = Header(...)) -> dict:
-    st = _dbg_start()   # TEMPORARY diagnostic
+    st = {}   # TEMPORARY diagnostic
     if not authorization.startswith("Bearer "):
         raise HTTPException(401, "Bearer license required")
     t0 = time.monotonic()   # TEMPORARY diagnostic
@@ -77,6 +78,7 @@ def license_user(authorization: str = Header(...)) -> dict:
     _dbg_mark(st, "license_db", t0)   # TEMPORARY diagnostic
     if not status or status[0][0] != "active":
         raise HTTPException(403, "Account suspended")
+    claims["_dbg_timing"] = st   # TEMPORARY diagnostic
     return claims   # sub, email, tier, quota_class
 
 
@@ -559,7 +561,7 @@ def get_manifest(user: dict = Depends(license_user)):
 
 def _browser_tool_call(con, user: dict, cid: str, cname: str, tool: str,
                        args: dict, tool_row_id, creds: dict,
-                       session_id: str | None) -> dict:
+                       session_id: str | None, st_in=None) -> dict:
     """The browser_mcp counterpart of the SQL path in tool_call() below —
     same decision shapes (denied/pending_approval/allowed), same approval-
     dance and audit_event calls, but classified by _policy.classify_browser_
@@ -571,7 +573,7 @@ def _browser_tool_call(con, user: dict, cid: str, cname: str, tool: str,
     <webview> runs on the user's own desktop, so an "allowed" response
     carries no result payload — it's purely the go-ahead for the desktop
     app to perform the action locally."""
-    st = _stage_times.get()   # TEMPORARY diagnostic
+    st = st_in   # TEMPORARY diagnostic
     url = str(args.get("url") or "")
     required = _policy.classify_browser_action(tool)
     t0 = time.monotonic()   # TEMPORARY diagnostic
@@ -677,7 +679,7 @@ def tool_call(body: dict, user: dict = Depends(license_user)):
     if not ref or not tool:
         raise HTTPException(400, "connection and tool required")
 
-    st = _stage_times.get()   # TEMPORARY diagnostic
+    st = user.get("_dbg_timing") or {}   # TEMPORARY diagnostic
     t_total0 = time.monotonic()   # TEMPORARY diagnostic
     t0 = time.monotonic()   # TEMPORARY diagnostic
     with db() as con:
@@ -699,7 +701,7 @@ def tool_call(body: dict, user: dict = Depends(license_user)):
 
         if ctype == "browser_mcp":
             resp = _browser_tool_call(con, user, cid, cname, tool, args,
-                                      trow[0][0], creds, session_id)
+                                      trow[0][0], creds, session_id, st)
             if isinstance(resp, dict) and "_debug_timing" in resp:   # TEMPORARY diagnostic
                 resp["_debug_timing"]["total_handler"] = round(
                     time.monotonic() - t_total0, 3)
