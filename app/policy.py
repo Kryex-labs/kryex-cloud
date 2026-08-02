@@ -319,6 +319,15 @@ def resolve(con, user_id: str, connection_id: str, required: str,
     'admin'). Returns {decision, capability, grant_id, approve_first, reason}
     with decision in 'allow' | 'deny' | 'approve'."""
     rows = _grants_for(con, user_id, connection_id)
+    return _resolve_from_rows(rows, required, tool_row_id)
+
+
+def _resolve_from_rows(rows, required: str, tool_row_id=None) -> dict:
+    """Pure decision logic, factored out of resolve() so build_manifest()
+    can call it against ALREADY-FETCHED rows (see _all_grants_and_tools)
+    instead of re-querying the grants table once per connection. Row shape
+    and semantics are identical to what _grants_for returns â€” this is a
+    behavior-preserving extraction, not a logic change."""
     if not rows:
         return {"decision": "deny", "capability": "none", "grant_id": None,
                 "reason": "no grant â€” you have no access to this connection"}
@@ -364,6 +373,58 @@ def resolve(con, user_id: str, connection_id: str, required: str,
 
 
 # â”€â”€ Manifest â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+def _all_grants_and_tools(con, user_id: str, connection_ids: list):
+    """Everything build_manifest() needs from the grants/tools tables, in a
+    CONSTANT number of round-trips regardless of how many connections the
+    org has â€” the org-wide manifest used to call resolve() (2 queries:
+    _principal_ids + the grants query) AND a tools query PER CONNECTION,
+    i.e. O(2N + granted) round-trips to Postgres. Confirmed live this was
+    already the dominant cost of /v1/manifest at ~10s with a handful of
+    connections (see kryex-desktop's kryex_mcp.py comment on the same
+    endpoint) â€” adding a 5th connection (a Web Access / browser_mcp entry
+    with 11 tool rows instead of 1) pushed it past the client's 10s
+    timeout, turning "slow" into "always times out". Batches to exactly 3
+    queries total: principal ids once, ALL of the principal's grants once
+    (unfiltered by connection â€” a user's total grant count is tiny, this
+    is cheap even summed across every connection), and every ACTIVE tool
+    row for every org connection once. build_manifest() then slices these
+    in Python per connection instead of re-querying."""
+    pids = _principal_ids(con, user_id)
+    grants = con.run(
+        """select id, principal_kind, resource_kind, resource_id,
+                  capability, approve_first
+             from kryex.grants
+            where revoked_at is null
+              and principal_id = any(cast(:pids as uuid[]))""",
+        pids=pids)
+    tools = con.run(
+        """select id, connection_id, tool_name, description, schema_json, op_class
+             from kryex.connection_tools
+            where connection_id = any(cast(:cids as uuid[])) and status = 'active'
+            order by tool_name""",
+        cids=[str(c) for c in connection_ids]) if connection_ids else []
+    tool_to_conn = {str(t[0]): str(t[1]) for t in tools}
+    tools_by_conn: dict = {}
+    for t in tools:
+        tools_by_conn.setdefault(str(t[1]), []).append(t)
+    return grants, tool_to_conn, tools_by_conn
+
+
+def _grants_for_connection(all_grants, tool_to_conn: dict, connection_id: str):
+    """Slice the pre-fetched, org-wide grants list down to rows touching ONE
+    connection â€” the same filter _grants_for's SQL WHERE clause applied in
+    Postgres, just done in Python against rows already in memory. Row order
+    doesn't matter to _resolve_from_rows (it takes a max() over winners), so
+    slicing in Python is behavior-identical to the original per-connection
+    query."""
+    cid = str(connection_id)
+    prefix = f"{cid}:"
+    return [r for r in all_grants
+            if (r[2] == "connection" and r[3] == cid)
+            or (r[2] == "tool_class" and str(r[3]).startswith(prefix))
+            or (r[2] == "tool" and tool_to_conn.get(str(r[3])) == cid)]
+
+
 def build_manifest(con, user_id: str) -> dict:
     """Per-user tool manifest: granted connections carry their tools + the
     user's effective capability; everything else appears as a denied stub
@@ -389,9 +450,12 @@ def build_manifest(con, user_id: str) -> dict:
               and requested_by = cast(:uid as uuid)""", uid=user_id)
     pending = {r[0]: {"capability": r[1], "approval_id": r[2]}
                for r in pend_rows if r[0]}
+    all_grants, tool_to_conn, tools_by_conn = _all_grants_and_tools(
+        con, user_id, [cid for cid, *_ in conns])
     granted, stubs = [], []
     for cid, name, desc, ctype in conns:
-        probe = resolve(con, user_id, str(cid), "read")
+        rows = _grants_for_connection(all_grants, tool_to_conn, str(cid))
+        probe = _resolve_from_rows(rows, "read")
         pr = pending.get(str(cid))
         if probe["decision"] == "deny" and probe["capability"] == "none":
             stub = {"connection": name, "description": desc, "type": ctype,
@@ -401,17 +465,13 @@ def build_manifest(con, user_id: str) -> dict:
                 stub["pending_request"] = pr
             stubs.append(stub)
             continue
-        tools = con.run(
-            """select id, tool_name, description, schema_json, op_class
-                 from kryex.connection_tools
-                where connection_id = :cid and status = 'active'
-                order by tool_name""", cid=str(cid))
+        tools = tools_by_conn.get(str(cid), [])
         entry = {
             "connection": name, "connection_id": str(cid), "type": ctype,
             "description": desc, "capability": probe["capability"],
             "approve_first": bool(probe.get("approve_first")),
-            "tools": [{"id": t[0], "name": t[1], "description": t[2],
-                       "schema": t[3], "op_class": t[4]} for t in tools]}
+            "tools": [{"id": t[0], "name": t[2], "description": t[3],
+                       "schema": t[4], "op_class": t[5]} for t in tools]}
         if pr:
             # A pending upgrade request (e.g. has read, asked for write).
             entry["pending_request"] = pr
