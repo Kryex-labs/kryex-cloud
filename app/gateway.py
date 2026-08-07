@@ -73,6 +73,40 @@ def list_models(user: dict = Depends(license_user)):
                       "display_name": r[1]} for r in rows]}
 
 
+@router.get("/v1/usage/summary")
+def usage_summary(days: int = 14, user: dict = Depends(license_user)):
+    """Per-user usage history for the desktop app's own Usage settings page.
+    Same tables and shape as admin_api.usage_summary, but scoped to the
+    caller's own user_id via their license JWT instead of the admin token —
+    the desktop app ships to every end user, so it must never be able to see
+    (or even ask for) anyone else's data the way the admin endpoint can."""
+    since = date.today() - timedelta(days=max(1, min(days, 90)))
+    uid = user["sub"]
+    with db() as con:
+        daily = con.run(
+            """select ts::date::text, model, sum(tokens_in+tokens_out), count(*)
+                 from kryex.gateway_usage
+                where ts >= :s and user_id = cast(:uid as uuid)
+                group by 1,2 order by 1,2""", s=since, uid=uid)
+        recent = con.run(
+            """select ts::text, model, tokens_in, tokens_out, duration_ms, status
+                 from kryex.gateway_usage
+                where user_id = cast(:uid as uuid)
+                order by ts desc limit 50""", uid=uid)
+        today_row = con.run(
+            "select coalesce(tokens_used,0) from kryex.quota_counters "
+            "where user_id = cast(:uid as uuid) and day = :d", uid=uid, d=date.today())
+    return {
+        "tier": user.get("tier", "free"),
+        "quota_class": int(user.get("quota_class") or 0),
+        "tokens_today": today_row[0][0] if today_row else 0,
+        "daily": [{"day": r[0], "model": r[1], "tokens": r[2], "requests": r[3]}
+                  for r in daily],
+        "recent": [{"ts": r[0], "model": r[1], "tokens_in": r[2], "tokens_out": r[3],
+                    "duration_ms": r[4], "status": r[5]} for r in recent],
+    }
+
+
 @router.post("/v1/access-request")
 def request_access(body: dict, user: dict = Depends(license_user)):
     """Extension calls this when a chat call hits a quota 429 and the user
