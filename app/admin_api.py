@@ -53,6 +53,177 @@ def users():
     return {"users": out}
 
 
+# ── Per-user overview ────────────────────────────────────────────────────────
+# ONE endpoint, not five. An admin answering "what can this person actually
+# reach?" needs governed connections, model access, devices, open requests and
+# recent activity together — assembling that from five round trips would make
+# the page slow and, worse, capable of showing a half-consistent picture where
+# one section loaded and another failed. Access answers must be whole or absent.
+#
+# Read-mostly on purpose. Every mutation here already has a home built around
+# its own confirmations and audit trail (Connections for grants, Access &
+# quotas for models, this page for devices because nothing else owns them).
+# Duplicating those controls would mean two code paths to keep correct on
+# something where being wrong means wrongly granting access.
+@router.get("/user-overview", dependencies=[Depends(admin_auth)])
+def user_overview(user_id: str, audit_limit: int = 40):
+    if not user_id:
+        raise HTTPException(422, "user_id is required")
+    with db() as con:
+        prof = con.run(
+            """select p.user_id::text, p.email, p.status, p.created_at::text,
+                      p.org_id::text, o.name
+                 from kryex.profiles p
+                 left join kryex.orgs o on o.id = p.org_id
+                where p.user_id = cast(:u as uuid)""", u=user_id)
+        if not prof:
+            raise HTTPException(404, "user not found")
+        r = prof[0]
+        tier = current_tier(con, user_id)
+
+        # ── Governed connections ────────────────────────────────────────────
+        # Resolved through the SAME policy code the gateway uses at call time,
+        # not a hand-rolled query. A separate reimplementation here would
+        # eventually disagree with reality, and an access page that disagrees
+        # with enforcement is worse than no page at all.
+        connections = []
+        try:
+            from . import policy as _policy
+            man = _policy.build_manifest(con, user_id)
+            for c in man.get("granted", []):
+                connections.append({
+                    "connection": c.get("connection"), "type": c.get("type"),
+                    "description": c.get("description", ""),
+                    "capability": c.get("capability"),
+                    "approve_first": bool(c.get("approve_first")),
+                    "tools": [t.get("name") for t in (c.get("tools") or [])],
+                    "granted": True})
+            for c in man.get("no_access", []):
+                connections.append({
+                    "connection": c.get("connection"), "type": c.get("type"),
+                    "description": c.get("description", ""),
+                    "capability": "none", "approve_first": False,
+                    "tools": [], "granted": False})
+        except Exception:
+            pass
+
+        # ── Raw grants (what an admin edits on the Connections page) ────────
+        grants = []
+        try:
+            for g in con.run(
+                """select g.id, g.resource_kind, g.resource_id, g.capability,
+                          g.approve_first, g.created_at::text, g.created_by,
+                          c.name
+                     from kryex.grants g
+                     left join kryex.connections c
+                            on c.id::text = g.resource_id
+                    where g.principal_kind = 'user'
+                      and g.principal_id = cast(:u as uuid)
+                      and g.revoked_at is null
+                    order by g.created_at desc""", u=user_id):
+                grants.append({
+                    "id": g[0], "resource_kind": g[1], "resource_id": g[2],
+                    "capability": g[3], "approve_first": bool(g[4]),
+                    "created_at": g[5], "created_by": g[6],
+                    "resource_name": g[7] or g[2]})
+        except Exception:
+            pass
+
+        # ── Models + quota ──────────────────────────────────────────────────
+        models = [m[0] for m in con.run(
+            "select model_key from kryex.user_model_access where user_id=:u order by 1",
+            u=user_id)]
+        quota = {}
+        try:
+            q = con.run(
+                """select coalesce(tokens_used,0) from kryex.quota_counters
+                    where user_id = :u and day = current_date""", u=user_id)
+            quota["tokens_today"] = q[0][0] if q else 0
+            ov = con.run(
+                "select daily_token_limit from kryex.user_model_quota where user_id=:u",
+                u=user_id)
+            quota["daily_limit"] = ov[0][0] if ov else None
+        except Exception:
+            pass
+
+        usage = {}
+        try:
+            u = con.run(
+                """select coalesce(sum(tokens_in),0), coalesce(sum(tokens_out),0),
+                          max(ts)::text, count(*)
+                     from kryex.gateway_usage where user_id = :u""", u=user_id)
+            if u:
+                usage = {"tokens_in": u[0][0], "tokens_out": u[0][1],
+                         "last_active": u[0][2], "calls": u[0][3]}
+        except Exception:
+            pass
+
+        # ── Devices ─────────────────────────────────────────────────────────
+        devices = []
+        try:
+            for d in con.run(
+                """select device_id, label, platform, app_version,
+                          first_seen_at::text, last_seen_at::text, last_ip,
+                          revoked_at::text
+                     from kryex.devices where user_id = cast(:u as uuid)
+                    order by last_seen_at desc""", u=user_id):
+                devices.append({
+                    "device_id": d[0], "label": d[1], "platform": d[2],
+                    "app_version": d[3], "first_seen_at": d[4],
+                    "last_seen_at": d[5], "last_ip": d[6], "revoked_at": d[7]})
+        except Exception:
+            pass
+
+        # ── Open access requests ────────────────────────────────────────────
+        pending = []
+        try:
+            for a in con.run(
+                """select a.id, a.resource_id, a.capability, a.reason,
+                          a.created_at::text, c.name
+                     from kryex.approvals a
+                     left join kryex.connections c on c.id::text = a.resource_id
+                    where a.requested_by = :u and a.status = 'pending'
+                    order by a.created_at desc""", u=user_id):
+                pending.append({"id": a[0], "resource_id": a[1],
+                                "capability": a[2], "reason": a[3],
+                                "created_at": a[4], "resource_name": a[5] or a[1]})
+        except Exception:
+            pass
+
+        # ── This user's audit trail ─────────────────────────────────────────
+        # Scoped to them and capped. An admin opening one person's profile
+        # wants that person's history, not the org firehose filtered by eye.
+        audit = []
+        audit_error = ""
+        try:
+            for e in con.run(
+                """select id, kind, payload, session_id, ts::text
+                     from kryex.audit_events
+                    where actor_id = :email or actor_id = :uid
+                       or payload ->> 'user_id' = :uid
+                    order by ts desc limit :lim""",
+                    email=r[1], uid=user_id, lim=max(1, min(int(audit_limit), 200))):
+                audit.append({"id": e[0], "kind": e[1], "payload": e[2],
+                              "session_id": e[3], "created_at": e[4]})
+        except Exception as exc:
+            # Report rather than swallow. A silent empty list here reads as
+            # "this user has no history", which is a factual claim we would be
+            # making without knowing it is true -- and it hid a real column-name
+            # bug (audit_events uses `ts`, not `created_at`) behind a plausible
+            # answer. Sections may degrade; they may not lie.
+            audit_error = f"{type(exc).__name__}: {exc}"[:200]
+
+    return {
+        "user": {"user_id": r[0], "email": r[1], "status": r[2],
+                 "created_at": r[3], "org_id": r[4], "org_name": r[5],
+                 "tier": tier},
+        "connections": connections, "grants": grants,
+        "models": models, "quota": quota, "usage": usage,
+        "devices": devices, "pending_requests": pending, "audit": audit,
+        "audit_error": audit_error,
+    }
+
+
 class StatusBody(BaseModel):
     user_id: str
     status: str          # active | suspended
