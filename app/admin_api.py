@@ -174,6 +174,25 @@ def user_overview(user_id: str, audit_limit: int = 40):
         except Exception:
             pass
 
+        # ── Permission mode ─────────────────────────────────────────────────
+        # Three numbers, because an admin needs to know not just what applies
+        # but WHY: the org-wide floor, this person's own override, and the
+        # resolved answer. Showing only the effective value would leave them
+        # unable to tell "everyone is on Manual" from "this one person is".
+        permission = {"org": "", "user": "", "effective": "",
+                      "modes": list(_MODE_ORDER)}
+        try:
+            from . import policy as _policy
+            permission["org"] = (_policy.org_policy(con, r[4] or "")
+                                 or {}).get("min_permission_mode", "")
+            permission["user"] = (_policy.user_code_policy(con, user_id)
+                                  or {}).get("min_permission_mode", "")
+            permission["effective"] = (
+                _policy.effective_code_policy(con, r[4] or "", user_id)
+                or {}).get("min_permission_mode", "")
+        except Exception:
+            pass
+
         # ── Open access requests ────────────────────────────────────────────
         pending = []
         try:
@@ -221,6 +240,7 @@ def user_overview(user_id: str, audit_limit: int = 40):
         "models": models, "quota": quota, "usage": usage,
         "devices": devices, "pending_requests": pending, "audit": audit,
         "audit_error": audit_error,
+        "permission": permission,
     }
 
 
@@ -239,6 +259,55 @@ def set_status(body: StatusBody):
     if not n:
         raise HTTPException(404, "user not found")
     return {"ok": True}
+
+
+class UserPolicyBody(BaseModel):
+    user_id: str
+    min_permission_mode: str = ""      # "" clears the per-user override
+
+
+@router.post("/user-policy", dependencies=[Depends(admin_auth)])
+def set_user_policy(body: UserPolicyBody):
+    """Set (or clear) one person's permission floor.
+
+    This can only TIGHTEN the org-wide setting — effective_code_policy always
+    takes the stricter side — so granting someone a looser mode here is
+    deliberately impossible. Allowing it would make a per-user convenience a
+    way around an org-wide control.
+    """
+    mode = (body.min_permission_mode or "").strip().lower()
+    if mode and mode not in _MODE_ORDER:
+        raise HTTPException(422, f"min_permission_mode must be one of {_MODE_ORDER} or empty")
+    with db() as con:
+        if mode:
+            n = con.run("""update kryex.profiles
+                              set settings = jsonb_set(
+                                    coalesce(settings, '{}'::jsonb),
+                                    '{kryex_code}',
+                                    coalesce(settings -> 'kryex_code', '{}'::jsonb)
+                                      || jsonb_build_object('min_permission_mode',
+                                                            cast(:m as text)),
+                                    true)
+                            where user_id = cast(:u as uuid)
+                        returning user_id""", m=mode, u=body.user_id)
+        else:
+            n = con.run("""update kryex.profiles
+                              set settings = coalesce(settings, '{}'::jsonb)
+                                             #- '{kryex_code,min_permission_mode}'
+                            where user_id = cast(:u as uuid)
+                        returning user_id""", u=body.user_id)
+        if not n:
+            raise HTTPException(404, "user not found")
+        try:
+            from . import policy as _policy
+            _policy.audit_event(con, "admin", "admin", "user_policy.updated",
+                                {"user_id": body.user_id, "min_permission_mode": mode})
+            # Their manifest must re-render, or the change sits invisible until
+            # that client's TTL happens to lapse.
+            _policy.bump_manifest(con, body.user_id)
+        except Exception:
+            pass
+    return {"ok": True, "user_id": body.user_id, "min_permission_mode": mode}
 
 
 # ── Kryex Code org policy ────────────────────────────────────────────────────

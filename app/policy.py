@@ -518,13 +518,60 @@ def build_manifest(con, user_id: str) -> dict:
            on conflict (user_id) do update set user_id = excluded.user_id
            returning version""", uid=user_id)
     return {"version": ver[0][0], "granted": granted, "no_access": stubs,
-            "org_policy": org_policy(con, org_id)}
+            # The manifest is already per-user, so this is the natural place to
+            # resolve org + individual policy into the ONE answer that applies
+            # to this person. The client never has to combine tiers itself.
+            "org_policy": effective_code_policy(con, org_id, user_id)}
 
 
 # Keys an admin may set org-wide for Kryex Code. Kept to an explicit allowlist:
 # orgs.settings is a free-form jsonb used for other things too, and a client
 # should never receive keys it did not ask for and cannot validate.
 _ORG_POLICY_KEYS = ("min_permission_mode",)
+
+
+# Least to most permissive. A "floor" is a CEILING on permissiveness, so the
+# stricter of two settings is the one with the lower rank.
+_MODE_RANK = {"plan": 0, "manual": 1, "accept_edits": 2, "auto": 3, "bypass": 4}
+
+
+def user_code_policy(con, user_id: str) -> dict:
+    """One person's own Kryex Code settings, from profiles.settings."""
+    try:
+        rows = con.run("select settings from kryex.profiles where user_id = cast(:u as uuid)",
+                       u=user_id)
+        settings = (rows[0][0] if rows and rows[0][0] else {}) or {}
+        if isinstance(settings, str):
+            import json as _json
+            settings = _json.loads(settings)
+        kc = (settings.get("kryex_code") or {}) if isinstance(settings, dict) else {}
+        return {k: kc[k] for k in _ORG_POLICY_KEYS if k in kc}
+    except Exception:
+        return {}
+
+
+def effective_code_policy(con, org_id: str, user_id: str) -> dict:
+    """Org policy combined with this user's own, resolved to one answer.
+
+    A per-user floor may TIGHTEN what the organization requires and may never
+    loosen it. If an org says "Manual", one person cannot be handed Bypass by
+    editing their profile — that would turn a per-user convenience into a way
+    around an org-wide control, which is exactly the shape of bug this whole
+    system exists to prevent. The stricter side always wins.
+
+    Invalid values at either tier are ignored rather than treated as maximally
+    strict: a typo must not lock someone out of modes they are entitled to.
+    """
+    org = (org_policy(con, org_id) or {}).get("min_permission_mode", "")
+    usr = (user_code_policy(con, user_id) or {}).get("min_permission_mode", "")
+    ranks = [_MODE_RANK[m] for m in (org, usr) if m in _MODE_RANK]
+    if not ranks:
+        return {}
+    strictest = min(ranks)
+    for name, rank in _MODE_RANK.items():
+        if rank == strictest:
+            return {"min_permission_mode": name}
+    return {}
 
 
 def org_policy(con, org_id: str) -> dict:
