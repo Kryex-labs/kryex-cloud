@@ -42,12 +42,36 @@ def license_user(authorization: str = Header(...)) -> dict:
     # the admin panel must take effect immediately, not up to 24h later, so
     # every gateway call re-checks the LIVE profile status, same as
     # verify_supabase_user already does for /license/exchange.
+    # Device binding is checked in the SAME statement as the profile status --
+    # one query, exactly as before. A second round-trip here would be paid on
+    # every gateway call, and a security check that makes the product slower is
+    # a security check people eventually turn off.
+    #
+    # Enforced only when the token actually carries a device_id, so licenses
+    # minted before device binding existed keep working unchanged. Absence of a
+    # device row is treated as NOT revoked (a client can register slightly after
+    # its first call); only an explicit revoked_at rejects.
+    device_id = claims.get("device_id") or ""
     with db() as con:
-        status = con.run(
-            "select status from kryex.profiles where user_id = :uid", uid=claims["sub"])
-    if not status or status[0][0] != "active":
+        if device_id:
+            rows = con.run(
+                """select p.status, d.revoked_at
+                     from kryex.profiles p
+                     left join kryex.devices d
+                            on d.user_id = p.user_id and d.device_id = :did
+                    where p.user_id = :uid""",
+                uid=claims["sub"], did=device_id)
+        else:
+            rows = con.run(
+                """select status, null::timestamptz
+                     from kryex.profiles where user_id = :uid""",
+                uid=claims["sub"])
+    if not rows or rows[0][0] != "active":
         raise HTTPException(403, "Account suspended")
-    return claims   # sub, email, tier, quota_class
+    if rows[0][1] is not None:
+        raise HTTPException(401, "This device's access has been revoked. "
+                                 "Sign in again on an approved device.")
+    return claims   # sub, email, tier, quota_class, jti, device_id?, org_id?
 
 
 def _allowed_models(con, user_id: str) -> list:

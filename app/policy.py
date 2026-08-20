@@ -2,15 +2,15 @@
 Kryex policy engine (PDP) + manifest resolver + audit writer.
 
 This is the single decision engine described in Architecture Spec v1.0 Â§3.2:
-the Tool Proxy (gateway /v1/tools/call), the control plane (admin_api), and â€”
-later â€” the local runtime all ask the same three questions here:
+the Tool Proxy (gateway /v1/tools/call), the control plane (admin_api), and —
+later — the local runtime all ask the same three questions here:
 
     classify_sql(sql)                       what class of operation is this?
     resolve(con, user_id, connection_id, c) may THIS user do THIS class here?
     build_manifest(con, user_id)            what should this user's agent see?
 
 Design invariants (see migrations/006):
-  * default DENY â€” no grant row means no access
+  * default DENY — no grant row means no access
   * explicit 'none' grant beats everything (explicit deny > allow)
   * most-specific resource wins: tool > tool_class > connection
   * approve_first on the winning grant turns ALLOW into PENDING_APPROVAL
@@ -27,7 +27,7 @@ DEFAULT_ORG = "00000000-0000-0000-0000-000000000001"
 
 def pg_connect(creds: dict, timeout=10):
     """Open a connection to a REGISTERED (customer) database using the
-    registry credentials â€” used by the connection test and the tool proxy.
+    registry credentials — used by the connection test and the tool proxy.
     Never used for Kryex's own DB (that's main.db())."""
     return pg8000.native.Connection(
         creds["user"], host=creds["host"], port=int(creds.get("port", 5432)),
@@ -39,7 +39,7 @@ def pg_connect(creds: dict, timeout=10):
 # One governed 'query' tool, several wire protocols. A connection's `type`
 # maps to a driver family; anything wire-compatible shares a family (TiDB
 # and MariaDB speak MySQL protocol; Supabase and CockroachDB speak Postgres).
-# MSSQL/Oracle are NOT here on purpose â€” no bundled driver yet, and faking
+# MSSQL/Oracle are NOT here on purpose — no bundled driver yet, and faking
 # support would surface as confusing runtime failures instead of an honest
 # "not yet" at registration time.
 DB_FAMILIES = {
@@ -119,10 +119,10 @@ def db_test(ctype: str, creds: dict) -> dict:
 # Fail closed: anything we can't confidently call read/write is 'admin'.
 # Transaction-control verbs are read-class: they can't touch data by
 # themselves (the statements INSIDE the transaction each get classified on
-# their own â€” multi-statement = worst class wins), and every /v1/tools/call
+# their own — multi-statement = worst class wins), and every /v1/tools/call
 # runs on a fresh connection anyway so a lone BEGIN is a no-op. Without
 # this, an agent that politely opens a transaction before its INSERT gets
-# told it needs ADMIN for the BEGIN â€” observed live, very confusing.
+# told it needs ADMIN for the BEGIN — observed live, very confusing.
 _READ_KW = {"select", "show", "explain", "table", "values",
             "begin", "commit", "rollback", "savepoint", "release",
             "start", "end", "abort"}
@@ -165,7 +165,7 @@ def _strip_sql(sql: str) -> str:
 
 def classify_sql(sql: str) -> str:
     """Return 'read' | 'write' | 'admin' for a SQL string (multi-statement =
-    the most privileged class of any statement â€” one governed call can't
+    the most privileged class of any statement — one governed call can't
     smuggle a DROP behind a SELECT)."""
     cleaned = _strip_sql(sql or "")
     worst = "read"
@@ -363,11 +363,11 @@ def _resolve_from_rows(rows, required: str, tool_row_id=None) -> dict:
     """Pure decision logic, factored out of resolve() so build_manifest()
     can call it against ALREADY-FETCHED rows (see _all_grants_and_tools)
     instead of re-querying the grants table once per connection. Row shape
-    and semantics are identical to what _grants_for returns â€” this is a
+    and semantics are identical to what _grants_for returns — this is a
     behavior-preserving extraction, not a logic change."""
     if not rows:
         return {"decision": "deny", "capability": "none", "grant_id": None,
-                "reason": "no grant â€” you have no access to this connection"}
+                "reason": "no grant — you have no access to this connection"}
 
     # keep only rows addressing this tool when tool-specific rows exist
     best_spec = 0
@@ -383,7 +383,7 @@ def _resolve_from_rows(rows, required: str, tool_row_id=None) -> dict:
                         and r[3] != str(tool_row_id))]
     if not winners:
         return {"decision": "deny", "capability": "none", "grant_id": None,
-                "reason": "no grant â€” you have no access to this connection"}
+                "reason": "no grant — you have no access to this connection"}
 
     # explicit deny beats everything at the winning specificity
     for r in winners:
@@ -401,7 +401,7 @@ def _resolve_from_rows(rows, required: str, tool_row_id=None) -> dict:
     if approve_first:
         return {"decision": "approve", "capability": cap,
                 "grant_id": grant_id, "approve_first": True,
-                "reason": f"{cap.upper()} allowed with approval â€” "
+                "reason": f"{cap.upper()} allowed with approval — "
                           "waiting for an approver"}
     return {"decision": "allow", "capability": cap, "grant_id": grant_id,
             "approve_first": False,
@@ -413,16 +413,16 @@ def _resolve_from_rows(rows, required: str, tool_row_id=None) -> dict:
 def _all_grants_and_tools(con, user_id: str, connection_ids: list):
     """Everything build_manifest() needs from the grants/tools tables, in a
     CONSTANT number of round-trips regardless of how many connections the
-    org has â€” the org-wide manifest used to call resolve() (2 queries:
+    org has — the org-wide manifest used to call resolve() (2 queries:
     _principal_ids + the grants query) AND a tools query PER CONNECTION,
     i.e. O(2N + granted) round-trips to Postgres. Confirmed live this was
     already the dominant cost of /v1/manifest at ~10s with a handful of
     connections (see kryex-desktop's kryex_mcp.py comment on the same
-    endpoint) â€” adding a 5th connection (a Web Access / browser_mcp entry
+    endpoint) — adding a 5th connection (a Web Access / browser_mcp entry
     with 11 tool rows instead of 1) pushed it past the client's 10s
     timeout, turning "slow" into "always times out". Batches to exactly 3
     queries total: principal ids once, ALL of the principal's grants once
-    (unfiltered by connection â€” a user's total grant count is tiny, this
+    (unfiltered by connection — a user's total grant count is tiny, this
     is cheap even summed across every connection), and every ACTIVE tool
     row for every org connection once. build_manifest() then slices these
     in Python per connection instead of re-querying."""
@@ -449,7 +449,7 @@ def _all_grants_and_tools(con, user_id: str, connection_ids: list):
 
 def _grants_for_connection(all_grants, tool_to_conn: dict, connection_id: str):
     """Slice the pre-fetched, org-wide grants list down to rows touching ONE
-    connection â€” the same filter _grants_for's SQL WHERE clause applied in
+    connection — the same filter _grants_for's SQL WHERE clause applied in
     Postgres, just done in Python against rows already in memory. Row order
     doesn't matter to _resolve_from_rows (it takes a max() over winners), so
     slicing in Python is behavior-identical to the original per-connection
@@ -477,7 +477,7 @@ def build_manifest(con, user_id: str) -> dict:
     # Pending access-requests this user already has open, keyed by connection.
     # Surfaced on every entry so the client can (a) shade the "request access"
     # button instead of letting the user spam it, and (b) tell the agent it
-    # already asked â€” both without a second round-trip. Server-side idempotency
+    # already asked — both without a second round-trip. Server-side idempotency
     # (one pending per user+connection) still holds regardless; this is just
     # making that state visible.
     pend_rows = con.run(
@@ -517,7 +517,44 @@ def build_manifest(con, user_id: str) -> dict:
         """insert into kryex.manifest_versions (user_id) values (:uid)
            on conflict (user_id) do update set user_id = excluded.user_id
            returning version""", uid=user_id)
-    return {"version": ver[0][0], "granted": granted, "no_access": stubs}
+    return {"version": ver[0][0], "granted": granted, "no_access": stubs,
+            "org_policy": org_policy(con, org_id)}
+
+
+# Keys an admin may set org-wide for Kryex Code. Kept to an explicit allowlist:
+# orgs.settings is a free-form jsonb used for other things too, and a client
+# should never receive keys it did not ask for and cannot validate.
+_ORG_POLICY_KEYS = ("min_permission_mode",)
+
+
+def org_policy(con, org_id: str) -> dict:
+    """Org-wide Kryex Code policy, delivered to clients inside the manifest.
+
+    WHY IN THE MANIFEST: the desktop already fetches it every turn, so this
+    reaches every engineer within seconds of an admin changing it, with no MDM
+    deployment and no client release.
+
+    WHAT IT IS AND IS NOT: this is a CONVENIENCE tier of enforcement. A user who
+    blocks the manifest fetch stops receiving the policy -- but also loses every
+    governed tool, which is the trade that makes it self-limiting rather than a
+    hole. For a hard, locally-enforced lock an admin deploys the MDM policy file
+    instead, which the client ranks ABOVE this. The two are complementary: this
+    one is easy and instant, that one is absolute.
+
+    Never raises: a policy read failure must not take the manifest down with it,
+    because the manifest is what governs access.
+    """
+    try:
+        rows = con.run("select settings from kryex.orgs where id = cast(:o as uuid)",
+                       o=org_id)
+        settings = (rows[0][0] if rows and rows[0][0] else {}) or {}
+        if isinstance(settings, str):
+            import json as _json
+            settings = _json.loads(settings)
+        kc = (settings.get("kryex_code") or {}) if isinstance(settings, dict) else {}
+        return {k: kc[k] for k in _ORG_POLICY_KEYS if k in kc}
+    except Exception:
+        return {}
 
 
 def bump_manifest(con, user_id: str):

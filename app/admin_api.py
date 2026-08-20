@@ -70,6 +70,172 @@ def set_status(body: StatusBody):
     return {"ok": True}
 
 
+# ── Kryex Code org policy ────────────────────────────────────────────────────
+# Org-wide settings for the desktop agent, delivered to every client inside the
+# manifest it already fetches each turn. Stored in orgs.settings->'kryex_code',
+# which is existing jsonb -- no migration, and nothing else in settings is
+# disturbed because the update merges rather than replaces.
+_MODE_ORDER = ("plan", "manual", "accept_edits", "auto", "bypass")
+
+
+class CodePolicyBody(BaseModel):
+    org_id: str = ""
+    # "" clears the restriction. Any other value must be a known mode.
+    min_permission_mode: str = ""
+
+
+def _default_org(con) -> str:
+    r = con.run("select id from kryex.orgs order by created_at limit 1")
+    return str(r[0][0]) if r else ""
+
+
+@router.get("/code-policy", dependencies=[Depends(admin_auth)])
+def get_code_policy(org_id: str = ""):
+    with db() as con:
+        oid = org_id or _default_org(con)
+        rows = con.run("select settings from kryex.orgs where id = cast(:o as uuid)",
+                       o=oid) if oid else []
+        settings = (rows[0][0] if rows and rows[0][0] else {}) or {}
+        if isinstance(settings, str):
+            import json as _json
+            settings = _json.loads(settings)
+        kc = (settings.get("kryex_code") or {}) if isinstance(settings, dict) else {}
+    return {"org_id": oid,
+            "min_permission_mode": kc.get("min_permission_mode", ""),
+            "modes": list(_MODE_ORDER)}
+
+
+@router.post("/code-policy", dependencies=[Depends(admin_auth)])
+def set_code_policy(body: CodePolicyBody):
+    mode = (body.min_permission_mode or "").strip().lower()
+    if mode and mode not in _MODE_ORDER:
+        raise HTTPException(422, f"min_permission_mode must be one of {_MODE_ORDER} or empty")
+    with db() as con:
+        oid = body.org_id or _default_org(con)
+        if not oid:
+            raise HTTPException(404, "no organization found")
+        # jsonb_set on a nested key, creating the parent if absent. Merging
+        # rather than replacing matters: orgs.settings is shared with other
+        # features, and clobbering it here would silently delete their config.
+        if mode:
+            # jsonb_set's create_missing only creates the LAST path element --
+            # with a two-level path and no existing 'kryex_code' object it
+            # returns the input UNCHANGED and reports success. Confirmed against
+            # the live database: the write silently did nothing. Setting the
+            # whole 'kryex_code' object (merged with whatever is already there)
+            # creates the parent correctly and still preserves sibling keys.
+            con.run("""update kryex.orgs
+                          set settings = jsonb_set(
+                                coalesce(settings, '{}'::jsonb),
+                                '{kryex_code}',
+                                coalesce(settings -> 'kryex_code', '{}'::jsonb)
+                                  || jsonb_build_object('min_permission_mode',
+                                                        cast(:m as text)),
+                                true)
+                        where id = cast(:o as uuid)""", m=mode, o=oid)
+        else:
+            con.run("""update kryex.orgs
+                          set settings = coalesce(settings, '{}'::jsonb)
+                                         #- '{kryex_code,min_permission_mode}'
+                        where id = cast(:o as uuid)""", o=oid)
+        try:
+            from . import policy as _policy
+            _policy.audit_event(con, "admin", "admin", "code_policy.updated",
+                                {"org_id": oid, "min_permission_mode": mode})
+            # Every user's manifest must re-render, or an admin's change sits
+            # invisible until each client's TTL happens to lapse.
+            for (uid,) in con.run(
+                    "select user_id from kryex.profiles where org_id = cast(:o as uuid)",
+                    o=oid):
+                _policy.bump_manifest(con, str(uid))
+        except Exception:
+            pass
+    return {"ok": True, "org_id": oid, "min_permission_mode": mode}
+
+
+# ── Devices (per-device license revocation) ──────────────────────────────────
+# Account suspension already takes effect on the next call (license_user
+# re-checks profiles.status), but it is an all-or-nothing instrument. These
+# endpoints answer the narrower, far more common need: "this one laptop was
+# lost / that shared machine should not keep a live token", without disturbing
+# the person's other devices.
+class DeviceRevokeBody(BaseModel):
+    user_id: str
+    device_id: str
+    revoked: bool = True
+
+
+@router.get("/devices", dependencies=[Depends(admin_auth)])
+def list_devices(user_id: str = ""):
+    """Devices holding issued licenses. Newest activity first.
+
+    `device_id` is the client's own opaque identifier and is returned in full —
+    it is not a secret, and an admin needs it to tell two of someone's machines
+    apart when revoking one.
+    """
+    with db() as con:
+        if user_id:
+            rows = con.run(
+                """select d.user_id, d.device_id, d.label, d.platform,
+                          d.app_version, d.first_seen_at, d.last_seen_at,
+                          d.last_ip, d.revoked_at, d.revoked_by, p.email
+                     from kryex.devices d
+                     join kryex.profiles p on p.user_id = d.user_id
+                    where d.user_id = :uid
+                    order by d.last_seen_at desc""", uid=user_id)
+        else:
+            rows = con.run(
+                """select d.user_id, d.device_id, d.label, d.platform,
+                          d.app_version, d.first_seen_at, d.last_seen_at,
+                          d.last_ip, d.revoked_at, d.revoked_by, p.email
+                     from kryex.devices d
+                     join kryex.profiles p on p.user_id = d.user_id
+                    order by d.last_seen_at desc limit 500""")
+    return {"devices": [
+        {"user_id": str(r[0]), "device_id": r[1], "label": r[2],
+         "platform": r[3], "app_version": r[4],
+         "first_seen_at": r[5].isoformat() if r[5] else None,
+         "last_seen_at": r[6].isoformat() if r[6] else None,
+         "last_ip": r[7], "revoked_at": r[8].isoformat() if r[8] else None,
+         "revoked_by": r[9], "email": r[10]}
+        for r in rows]}
+
+
+@router.post("/devices/revoke", dependencies=[Depends(admin_auth)])
+def revoke_device(body: DeviceRevokeBody):
+    """Revoke (or restore) one device.
+
+    Takes effect on that device's NEXT gateway call — license_user checks
+    revoked_at as part of the profile lookup it already performs. The token is
+    not deleted anywhere; it simply stops being accepted, which is why this
+    works without any client cooperation.
+    """
+    with db() as con:
+        if body.revoked:
+            n = con.run(
+                """update kryex.devices
+                      set revoked_at = now(), revoked_by = 'admin'
+                    where user_id = :u and device_id = :d
+                returning id""", u=body.user_id, d=body.device_id)
+        else:
+            n = con.run(
+                """update kryex.devices
+                      set revoked_at = null, revoked_by = null
+                    where user_id = :u and device_id = :d
+                returning id""", u=body.user_id, d=body.device_id)
+        if not n:
+            raise HTTPException(404, "device not found")
+        try:
+            from . import policy as _policy
+            _policy.audit_event(
+                con, "admin", "admin",
+                "device.revoked" if body.revoked else "device.restored",
+                {"user_id": body.user_id, "device_id": body.device_id})
+        except Exception:
+            pass
+    return {"ok": True, "revoked": body.revoked}
+
+
 # ── Model catalog ────────────────────────────────────────────────────────────
 def _mask(k: str) -> str:
     return ("•" * 8 + k[-4:]) if k and len(k) > 4 else "••••"

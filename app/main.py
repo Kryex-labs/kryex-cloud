@@ -13,6 +13,7 @@ Kryex's own RS256 license with tier/quota claims. Licensing is the product;
 identity is plumbing.
 """
 import os
+import uuid
 import queue
 import secrets
 from contextlib import contextmanager
@@ -22,7 +23,7 @@ import jwt
 import pg8000.native
 import requests
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, HTTPException, Header
+from fastapi import Depends, FastAPI, HTTPException, Header, Request
 from pydantic import BaseModel
 
 # Explicit path: find_dotenv() frame-walks and breaks under embedded/stdin
@@ -179,19 +180,70 @@ def current_tier(con, user_id: str) -> str:
         uid=user_id)
     return rows[0][0] if rows else DEFAULT_TIER
 
-def issue_license(user_id: str, email: str, tier: str) -> str:
+def issue_license(user_id: str, email: str, tier: str,
+                  device_id: str = "", org_id: str = "") -> str:
+    """Mint a license JWT.
+
+    `device_id` and `org_id` are OPTIONAL and omitted from the token when empty.
+    That is what makes this change safe to deploy: a client that does not send a
+    device id gets exactly the token shape it got before, and license_user()
+    only enforces binding on tokens that actually carry the claim. No flag day,
+    no mass re-sign-in.
+
+    `jti` is always present — it costs nothing and gives the audit trail a
+    handle on an individual token.
+    """
     now = datetime.now(timezone.utc)
-    return jwt.encode(
-        {
-            "iss": "kryex-cloud",
-            "sub": user_id,
-            "email": email,
-            "tier": tier,
-            "quota_class": QUOTA_CLASSES.get(tier, 0),
-            "iat": now,
-            "exp": now + timedelta(hours=LICENSE_TTL_HOURS),
-        },
-        PRIV_KEY_PEM, algorithm="RS256")
+    claims = {
+        "iss": "kryex-cloud",
+        "sub": user_id,
+        "email": email,
+        "tier": tier,
+        "quota_class": QUOTA_CLASSES.get(tier, 0),
+        "jti": uuid.uuid4().hex,
+        "iat": now,
+        "exp": now + timedelta(hours=LICENSE_TTL_HOURS),
+    }
+    if device_id:
+        claims["device_id"] = device_id
+    if org_id:
+        claims["org_id"] = str(org_id)
+    return jwt.encode(claims, PRIV_KEY_PEM, algorithm="RS256")
+
+
+def _register_device(con, user_id: str, device_id: str, meta: dict, ip: str) -> None:
+    """Record (or refresh) the device a license was just issued to.
+
+    Deliberately written HERE, at issuance — roughly once per day per device —
+    and never on the request path. A last_seen_at update per API call would be a
+    write on the hottest path in the system for information nobody needs at that
+    resolution.
+
+    Never raises: a bookkeeping failure must not stop someone signing in.
+    """
+    if not device_id:
+        return
+    try:
+        con.run(
+            """insert into kryex.devices
+                   (user_id, device_id, label, platform, app_version, last_ip)
+               values (:uid, :did, :label, :plat, :ver, :ip)
+               on conflict (user_id, device_id) do update
+                   set last_seen_at = now(),
+                       last_ip      = excluded.last_ip,
+                       label        = case when excluded.label <> ''
+                                           then excluded.label
+                                           else kryex.devices.label end,
+                       app_version  = case when excluded.app_version <> ''
+                                           then excluded.app_version
+                                           else kryex.devices.app_version end""",
+            uid=user_id, did=device_id,
+            label=str(meta.get("label") or "")[:120],
+            plat=str(meta.get("platform") or "")[:60],
+            ver=str(meta.get("app_version") or "")[:40],
+            ip=(ip or "")[:64])
+    except Exception:
+        pass
 
 
 # ── Endpoints ────────────────────────────────────────────────────────────────
@@ -207,14 +259,55 @@ def public_key():
     return {"alg": "RS256", "pem": PUB_KEY_PEM}
 
 
+class ExchangeBody(BaseModel):
+    """All fields optional — an older client posts nothing and still works."""
+    device_id: str = ""
+    label: str = ""
+    platform: str = ""
+    app_version: str = ""
+
+
 @app.post("/license/exchange")
-def license_exchange(user: dict = Depends(verify_supabase_user)):
+def license_exchange(body: ExchangeBody | None = None,
+                     request: Request = None,
+                     user: dict = Depends(verify_supabase_user)):
+    b = body or ExchangeBody()
+    device_id = (b.device_id or "").strip()[:128]
+    ip = ""
+    try:
+        ip = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()              or (request.client.host if request and request.client else "")
+    except Exception:
+        pass
     with db() as con:
         tier = current_tier(con, user["user_id"])
+        org_id = ""
+        try:
+            r = con.run("select org_id from kryex.profiles where user_id = :uid",
+                        uid=user["user_id"])
+            org_id = str(r[0][0]) if r and r[0][0] else ""
+        except Exception:
+            pass
+        _register_device(con, user["user_id"], device_id, b.model_dump(), ip)
+        # A device that was revoked must not simply re-arm itself by signing in
+        # again -- otherwise "revoke" means "log out once", which is not a
+        # security control. Clearing it is an explicit admin action.
+        try:
+            rv = con.run("""select revoked_at from kryex.devices
+                             where user_id = :uid and device_id = :did""",
+                         uid=user["user_id"], did=device_id) if device_id else []
+            if rv and rv[0][0] is not None:
+                raise HTTPException(403, "This device's access has been revoked "
+                                         "by an administrator.")
+        except HTTPException:
+            raise
+        except Exception:
+            pass
     return {
-        "license": issue_license(user["user_id"], user["email"], tier),
+        "license": issue_license(user["user_id"], user["email"], tier,
+                                 device_id=device_id, org_id=org_id),
         "tier": tier,
         "expires_in_hours": LICENSE_TTL_HOURS,
+        "device_id": device_id,
     }
 
 
