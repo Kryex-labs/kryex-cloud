@@ -609,8 +609,17 @@ def audit_log(limit: int = 100, kind: str = "", session_id: str = ""):
             for r in rows]
 
 
+def _anomaly_acks(con, org_id: str) -> dict:
+    rows = con.run(
+        """select fingerprint, status, note, acted_by, acted_at
+             from kryex.anomaly_acks where org_id = cast(:o as uuid)""",
+        o=org_id)
+    return {r[0]: {"status": r[1], "note": r[2], "acted_by": r[3], "acted_at": str(r[4])}
+            for r in rows}
+
+
 @router.get("/anomalies", dependencies=[Depends(admin_auth)])
-def anomalies(hours: int = 24, org_id: str = ""):
+def anomalies(hours: int = 24, org_id: str = "", include_reviewed: bool = False):
     """Five heuristics over the audit trail — see app/anomaly.py for what each
     one means and why it exists. Computed fresh on every call (no worker
     infrastructure exists in this service; every other feature here is
@@ -619,10 +628,72 @@ def anomalies(hours: int = 24, org_id: str = ""):
 
     `hours` is clamped so a request cannot ask for an unbounded table scan;
     24h is what every detector's own window reasoning assumes.
+
+    A finding an admin has already acted on (POST /anomalies/ack) is left
+    out of `findings` so the page doesn't keep showing something already
+    handled — findings aren't stored rows, so this is a content-hash lookup
+    against kryex.anomaly_acks, not a status flip on anything. Pass
+    `include_reviewed=true` to also get the reviewed ones back, for the
+    Security page's "Reviewed" toggle.
     """
     from . import anomaly as _anomaly
     win = max(1, min(int(hours), 168))
     with db() as con:
         oid = org_id or policy.DEFAULT_ORG
         findings = _anomaly.run_all(con, oid, hours=win)
-    return {"window_hours": win, "count": len(findings), "findings": findings}
+        acks = _anomaly_acks(con, oid)
+    for f in findings:
+        f["ack"] = acks.get(f["fingerprint"])
+    active = [f for f in findings if not f["ack"]]
+    reviewed = [f for f in findings if f["ack"]]
+    return {
+        "window_hours": win, "count": len(active), "findings": active,
+        "reviewed_count": len(reviewed),
+        "reviewed": reviewed if include_reviewed else [],
+    }
+
+
+class AnomalyAckBody(BaseModel):
+    fingerprint: str
+    kind: str = ""
+    status: str = "resolved"   # 'resolved' | 'dismissed'
+    note: str = ""
+
+
+@router.post("/anomalies/ack", dependencies=[Depends(admin_auth)])
+def ack_anomaly(b: AnomalyAckBody, org_id: str = ""):
+    """Record an admin's call on one finding. Upserts on (org_id,
+    fingerprint) — re-acking the same finding (e.g. changing resolved ->
+    dismissed) overwrites the previous decision rather than stacking rows;
+    only the latest call on a given finding matters."""
+    if b.status not in ("resolved", "dismissed"):
+        raise HTTPException(400, "status must be 'resolved' or 'dismissed'")
+    with db() as con:
+        oid = org_id or policy.DEFAULT_ORG
+        con.run(
+            """insert into kryex.anomaly_acks
+                   (org_id, fingerprint, kind, status, note, acted_by)
+               values (cast(:o as uuid), :fp, :kind, :status, :note, 'admin')
+               on conflict (org_id, fingerprint) do update
+                   set status = excluded.status, note = excluded.note,
+                       acted_by = excluded.acted_by, acted_at = now()""",
+            o=oid, fp=b.fingerprint, kind=b.kind, status=b.status, note=b.note)
+        policy.audit_event(con, "admin", "admin", "anomaly.reviewed",
+                            {"fingerprint": b.fingerprint, "kind": b.kind,
+                             "status": b.status, "note": b.note}, org_id=oid)
+    return {"ok": True}
+
+
+@router.delete("/anomalies/ack", dependencies=[Depends(admin_auth)])
+def unack_anomaly(fingerprint: str, org_id: str = ""):
+    """Reopen a previously-reviewed finding — puts it back in the active
+    list on the next fetch."""
+    with db() as con:
+        oid = org_id or policy.DEFAULT_ORG
+        con.run(
+            """delete from kryex.anomaly_acks
+                where org_id = cast(:o as uuid) and fingerprint = :fp""",
+            o=oid, fp=fingerprint)
+        policy.audit_event(con, "admin", "admin", "anomaly.reopened",
+                            {"fingerprint": fingerprint}, org_id=oid)
+    return {"ok": True}

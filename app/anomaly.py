@@ -37,6 +37,8 @@ data exists — adding a detector for a signal you can't observe is worse than
 not having the detector, because it would either always fire or never fire
 and either way teach the admin to ignore this page.
 """
+import hashlib
+import json
 from datetime import timedelta
 
 DEFAULT_WINDOW_HOURS = 24
@@ -54,12 +56,25 @@ SEVERITY_HIGH = "high"
 SEVERITY_MEDIUM = "medium"
 
 
+def _fingerprint(kind, user_id, evidence):
+    """Stable identity for a finding, derived from its own content rather
+    than a database row — findings aren't stored anywhere, they're computed
+    fresh from SQL on every call (see module docstring). This is what lets
+    an admin "acknowledge" one: kryex.anomaly_acks keys on this value, so
+    the same underlying event always resolves to the same ack regardless of
+    which page load or window size produced it."""
+    payload = json.dumps({"kind": kind, "user_id": user_id, "evidence": evidence},
+                          sort_keys=True, default=str)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]
+
+
 def _finding(kind, severity, user_id, email, summary, detail, evidence):
     return {
         "kind": kind, "severity": severity,
         "user_id": user_id, "email": email,
         "summary": summary, "detail": detail,
         "evidence": evidence,
+        "fingerprint": _fingerprint(kind, user_id or email, evidence),
     }
 
 
