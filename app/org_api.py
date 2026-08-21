@@ -17,7 +17,7 @@ import json
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
-from .admin_api import admin_auth
+from .admin_api import admin_auth, get_current_admin_email
 from .main import db
 from . import policy
 
@@ -176,7 +176,7 @@ def create_connection(body: ConnBody):
                     "properties": {"sql": {"type": "string",
                                            "description": "SQL to execute"}},
                     "required": ["sql"]}))
-        policy.audit_event(con, "admin", "admin", "connection.created",
+        policy.audit_event(con, "admin", get_current_admin_email(), "connection.created",
                            {"connection_id": cid, "name": body.name,
                             "type": body.type})
     return {"ok": True, "id": cid}
@@ -278,7 +278,7 @@ def update_connection(body: ConnUpdateBody):
                         where id = cast(:id as uuid)""", n=body.name, id=body.id)
             changed["name"] = {"from": old_name, "to": body.name}
         if changed:
-            policy.audit_event(con, "admin", "admin", "connection.updated",
+            policy.audit_event(con, "admin", get_current_admin_email(), "connection.updated",
                                {"connection_id": body.id, "changed": changed})
             _bump_all_manifests(con)
     return {"ok": True, "changed": changed}
@@ -296,7 +296,7 @@ def toggle_connection(body: ConnToggleBody):
     with db() as con:
         con.run("""update kryex.connections set status = :st
                    where id = cast(:id as uuid)""", st=body.status, id=body.id)
-        policy.audit_event(con, "admin", "admin", "connection.toggled",
+        policy.audit_event(con, "admin", get_current_admin_email(), "connection.toggled",
                            {"connection_id": body.id, "status": body.status})
         _bump_all_manifests(con)
     return {"ok": True}
@@ -343,7 +343,7 @@ def create_grant(body: GrantToolBody):
             org=DEFAULT_ORG, uid=body.user_id, cid=body.connection_id,
             cap=body.capability, appr=body.approve_first, scope=ROOT_SCOPE)
         gid = row[0][0]
-        policy.audit_event(con, "admin", "admin", "grant.created",
+        policy.audit_event(con, "admin", get_current_admin_email(), "grant.created",
                            {"grant_id": gid, "user_id": body.user_id,
                             "connection_id": body.connection_id,
                             "capability": body.capability,
@@ -375,7 +375,7 @@ def revoke_grant(body: RevokeBody):
                returning principal_id""", gid=body.grant_id)
         if not row:
             raise HTTPException(404, "grant not found or already revoked")
-        policy.audit_event(con, "admin", "admin", "grant.revoked",
+        policy.audit_event(con, "admin", get_current_admin_email(), "grant.revoked",
                            {"grant_id": body.grant_id})
         policy.bump_manifest(con, str(row[0][0]))
     return {"ok": True}
@@ -456,7 +456,7 @@ def decide_approval(body: DecideBody):
             result = policy.db_execute(ctype, creds, subject.get("sql", ""))
             subject = {**subject, "result": result}
             policy.audit_event(
-                con, "admin", "admin", "tool.decision",
+                con, "admin", get_current_admin_email(), "tool.decision",
                 {"connection": subject.get("connection"),
                  "tool": subject.get("tool"), "decision": "allow",
                  "via": "approval", "approval_id": body.id,
@@ -476,7 +476,7 @@ def decide_approval(body: DecideBody):
             create_grant(GrantToolBody(
                 user_id=uid, connection_id=subject["connection_id"],
                 capability=body.capability))
-        policy.audit_event(con, "admin", "admin", "approval.decided",
+        policy.audit_event(con, "admin", get_current_admin_email(), "approval.decided",
                            {"approval_id": body.id, "approved": body.approve,
                             "kind": kind})
     return {"ok": True}
@@ -503,7 +503,7 @@ def create_scope(body: ScopeBody):
             name=body.name)
         if not row:
             raise HTTPException(409, "a sibling scope with that name exists")
-        policy.audit_event(con, "admin", "admin", "scope.created",
+        policy.audit_event(con, "admin", get_current_admin_email(), "scope.created",
                            {"scope_id": str(row[0][0]), "name": body.name,
                             "kind": body.kind, "parent": body.parent_id})
     return {"ok": True, "id": str(row[0][0])}
@@ -535,7 +535,7 @@ def assign_user(body: AssignBody):
                        cast(:sid as uuid))
                on conflict do nothing""",
             uid=body.user_id, rid=str(role[0][0]), sid=body.scope_id)
-        policy.audit_event(con, "admin", "admin", "org.assigned",
+        policy.audit_event(con, "admin", get_current_admin_email(), "org.assigned",
                            {"user_id": body.user_id, "scope_id": body.scope_id,
                             "role": body.role})
     return {"ok": True}
@@ -678,7 +678,7 @@ def ack_anomaly(b: AnomalyAckBody, org_id: str = ""):
                    set status = excluded.status, note = excluded.note,
                        acted_by = excluded.acted_by, acted_at = now()""",
             o=oid, fp=b.fingerprint, kind=b.kind, status=b.status, note=b.note)
-        policy.audit_event(con, "admin", "admin", "anomaly.reviewed",
+        policy.audit_event(con, "admin", get_current_admin_email(), "anomaly.reviewed",
                             {"fingerprint": b.fingerprint, "kind": b.kind,
                              "status": b.status, "note": b.note}, org_id=oid)
     return {"ok": True}
@@ -694,6 +694,6 @@ def unack_anomaly(fingerprint: str, org_id: str = ""):
             """delete from kryex.anomaly_acks
                 where org_id = cast(:o as uuid) and fingerprint = :fp""",
             o=oid, fp=fingerprint)
-        policy.audit_event(con, "admin", "admin", "anomaly.reopened",
+        policy.audit_event(con, "admin", get_current_admin_email(), "anomaly.reopened",
                             {"fingerprint": fingerprint}, org_id=oid)
     return {"ok": True}

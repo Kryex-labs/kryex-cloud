@@ -1,26 +1,245 @@
 """
-Admin API — powers the kryex-admin panel (Vercel). Auth: X-Admin-Token header
-matching the ADMIN_TOKEN env var. v1 is single-admin (the pilot); Phase 2
-replaces this with role-based org admins on the same endpoints.
+Admin API — powers the kryex-admin panel (Vercel).
+
+Auth is now two paths into the SAME dependency (admin_auth), not one:
+  1. X-Admin-Token header matching ADMIN_TOKEN — the original v1 mechanism.
+     Kept working forever as a break-glass credential, never disabled; every
+     admin action taken through it is attributed to the literal string
+     "admin" (unchanged from before this file's Phase 2 update, since there
+     is no real person behind a shared secret to attribute it to).
+  2. Authorization: Bearer <supabase access token> for a real, individual
+     admin — verified via main.py's verify_supabase_bearer (NOT
+     verify_supabase_user, which upserts a kryex.profiles/engineer row as a
+     side effect that an admin-only account should never get) and checked
+     against kryex.admins (migration 010) for a non-revoked row. Actions
+     taken this way are attributed to that person's real email.
+
+Both paths set the SAME per-request ContextVar (_current_admin) so every one
+of the 39 endpoints already gated by `dependencies=[Depends(admin_auth)]`
+gets real attribution with ZERO signature changes — see get_current_admin_
+email() below, which policy.audit_event() calls read from by default.
 
 Upstream api_key material is NEVER returned — masked to last 4 chars.
 """
 import os
+from contextvars import ContextVar
 from datetime import date, timedelta
 
+import requests
 from fastapi import APIRouter, Depends, HTTPException, Header
 from pydantic import BaseModel
 
-from .main import db, current_tier, QUOTA_CLASSES
+from .main import db, current_tier, QUOTA_CLASSES, SUPABASE_URL, ANON_KEY, verify_supabase_bearer
 
 router = APIRouter(prefix="/admin")
 
 ADMIN_TOKEN = os.environ.get("ADMIN_TOKEN", "")
+# Present in .env, unused until this file. Supabase's service-role key is
+# what lets the bootstrap/invite endpoint below create or look up accounts
+# server-side — the anon key (used everywhere else) can't do that.
+SUPABASE_SERVICE_KEY = os.environ.get("SUPABASE_SERVICE_KEY", "")
+
+# Set inside admin_auth() on every gated request; read by
+# get_current_admin_email() so audit_event() calls attribute correctly
+# without every one of the 39 dependent endpoints needing to change its own
+# signature to receive and thread through the identity explicitly.
+_current_admin: ContextVar[dict | None] = ContextVar("_current_admin", default=None)
 
 
-def admin_auth(x_admin_token: str = Header(...)):
-    if not ADMIN_TOKEN or x_admin_token != ADMIN_TOKEN:
-        raise HTTPException(401, "Bad admin token")
+def get_current_admin_email() -> str:
+    """What policy.audit_event() uses when its caller omits an explicit
+    actor. Defaults to "unknown", never silently to "admin" — an endpoint
+    that somehow runs without admin_auth having set the context should show
+    up as a visible gap in the audit log, not a quiet mis-attribution."""
+    admin = _current_admin.get()
+    return admin["email"] if admin else "unknown"
+
+
+def _verify_admin_bearer(token: str) -> dict:
+    """The Bearer-token half of admin_auth: verify against Supabase (no
+    profiles side effect), then require a live kryex.admins row for THIS
+    person in THIS deployment's org. A valid Supabase session alone is not
+    enough — plenty of real Supabase accounts (every engineer) are not
+    console admins."""
+    ident = verify_supabase_bearer(token)
+    with db() as con:
+        rows = con.run(
+            """select org_id, status from kryex.admins
+                where user_id = cast(:u as uuid) and status <> 'revoked'
+                order by created_at limit 1""",
+            u=ident["user_id"])
+        if not rows:
+            raise HTTPException(403, "This account is not a console admin")
+        org_id, status = str(rows[0][0]), rows[0][1]
+        if status == "invited":
+            # First successful real login proves the invite was accepted --
+            # this is the only place status transitions to 'active', so an
+            # admin never has to separately "confirm" anything.
+            con.run("""update kryex.admins set status = 'active'
+                        where user_id = cast(:u as uuid) and org_id = cast(:o as uuid)""",
+                   u=ident["user_id"], o=org_id)
+    return {"email": ident["email"], "user_id": ident["user_id"],
+            "org_id": org_id, "source": "sso_or_password"}
+
+
+def admin_auth(x_admin_token: str = Header(None), authorization: str = Header(None)) -> dict:
+    if x_admin_token and ADMIN_TOKEN and x_admin_token == ADMIN_TOKEN:
+        identity = {"email": "admin", "user_id": None, "org_id": None, "source": "token"}
+    elif authorization and authorization.startswith("Bearer "):
+        identity = _verify_admin_bearer(authorization[7:])
+    else:
+        raise HTTPException(401, "Bad admin credentials")
+    _current_admin.set(identity)
+    return identity
+
+
+# ── Console admins ───────────────────────────────────────────────────────────
+# Bootstrapping the very first real admin needs no separate script: the
+# legacy X-Admin-Token already satisfies admin_auth above, so ops calls this
+# same endpoint once, with that token, to seed admin #0. Every admin added
+# after that can use either credential to add the next one.
+class InviteAdminBody(BaseModel):
+    email: str
+    org_id: str = ""
+
+
+def _supabase_admin_headers() -> dict:
+    if not SUPABASE_SERVICE_KEY:
+        raise HTTPException(500, "SUPABASE_SERVICE_KEY not configured")
+    return {"apikey": SUPABASE_SERVICE_KEY,
+            "Authorization": f"Bearer {SUPABASE_SERVICE_KEY}"}
+
+
+def _find_or_invite_supabase_user(email: str) -> str:
+    """Returns a user_id for `email`, inviting a fresh Supabase account if
+    none exists yet. Looked up first rather than inviting unconditionally --
+    the person may already have an account (most commonly: they're already
+    an engineer with a kryex.profiles row), and re-inviting an existing
+    email is a Supabase API error, not a no-op."""
+    r = requests.get(f"{SUPABASE_URL}/auth/v1/admin/users",
+                     headers=_supabase_admin_headers(),
+                     params={"email": email}, timeout=10)
+    if r.status_code == 200:
+        users = (r.json() or {}).get("users") or []
+        if users:
+            return users[0]["id"]
+    r = requests.post(f"{SUPABASE_URL}/auth/v1/invite",
+                      headers=_supabase_admin_headers(),
+                      json={"email": email}, timeout=10)
+    if r.status_code not in (200, 201):
+        raise HTTPException(502, f"Could not invite {email} via Supabase: {r.text[:200]}")
+    return r.json()["id"]
+
+
+@router.post("/admins", dependencies=[Depends(admin_auth)])
+def invite_admin(body: InviteAdminBody):
+    email = body.email.strip().lower()
+    if not email or "@" not in email:
+        raise HTTPException(422, "valid email required")
+    with db() as con:
+        oid = body.org_id or _default_org(con)
+        if not oid:
+            raise HTTPException(404, "no organization found")
+        user_id = _find_or_invite_supabase_user(email)
+        added_by = (_current_admin.get() or {}).get("user_id")
+        con.run(
+            """insert into kryex.admins (user_id, org_id, email, added_by, status)
+               values (cast(:u as uuid), cast(:o as uuid), :e,
+                       cast(:by as uuid), 'invited')
+               on conflict (user_id, org_id) where status <> 'revoked'
+               do update set email = excluded.email""",
+            u=user_id, o=oid, e=email, by=added_by)
+        from . import policy as _policy
+        _policy.audit_event(con, "admin", get_current_admin_email(), "console_admin.invited",
+                            {"email": email, "org_id": oid}, org_id=oid)
+    return {"ok": True, "email": email, "org_id": oid}
+
+
+@router.get("/admins", dependencies=[Depends(admin_auth)])
+def list_admins(org_id: str = ""):
+    with db() as con:
+        oid = org_id or _default_org(con)
+        rows = con.run(
+            """select email, status, created_at::text, revoked_at::text
+                 from kryex.admins where org_id = cast(:o as uuid)
+                order by created_at""", o=oid) if oid else []
+    return {"org_id": oid,
+            "admins": [{"email": r[0], "status": r[1], "created_at": r[2],
+                       "revoked_at": r[3]} for r in rows]}
+
+
+class RevokeAdminBody(BaseModel):
+    email: str
+    org_id: str = ""
+
+
+@router.post("/admins/revoke", dependencies=[Depends(admin_auth)])
+def revoke_admin(body: RevokeAdminBody):
+    with db() as con:
+        oid = body.org_id or _default_org(con)
+        n = con.run(
+            """update kryex.admins set status = 'revoked', revoked_at = now()
+                where org_id = cast(:o as uuid) and email = :e and status <> 'revoked'
+            returning id""", o=oid, e=body.email.strip().lower())
+        if not n:
+            raise HTTPException(404, "admin not found or already revoked")
+        from . import policy as _policy
+        _policy.audit_event(con, "admin", get_current_admin_email(), "console_admin.revoked",
+                            {"email": body.email, "org_id": oid}, org_id=oid)
+    return {"ok": True}
+
+
+class AdminSessionBody(BaseModel):
+    email: str
+    password: str
+
+
+@router.post("/session")
+def admin_session(body: AdminSessionBody):
+    """Password login for a real admin account. Not gated by admin_auth --
+    this IS how you get the credential admin_auth's Bearer-token branch then
+    accepts. Verifies against Supabase directly (same password-grant shape
+    as the desktop app's kryex_account.py), and additionally confirms a
+    live kryex.admins row exists BEFORE handing back a session — a valid
+    Supabase password alone (e.g. a plain engineer account) must not grant
+    console access."""
+    r = requests.post(
+        f"{SUPABASE_URL}/auth/v1/token", params={"grant_type": "password"},
+        headers={"apikey": ANON_KEY},
+        json={"email": body.email.strip().lower(), "password": body.password},
+        timeout=10)
+    if r.status_code != 200:
+        raise HTTPException(401, "Invalid email or password")
+    tok = r.json()
+    # This also validates kryex.admins membership and flips invited->active
+    # -- reusing _verify_admin_bearer means that logic lives in exactly one
+    # place, not duplicated between login and every subsequent request.
+    identity = _verify_admin_bearer(tok["access_token"])
+    return {"ok": True, "access_token": tok["access_token"],
+            "refresh_token": tok.get("refresh_token", ""),
+            "expires_in": tok.get("expires_in", 3600),
+            "email": identity["email"], "org_id": identity["org_id"]}
+
+
+class AdminRefreshBody(BaseModel):
+    refresh_token: str
+
+
+@router.post("/session/refresh")
+def admin_session_refresh(body: AdminRefreshBody):
+    """Supabase access tokens expire (~1h); the legacy token never did, so
+    the frontend needs this to keep an admin signed in without a fresh
+    password prompt every hour."""
+    r = requests.post(
+        f"{SUPABASE_URL}/auth/v1/token", params={"grant_type": "refresh_token"},
+        headers={"apikey": ANON_KEY},
+        json={"refresh_token": body.refresh_token}, timeout=10)
+    if r.status_code != 200:
+        raise HTTPException(401, "Refresh failed — sign in again")
+    tok = r.json()
+    return {"ok": True, "access_token": tok["access_token"],
+            "refresh_token": tok.get("refresh_token", body.refresh_token),
+            "expires_in": tok.get("expires_in", 3600)}
 
 
 # ── Users ────────────────────────────────────────────────────────────────────
@@ -356,7 +575,7 @@ def set_user_policy(body: UserPolicyBody):
             raise HTTPException(404, "user not found")
         try:
             from . import policy as _policy
-            _policy.audit_event(con, "admin", "admin", "user_policy.updated",
+            _policy.audit_event(con, "admin", get_current_admin_email(), "user_policy.updated",
                                 {"user_id": body.user_id, "min_permission_mode": mode,
                                  "denied_tools": denied,
                                  "deny_destructive_tools": deny_destructive})
@@ -454,7 +673,7 @@ def set_code_policy(body: CodePolicyBody):
                o=oid, kc=__import__("json").dumps(kc))
         try:
             from . import policy as _policy
-            _policy.audit_event(con, "admin", "admin", "code_policy.updated",
+            _policy.audit_event(con, "admin", get_current_admin_email(), "code_policy.updated",
                                 {"org_id": oid, "min_permission_mode": mode,
                                  "denied_tools": denied,
                                  "deny_destructive_tools": deny_destructive})
@@ -545,7 +764,7 @@ def revoke_device(body: DeviceRevokeBody):
         try:
             from . import policy as _policy
             _policy.audit_event(
-                con, "admin", "admin",
+                con, "admin", get_current_admin_email(),
                 "device.revoked" if body.revoked else "device.restored",
                 {"user_id": body.user_id, "device_id": body.device_id})
         except Exception:

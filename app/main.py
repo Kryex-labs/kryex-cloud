@@ -142,11 +142,14 @@ def db():
 
 
 # ── Identity: verify a Supabase access token, upsert profile ─────────────────
-def verify_supabase_user(authorization: str = Header(...)) -> dict:
-    """FastAPI dependency: Authorization: Bearer <supabase access token>."""
-    if not authorization.startswith("Bearer "):
-        raise HTTPException(401, "Bearer token required")
-    token = authorization[7:]
+def verify_supabase_bearer(token: str) -> dict:
+    """Validate a raw Supabase access token against GoTrue and return the
+    caller's identity. No database write — this is the shared primitive
+    BOTH the engineer path (verify_supabase_user, below, which upserts a
+    kryex.profiles row) and the admin path (admin_api.py's admin_auth, which
+    must NOT create an engineer profile for an admin-only account) build on.
+    Kept here, not duplicated, so the two paths can't drift apart on how a
+    token is actually validated."""
     r = requests.get(
         f"{SUPABASE_URL}/auth/v1/user",
         headers={"apikey": ANON_KEY, "Authorization": f"Bearer {token}"},
@@ -155,7 +158,18 @@ def verify_supabase_user(authorization: str = Header(...)) -> dict:
     if r.status_code != 200:
         raise HTTPException(401, "Invalid or expired session")
     u = r.json()
-    user_id, email = u["id"], u.get("email") or ""
+    return {"user_id": u["id"], "email": u.get("email") or ""}
+
+
+def verify_supabase_user(authorization: str = Header(...)) -> dict:
+    """FastAPI dependency: Authorization: Bearer <supabase access token>.
+    Engineer-facing — this is the one that upserts kryex.profiles; the admin
+    path in admin_api.py calls verify_supabase_bearer directly instead,
+    precisely to avoid this side effect for admin-only accounts."""
+    if not authorization.startswith("Bearer "):
+        raise HTTPException(401, "Bearer token required")
+    ident = verify_supabase_bearer(authorization[7:])
+    user_id, email = ident["user_id"], ident["email"]
     with db() as con:
         con.run(
             """insert into kryex.profiles(user_id, email) values (:uid, :email)
