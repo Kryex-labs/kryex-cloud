@@ -607,3 +607,22 @@ def audit_log(limit: int = 100, kind: str = "", session_id: str = ""):
              "actor_id": r[3], "kind": r[4], "session_id": r[5],
              "payload": r[6], "prev_hash": r[7], "hash": r[8]}
             for r in rows]
+
+
+@router.get("/anomalies", dependencies=[Depends(admin_auth)])
+def anomalies(hours: int = 24, org_id: str = ""):
+    """Five heuristics over the audit trail — see app/anomaly.py for what each
+    one means and why it exists. Computed fresh on every call (no worker
+    infrastructure exists in this service; every other feature here is
+    request-driven the same way), so this is a few indexed queries, not a
+    background scan — safe to call as often as the console wants to poll it.
+
+    `hours` is clamped so a request cannot ask for an unbounded table scan;
+    24h is what every detector's own window reasoning assumes.
+    """
+    from . import anomaly as _anomaly
+    win = max(1, min(int(hours), 168))
+    with db() as con:
+        oid = org_id or policy.DEFAULT_ORG
+        findings = _anomaly.run_all(con, oid, hours=win)
+    return {"window_hours": win, "count": len(findings), "findings": findings}

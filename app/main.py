@@ -296,10 +296,37 @@ def license_exchange(body: ExchangeBody | None = None,
                              where user_id = :uid and device_id = :did""",
                          uid=user["user_id"], did=device_id) if device_id else []
             if rv and rv[0][0] is not None:
+                # This IS an audit-worthy event, not just a 403 the caller
+                # sees and forgets: someone is attempting to use a device an
+                # admin explicitly cut off. See app/anomaly.py's
+                # revoked_device_retry() detector, which surfaces this to the
+                # console the moment it happens.
+                try:
+                    from . import policy as _policy
+                    _policy.audit_event(
+                        con, "user", user["email"], "auth.token_issued.blocked",
+                        {"device_id": device_id, "ip": ip}, org_id=org_id or _policy.DEFAULT_ORG)
+                except Exception:
+                    pass
                 raise HTTPException(403, "This device's access has been revoked "
                                          "by an administrator.")
         except HTTPException:
             raise
+        except Exception:
+            pass
+        # Every successful sign-in, logged. Nothing consumed this before now
+        # (_register_device only upserts kryex.devices' CURRENT snapshot, so
+        # the last_seen_at/last_ip of a PRIOR sign-in is overwritten and lost)
+        # -- meaning there was no history to detect anything FROM. This one
+        # append-only event is what makes every detector in app/anomaly.py
+        # possible: concurrent devices, IP churn, and new-device bursts all
+        # need to see the sequence of sign-ins, not just the latest one.
+        try:
+            from . import policy as _policy
+            _policy.audit_event(
+                con, "user", user["email"], "auth.token_issued",
+                {"device_id": device_id, "ip": ip, "label": b.label},
+                org_id=org_id or _policy.DEFAULT_ORG)
         except Exception:
             pass
     return {
