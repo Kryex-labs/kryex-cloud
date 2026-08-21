@@ -182,7 +182,10 @@ def user_overview(user_id: str, audit_limit: int = 40):
         permission = {"org": "", "user": "", "effective": "",
                       "modes": list(_MODE_ORDER),
                       "denied_tools_org": [], "denied_tools_user": [],
-                      "denied_tools_effective": [], "deniable_tools": list(_DENIABLE_TOOLS)}
+                      "denied_tools_effective": [],
+                      "deny_destructive_tools_org": [], "deny_destructive_tools_user": [],
+                      "deny_destructive_tools_effective": [],
+                      "deniable_tools": list(_DENIABLE_TOOLS)}
         try:
             from . import policy as _policy
             org_pol = _policy.org_policy(con, r[4] or "") or {}
@@ -194,6 +197,9 @@ def user_overview(user_id: str, audit_limit: int = 40):
             permission["denied_tools_org"] = org_pol.get("denied_tools", [])
             permission["denied_tools_user"] = usr_pol.get("denied_tools", [])
             permission["denied_tools_effective"] = eff_pol.get("denied_tools", [])
+            permission["deny_destructive_tools_org"] = org_pol.get("deny_destructive_tools", [])
+            permission["deny_destructive_tools_user"] = usr_pol.get("deny_destructive_tools", [])
+            permission["deny_destructive_tools_effective"] = eff_pol.get("deny_destructive_tools", [])
         except Exception:
             pass
 
@@ -289,6 +295,7 @@ class UserPolicyBody(BaseModel):
     user_id: str
     min_permission_mode: str = ""      # "" clears the per-user override
     denied_tools: list[str] = []       # additive on top of the org list
+    deny_destructive_tools: list[str] = []  # additive; blocks only destructive-looking calls
 
 
 @router.post("/user-policy", dependencies=[Depends(admin_auth)])
@@ -297,15 +304,16 @@ def set_user_policy(body: UserPolicyBody):
 
     min_permission_mode can only TIGHTEN the org-wide setting — effective_
     code_policy always takes the stricter side — so granting someone a looser
-    mode here is deliberately impossible. denied_tools works the same way by
-    construction: it's a union with the org's list (see effective_code_policy),
-    so a per-user entry can only ADD a restriction, never remove one the org
-    already set.
+    mode here is deliberately impossible. denied_tools and deny_destructive_
+    tools work the same way by construction: each is a union with the org's
+    own list (see effective_code_policy), so a per-user entry can only ADD a
+    restriction, never remove one the org already set.
     """
     mode = (body.min_permission_mode or "").strip().lower()
     if mode and mode not in _MODE_ORDER:
         raise HTTPException(422, f"min_permission_mode must be one of {_MODE_ORDER} or empty")
     denied = _validate_denied_tools(body.denied_tools)
+    deny_destructive = _validate_denied_tools(body.deny_destructive_tools)
     with db() as con:
         # Read-merge-write rather than a blind jsonb_set of the whole
         # 'kryex_code' object: this endpoint only knows about two keys, and a
@@ -331,6 +339,10 @@ def set_user_policy(body: UserPolicyBody):
             kc["denied_tools"] = denied
         else:
             kc.pop("denied_tools", None)
+        if deny_destructive:
+            kc["deny_destructive_tools"] = deny_destructive
+        else:
+            kc.pop("deny_destructive_tools", None)
 
         n = con.run(
             """update kryex.profiles
@@ -346,14 +358,15 @@ def set_user_policy(body: UserPolicyBody):
             from . import policy as _policy
             _policy.audit_event(con, "admin", "admin", "user_policy.updated",
                                 {"user_id": body.user_id, "min_permission_mode": mode,
-                                 "denied_tools": denied})
+                                 "denied_tools": denied,
+                                 "deny_destructive_tools": deny_destructive})
             # Their manifest must re-render, or the change sits invisible until
             # that client's TTL happens to lapse.
             _policy.bump_manifest(con, body.user_id)
         except Exception:
             pass
     return {"ok": True, "user_id": body.user_id, "min_permission_mode": mode,
-            "denied_tools": denied}
+            "denied_tools": denied, "deny_destructive_tools": deny_destructive}
 
 
 # ── Kryex Code org policy ────────────────────────────────────────────────────
@@ -369,6 +382,7 @@ class CodePolicyBody(BaseModel):
     # "" clears the restriction. Any other value must be a known mode.
     min_permission_mode: str = ""
     denied_tools: list[str] = []
+    deny_destructive_tools: list[str] = []
 
 
 def _default_org(con) -> str:
@@ -391,6 +405,7 @@ def get_code_policy(org_id: str = ""):
             "min_permission_mode": kc.get("min_permission_mode", ""),
             "modes": list(_MODE_ORDER),
             "denied_tools": kc.get("denied_tools", []),
+            "deny_destructive_tools": kc.get("deny_destructive_tools", []),
             "deniable_tools": list(_DENIABLE_TOOLS)}
 
 
@@ -400,6 +415,7 @@ def set_code_policy(body: CodePolicyBody):
     if mode and mode not in _MODE_ORDER:
         raise HTTPException(422, f"min_permission_mode must be one of {_MODE_ORDER} or empty")
     denied = _validate_denied_tools(body.denied_tools)
+    deny_destructive = _validate_denied_tools(body.deny_destructive_tools)
     with db() as con:
         oid = body.org_id or _default_org(con)
         if not oid:
@@ -425,6 +441,10 @@ def set_code_policy(body: CodePolicyBody):
             kc["denied_tools"] = denied
         else:
             kc.pop("denied_tools", None)
+        if deny_destructive:
+            kc["deny_destructive_tools"] = deny_destructive
+        else:
+            kc.pop("deny_destructive_tools", None)
 
         con.run("""update kryex.orgs
                       set settings = jsonb_set(
@@ -436,7 +456,8 @@ def set_code_policy(body: CodePolicyBody):
             from . import policy as _policy
             _policy.audit_event(con, "admin", "admin", "code_policy.updated",
                                 {"org_id": oid, "min_permission_mode": mode,
-                                 "denied_tools": denied})
+                                 "denied_tools": denied,
+                                 "deny_destructive_tools": deny_destructive})
             # Every user's manifest must re-render, or an admin's change sits
             # invisible until each client's TTL happens to lapse.
             for (uid,) in con.run(
@@ -445,7 +466,8 @@ def set_code_policy(body: CodePolicyBody):
                 _policy.bump_manifest(con, str(uid))
         except Exception:
             pass
-    return {"ok": True, "org_id": oid, "min_permission_mode": mode, "denied_tools": denied}
+    return {"ok": True, "org_id": oid, "min_permission_mode": mode,
+            "denied_tools": denied, "deny_destructive_tools": deny_destructive}
 
 
 # ── Devices (per-device license revocation) ──────────────────────────────────

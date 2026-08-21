@@ -888,13 +888,24 @@ def local_tool_denied(body: dict, user: dict = Depends(license_user)):
     tool = str(body.get("tool") or "")[:64]
     reason = str(body.get("reason") or "")[:200]
     session_id = str(body.get("session_id") or "") or None
+    # "deny_all" (the tool is unusable at all) vs "deny_destructive" (only
+    # this specific call matched the destructive-command pattern) — kept
+    # distinct in the audit trail so an admin reviewing denials can tell "my
+    # blanket block is working" from "the destructive-command net just
+    # caught something," which are different signals worth different
+    # reactions. Anything else the client sends collapses to "deny_all"
+    # rather than rejecting the request — this endpoint only records what
+    # already happened locally, it has no basis to validate that value.
+    basis = str(body.get("basis") or "deny_all")
+    if basis not in ("deny_all", "deny_destructive"):
+        basis = "deny_all"
     if not tool:
         raise HTTPException(400, "tool required")
     with db() as con:
         _policy.audit_event(
             con, "agent", user.get("email", user["sub"]), "tool.decision",
             {"tool": tool, "decision": "deny", "reason": reason,
-             "op_class": "local"},
+             "op_class": "local", "basis": basis},
             org_id=str(user.get("org_id") or "") or _policy.DEFAULT_ORG,
             session_id=session_id)
     return {"ok": True}

@@ -531,12 +531,22 @@ def build_manifest(con, user_id: str) -> dict:
 # Two different merge shapes live here, not one, because they answer different
 # questions. min_permission_mode is a SCALAR ceiling ("how autonomous can the
 # agent be at all") — org and user combine by taking the stricter rank.
-# denied_tools is a SET of specific tools blocked outright regardless of mode
-# ("bypass" does not un-deny run_command) — org and user combine by UNION,
-# because either tier denying a tool must win; there is no "looser" merge that
-# would make sense for an explicit deny.
+# Everything in _ORG_POLICY_LIST_KEYS is a SET of specific tools restricted
+# outright regardless of mode ("bypass" does not un-restrict anything here)
+# — org and user combine by UNION for every key in this tuple, generically
+# (see effective_code_policy), because either tier restricting something must
+# win; there is no "looser" merge that would make sense for an explicit deny.
+#
+#   denied_tools           — the tool is unusable at all, in any call shape.
+#   deny_destructive_tools — the tool still works; calls matching the
+#                            destructive-command pattern (code_agent.py's
+#                            _DESTRUCTIVE_CMD_RX) are hard-blocked, everything
+#                            else runs normally. A lighter default than a full
+#                            block for orgs that want `npm install` and
+#                            `python --version` to keep working while `rm -rf`
+#                            and its many equivalents stay blocked outright.
 _ORG_POLICY_KEYS = ("min_permission_mode",)
-_ORG_POLICY_LIST_KEYS = ("denied_tools",)
+_ORG_POLICY_LIST_KEYS = ("denied_tools", "deny_destructive_tools")
 
 
 # Least to most permissive. A "floor" is a CEILING on permissiveness, so the
@@ -593,9 +603,10 @@ def effective_code_policy(con, org_id: str, user_id: str) -> dict:
                 result["min_permission_mode"] = name
                 break
 
-    denied = set(org_pol.get("denied_tools") or []) | set(usr_pol.get("denied_tools") or [])
-    if denied:
-        result["denied_tools"] = sorted(denied)
+    for k in _ORG_POLICY_LIST_KEYS:
+        merged = set(org_pol.get(k) or []) | set(usr_pol.get(k) or [])
+        if merged:
+            result[k] = sorted(merged)
 
     return result
 
