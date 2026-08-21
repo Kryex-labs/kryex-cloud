@@ -527,7 +527,16 @@ def build_manifest(con, user_id: str) -> dict:
 # Keys an admin may set org-wide for Kryex Code. Kept to an explicit allowlist:
 # orgs.settings is a free-form jsonb used for other things too, and a client
 # should never receive keys it did not ask for and cannot validate.
+#
+# Two different merge shapes live here, not one, because they answer different
+# questions. min_permission_mode is a SCALAR ceiling ("how autonomous can the
+# agent be at all") — org and user combine by taking the stricter rank.
+# denied_tools is a SET of specific tools blocked outright regardless of mode
+# ("bypass" does not un-deny run_command) — org and user combine by UNION,
+# because either tier denying a tool must win; there is no "looser" merge that
+# would make sense for an explicit deny.
 _ORG_POLICY_KEYS = ("min_permission_mode",)
+_ORG_POLICY_LIST_KEYS = ("denied_tools",)
 
 
 # Least to most permissive. A "floor" is a CEILING on permissiveness, so the
@@ -535,19 +544,27 @@ _ORG_POLICY_KEYS = ("min_permission_mode",)
 _MODE_RANK = {"plan": 0, "manual": 1, "accept_edits": 2, "auto": 3, "bypass": 4}
 
 
-def user_code_policy(con, user_id: str) -> dict:
-    """One person's own Kryex Code settings, from profiles.settings."""
+def _read_kryex_code_settings(con, table: str, id_col: str, id_val: str) -> dict:
     try:
-        rows = con.run("select settings from kryex.profiles where user_id = cast(:u as uuid)",
-                       u=user_id)
+        rows = con.run(f"select settings from kryex.{table} where {id_col} = cast(:v as uuid)",
+                       v=id_val)
         settings = (rows[0][0] if rows and rows[0][0] else {}) or {}
         if isinstance(settings, str):
             import json as _json
             settings = _json.loads(settings)
-        kc = (settings.get("kryex_code") or {}) if isinstance(settings, dict) else {}
-        return {k: kc[k] for k in _ORG_POLICY_KEYS if k in kc}
+        return (settings.get("kryex_code") or {}) if isinstance(settings, dict) else {}
     except Exception:
         return {}
+
+
+def user_code_policy(con, user_id: str) -> dict:
+    """One person's own Kryex Code settings, from profiles.settings."""
+    kc = _read_kryex_code_settings(con, "profiles", "user_id", user_id)
+    out = {k: kc[k] for k in _ORG_POLICY_KEYS if k in kc}
+    for k in _ORG_POLICY_LIST_KEYS:
+        if isinstance(kc.get(k), list):
+            out[k] = [str(x) for x in kc[k] if isinstance(x, str)]
+    return out
 
 
 def effective_code_policy(con, org_id: str, user_id: str) -> dict:
@@ -562,16 +579,25 @@ def effective_code_policy(con, org_id: str, user_id: str) -> dict:
     Invalid values at either tier are ignored rather than treated as maximally
     strict: a typo must not lock someone out of modes they are entitled to.
     """
-    org = (org_policy(con, org_id) or {}).get("min_permission_mode", "")
-    usr = (user_code_policy(con, user_id) or {}).get("min_permission_mode", "")
-    ranks = [_MODE_RANK[m] for m in (org, usr) if m in _MODE_RANK]
-    if not ranks:
-        return {}
-    strictest = min(ranks)
-    for name, rank in _MODE_RANK.items():
-        if rank == strictest:
-            return {"min_permission_mode": name}
-    return {}
+    org_pol = org_policy(con, org_id) or {}
+    usr_pol = user_code_policy(con, user_id) or {}
+
+    result = {}
+    ranks = [_MODE_RANK[m] for m in (org_pol.get("min_permission_mode", ""),
+                                      usr_pol.get("min_permission_mode", ""))
+             if m in _MODE_RANK]
+    if ranks:
+        strictest = min(ranks)
+        for name, rank in _MODE_RANK.items():
+            if rank == strictest:
+                result["min_permission_mode"] = name
+                break
+
+    denied = set(org_pol.get("denied_tools") or []) | set(usr_pol.get("denied_tools") or [])
+    if denied:
+        result["denied_tools"] = sorted(denied)
+
+    return result
 
 
 def org_policy(con, org_id: str) -> dict:
@@ -592,14 +618,12 @@ def org_policy(con, org_id: str) -> dict:
     because the manifest is what governs access.
     """
     try:
-        rows = con.run("select settings from kryex.orgs where id = cast(:o as uuid)",
-                       o=org_id)
-        settings = (rows[0][0] if rows and rows[0][0] else {}) or {}
-        if isinstance(settings, str):
-            import json as _json
-            settings = _json.loads(settings)
-        kc = (settings.get("kryex_code") or {}) if isinstance(settings, dict) else {}
-        return {k: kc[k] for k in _ORG_POLICY_KEYS if k in kc}
+        kc = _read_kryex_code_settings(con, "orgs", "id", org_id)
+        out = {k: kc[k] for k in _ORG_POLICY_KEYS if k in kc}
+        for k in _ORG_POLICY_LIST_KEYS:
+            if isinstance(kc.get(k), list):
+                out[k] = [str(x) for x in kc[k] if isinstance(x, str)]
+        return out
     except Exception:
         return {}
 

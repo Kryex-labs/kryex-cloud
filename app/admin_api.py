@@ -180,16 +180,20 @@ def user_overview(user_id: str, audit_limit: int = 40):
         # resolved answer. Showing only the effective value would leave them
         # unable to tell "everyone is on Manual" from "this one person is".
         permission = {"org": "", "user": "", "effective": "",
-                      "modes": list(_MODE_ORDER)}
+                      "modes": list(_MODE_ORDER),
+                      "denied_tools_org": [], "denied_tools_user": [],
+                      "denied_tools_effective": [], "deniable_tools": list(_DENIABLE_TOOLS)}
         try:
             from . import policy as _policy
-            permission["org"] = (_policy.org_policy(con, r[4] or "")
-                                 or {}).get("min_permission_mode", "")
-            permission["user"] = (_policy.user_code_policy(con, user_id)
-                                  or {}).get("min_permission_mode", "")
-            permission["effective"] = (
-                _policy.effective_code_policy(con, r[4] or "", user_id)
-                or {}).get("min_permission_mode", "")
+            org_pol = _policy.org_policy(con, r[4] or "") or {}
+            usr_pol = _policy.user_code_policy(con, user_id) or {}
+            eff_pol = _policy.effective_code_policy(con, r[4] or "", user_id) or {}
+            permission["org"] = org_pol.get("min_permission_mode", "")
+            permission["user"] = usr_pol.get("min_permission_mode", "")
+            permission["effective"] = eff_pol.get("min_permission_mode", "")
+            permission["denied_tools_org"] = org_pol.get("denied_tools", [])
+            permission["denied_tools_user"] = usr_pol.get("denied_tools", [])
+            permission["denied_tools_effective"] = eff_pol.get("denied_tools", [])
         except Exception:
             pass
 
@@ -261,53 +265,95 @@ def set_status(body: StatusBody):
     return {"ok": True}
 
 
+# Tools a policy is actually allowed to deny. An explicit allowlist for the
+# same reason min_permission_mode validates against _MODE_ORDER: a client
+# should never receive a "denied tool" name it can't recognize, and a typo'd
+# tool name here must not silently do nothing while the admin believes it's
+# enforced. Starts with the one tool that has genuinely unbounded blast
+# radius (arbitrary shell) -- read/list/search tools are deliberately left
+# off this list; gating them costs developer trust for close to no security
+# benefit, since they're read-only inside a repo already checked out locally.
+_DENIABLE_TOOLS = ("run_command",)
+
+
+def _validate_denied_tools(tools) -> list:
+    tools = tools or []
+    bad = [t for t in tools if t not in _DENIABLE_TOOLS]
+    if bad:
+        raise HTTPException(422, f"unknown/undeniable tool(s) {bad} — "
+                                 f"allowed: {list(_DENIABLE_TOOLS)}")
+    return sorted(set(tools))
+
+
 class UserPolicyBody(BaseModel):
     user_id: str
     min_permission_mode: str = ""      # "" clears the per-user override
+    denied_tools: list[str] = []       # additive on top of the org list
 
 
 @router.post("/user-policy", dependencies=[Depends(admin_auth)])
 def set_user_policy(body: UserPolicyBody):
-    """Set (or clear) one person's permission floor.
+    """Set (or clear) one person's permission floor and denied-tool list.
 
-    This can only TIGHTEN the org-wide setting — effective_code_policy always
-    takes the stricter side — so granting someone a looser mode here is
-    deliberately impossible. Allowing it would make a per-user convenience a
-    way around an org-wide control.
+    min_permission_mode can only TIGHTEN the org-wide setting — effective_
+    code_policy always takes the stricter side — so granting someone a looser
+    mode here is deliberately impossible. denied_tools works the same way by
+    construction: it's a union with the org's list (see effective_code_policy),
+    so a per-user entry can only ADD a restriction, never remove one the org
+    already set.
     """
     mode = (body.min_permission_mode or "").strip().lower()
     if mode and mode not in _MODE_ORDER:
         raise HTTPException(422, f"min_permission_mode must be one of {_MODE_ORDER} or empty")
+    denied = _validate_denied_tools(body.denied_tools)
     with db() as con:
+        # Read-merge-write rather than a blind jsonb_set of the whole
+        # 'kryex_code' object: this endpoint only knows about two keys, and a
+        # wholesale replace would silently wipe any other per-user kryex_code
+        # setting a future feature adds. (jsonb_set's create_missing only
+        # creates the LAST path element of a multi-level path, so a missing
+        # 'kryex_code' parent otherwise no-ops a nested patch -- hit this
+        # exact bug earlier building min_permission_mode; see its own note.)
+        rows = con.run("select settings from kryex.profiles where user_id = cast(:u as uuid)",
+                       u=body.user_id)
+        if not rows:
+            raise HTTPException(404, "user not found")
+        settings = rows[0][0] or {}
+        if isinstance(settings, str):
+            import json as _json
+            settings = _json.loads(settings)
+        kc = dict((settings.get("kryex_code") or {}) if isinstance(settings, dict) else {})
         if mode:
-            n = con.run("""update kryex.profiles
-                              set settings = jsonb_set(
-                                    coalesce(settings, '{}'::jsonb),
-                                    '{kryex_code}',
-                                    coalesce(settings -> 'kryex_code', '{}'::jsonb)
-                                      || jsonb_build_object('min_permission_mode',
-                                                            cast(:m as text)),
-                                    true)
-                            where user_id = cast(:u as uuid)
-                        returning user_id""", m=mode, u=body.user_id)
+            kc["min_permission_mode"] = mode
         else:
-            n = con.run("""update kryex.profiles
-                              set settings = coalesce(settings, '{}'::jsonb)
-                                             #- '{kryex_code,min_permission_mode}'
-                            where user_id = cast(:u as uuid)
-                        returning user_id""", u=body.user_id)
+            kc.pop("min_permission_mode", None)
+        if denied:
+            kc["denied_tools"] = denied
+        else:
+            kc.pop("denied_tools", None)
+
+        n = con.run(
+            """update kryex.profiles
+                  set settings = jsonb_set(
+                        coalesce(settings, '{}'::jsonb), '{kryex_code}',
+                        cast(:kc as jsonb), true)
+                where user_id = cast(:u as uuid)
+            returning user_id""",
+            u=body.user_id, kc=__import__("json").dumps(kc))
         if not n:
             raise HTTPException(404, "user not found")
         try:
             from . import policy as _policy
             _policy.audit_event(con, "admin", "admin", "user_policy.updated",
-                                {"user_id": body.user_id, "min_permission_mode": mode})
+                                {"user_id": body.user_id, "min_permission_mode": mode,
+                                 "denied_tools": denied})
             # Their manifest must re-render, or the change sits invisible until
             # that client's TTL happens to lapse.
             _policy.bump_manifest(con, body.user_id)
         except Exception:
             pass
-    return {"ok": True, "user_id": body.user_id, "min_permission_mode": mode}
+    return {"ok": True, "user_id": body.user_id, "min_permission_mode": mode,
+            "denied_tools": denied}
 
 
 # ── Kryex Code org policy ────────────────────────────────────────────────────
@@ -322,6 +368,7 @@ class CodePolicyBody(BaseModel):
     org_id: str = ""
     # "" clears the restriction. Any other value must be a known mode.
     min_permission_mode: str = ""
+    denied_tools: list[str] = []
 
 
 def _default_org(con) -> str:
@@ -342,7 +389,9 @@ def get_code_policy(org_id: str = ""):
         kc = (settings.get("kryex_code") or {}) if isinstance(settings, dict) else {}
     return {"org_id": oid,
             "min_permission_mode": kc.get("min_permission_mode", ""),
-            "modes": list(_MODE_ORDER)}
+            "modes": list(_MODE_ORDER),
+            "denied_tools": kc.get("denied_tools", []),
+            "deniable_tools": list(_DENIABLE_TOOLS)}
 
 
 @router.post("/code-policy", dependencies=[Depends(admin_auth)])
@@ -350,38 +399,44 @@ def set_code_policy(body: CodePolicyBody):
     mode = (body.min_permission_mode or "").strip().lower()
     if mode and mode not in _MODE_ORDER:
         raise HTTPException(422, f"min_permission_mode must be one of {_MODE_ORDER} or empty")
+    denied = _validate_denied_tools(body.denied_tools)
     with db() as con:
         oid = body.org_id or _default_org(con)
         if not oid:
             raise HTTPException(404, "no organization found")
-        # jsonb_set on a nested key, creating the parent if absent. Merging
-        # rather than replacing matters: orgs.settings is shared with other
-        # features, and clobbering it here would silently delete their config.
+        # Read-merge-write, not a blind jsonb_set of the whole 'kryex_code'
+        # object -- same reasoning as set_user_policy just above: a wholesale
+        # replace would silently drop any other kryex_code key this endpoint
+        # doesn't know about. (jsonb_set's create_missing only creates the
+        # LAST path element of a multi-level path, so a missing 'kryex_code'
+        # parent otherwise no-ops a nested patch -- confirmed against the live
+        # database the first time this bit min_permission_mode.)
+        rows = con.run("select settings from kryex.orgs where id = cast(:o as uuid)", o=oid)
+        settings = (rows[0][0] if rows and rows[0][0] else {}) or {}
+        if isinstance(settings, str):
+            import json as _json
+            settings = _json.loads(settings)
+        kc = dict((settings.get("kryex_code") or {}) if isinstance(settings, dict) else {})
         if mode:
-            # jsonb_set's create_missing only creates the LAST path element --
-            # with a two-level path and no existing 'kryex_code' object it
-            # returns the input UNCHANGED and reports success. Confirmed against
-            # the live database: the write silently did nothing. Setting the
-            # whole 'kryex_code' object (merged with whatever is already there)
-            # creates the parent correctly and still preserves sibling keys.
-            con.run("""update kryex.orgs
-                          set settings = jsonb_set(
-                                coalesce(settings, '{}'::jsonb),
-                                '{kryex_code}',
-                                coalesce(settings -> 'kryex_code', '{}'::jsonb)
-                                  || jsonb_build_object('min_permission_mode',
-                                                        cast(:m as text)),
-                                true)
-                        where id = cast(:o as uuid)""", m=mode, o=oid)
+            kc["min_permission_mode"] = mode
         else:
-            con.run("""update kryex.orgs
-                          set settings = coalesce(settings, '{}'::jsonb)
-                                         #- '{kryex_code,min_permission_mode}'
-                        where id = cast(:o as uuid)""", o=oid)
+            kc.pop("min_permission_mode", None)
+        if denied:
+            kc["denied_tools"] = denied
+        else:
+            kc.pop("denied_tools", None)
+
+        con.run("""update kryex.orgs
+                      set settings = jsonb_set(
+                            coalesce(settings, '{}'::jsonb), '{kryex_code}',
+                            cast(:kc as jsonb), true)
+                    where id = cast(:o as uuid)""",
+               o=oid, kc=__import__("json").dumps(kc))
         try:
             from . import policy as _policy
             _policy.audit_event(con, "admin", "admin", "code_policy.updated",
-                                {"org_id": oid, "min_permission_mode": mode})
+                                {"org_id": oid, "min_permission_mode": mode,
+                                 "denied_tools": denied})
             # Every user's manifest must re-render, or an admin's change sits
             # invisible until each client's TTL happens to lapse.
             for (uid,) in con.run(
@@ -390,7 +445,7 @@ def set_code_policy(body: CodePolicyBody):
                 _policy.bump_manifest(con, str(uid))
         except Exception:
             pass
-    return {"ok": True, "org_id": oid, "min_permission_mode": mode}
+    return {"ok": True, "org_id": oid, "min_permission_mode": mode, "denied_tools": denied}
 
 
 # ── Devices (per-device license revocation) ──────────────────────────────────

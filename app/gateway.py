@@ -867,3 +867,34 @@ def tool_access_request(body: dict, user: dict = Depends(license_user)):
             {"connection": cname, "capability": capability,
              "reason": reason, "approval_id": ap[0][0]})
     return {"ok": True, "status": "pending", "approval_id": ap[0][0]}
+
+
+@router.post("/v1/local-tool-denied")
+def local_tool_denied(body: dict, user: dict = Depends(license_user)):
+    """The desktop calls this AFTER it has already blocked a local tool
+    (run_command, etc.) under an org's denied_tools policy — this endpoint
+    only records the attempt, it never decides anything. Enforcement is and
+    must stay entirely client-side for local tools (see kryex_gateway.py's
+    own reasoning: there is no network hop in the path of a local file/shell
+    call to intercept), so this is fire-and-forget from the desktop's side —
+    a failure here must never block or slow down the agent turn that
+    triggered it.
+
+    Logged with the SAME kind/shape ("tool.decision", decision="deny") the
+    governed-connection deny path already uses, which is what makes this
+    show up in the existing denial_spike anomaly detector for free — no
+    detector change needed, it already filters on exactly this shape.
+    """
+    tool = str(body.get("tool") or "")[:64]
+    reason = str(body.get("reason") or "")[:200]
+    session_id = str(body.get("session_id") or "") or None
+    if not tool:
+        raise HTTPException(400, "tool required")
+    with db() as con:
+        _policy.audit_event(
+            con, "agent", user.get("email", user["sub"]), "tool.decision",
+            {"tool": tool, "decision": "deny", "reason": reason,
+             "op_class": "local"},
+            org_id=str(user.get("org_id") or "") or _policy.DEFAULT_ORG,
+            session_id=session_id)
+    return {"ok": True}
