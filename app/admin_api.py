@@ -110,25 +110,34 @@ def _supabase_admin_headers() -> dict:
             "Authorization": f"Bearer {SUPABASE_SERVICE_KEY}"}
 
 
-def _find_or_invite_supabase_user(email: str) -> str:
-    """Returns a user_id for `email`, inviting a fresh Supabase account if
-    none exists yet. Looked up first rather than inviting unconditionally --
-    the person may already have an account (most commonly: they're already
-    an engineer with a kryex.profiles row), and re-inviting an existing
-    email is a Supabase API error, not a no-op."""
+def _find_or_invite_supabase_user(email: str) -> tuple[str, str]:
+    """Returns (user_id, method) for `email`, where method is "linked" (an
+    account already existed -- most commonly: they're already an engineer
+    with a kryex.profiles row, so they can sign in immediately with their
+    EXISTING password, no email involved at all) or "invited" (a brand new
+    Supabase account was created and a real invite email was sent).
+
+    Looked up first rather than inviting unconditionally -- re-inviting an
+    existing email is a Supabase API error, not a no-op. Reported back to
+    the caller because the two outcomes need genuinely different messaging:
+    telling someone "check your email" when no email was ever sent (the
+    linked case) is actively misleading, not just imprecise -- confirmed
+    live: an admin invited an email that turned out to already be an
+    engineer account, the UI said "they'll get a sign-up email" regardless
+    of which path fired, and no email arrived because none was ever sent."""
     r = requests.get(f"{SUPABASE_URL}/auth/v1/admin/users",
                      headers=_supabase_admin_headers(),
                      params={"email": email}, timeout=10)
     if r.status_code == 200:
         users = (r.json() or {}).get("users") or []
         if users:
-            return users[0]["id"]
+            return users[0]["id"], "linked"
     r = requests.post(f"{SUPABASE_URL}/auth/v1/invite",
                       headers=_supabase_admin_headers(),
                       json={"email": email}, timeout=10)
     if r.status_code not in (200, 201):
         raise HTTPException(502, f"Could not invite {email} via Supabase: {r.text[:200]}")
-    return r.json()["id"]
+    return r.json()["id"], "invited"
 
 
 @router.post("/admins", dependencies=[Depends(admin_auth)])
@@ -140,7 +149,7 @@ def invite_admin(body: InviteAdminBody):
         oid = body.org_id or _default_org(con)
         if not oid:
             raise HTTPException(404, "no organization found")
-        user_id = _find_or_invite_supabase_user(email)
+        user_id, method = _find_or_invite_supabase_user(email)
         added_by = (_current_admin.get() or {}).get("user_id")
         con.run(
             """insert into kryex.admins (user_id, org_id, email, added_by, status)
@@ -151,8 +160,8 @@ def invite_admin(body: InviteAdminBody):
             u=user_id, o=oid, e=email, by=added_by)
         from . import policy as _policy
         _policy.audit_event(con, "admin", get_current_admin_email(), "console_admin.invited",
-                            {"email": email, "org_id": oid}, org_id=oid)
-    return {"ok": True, "email": email, "org_id": oid}
+                            {"email": email, "org_id": oid, "method": method}, org_id=oid)
+    return {"ok": True, "email": email, "org_id": oid, "method": method}
 
 
 @router.get("/admins", dependencies=[Depends(admin_auth)])
