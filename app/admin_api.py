@@ -117,27 +117,53 @@ def _find_or_invite_supabase_user(email: str) -> tuple[str, str]:
     EXISTING password, no email involved at all) or "invited" (a brand new
     Supabase account was created and a real invite email was sent).
 
-    Looked up first rather than inviting unconditionally -- re-inviting an
-    existing email is a Supabase API error, not a no-op. Reported back to
-    the caller because the two outcomes need genuinely different messaging:
-    telling someone "check your email" when no email was ever sent (the
-    linked case) is actively misleading, not just imprecise -- confirmed
-    live: an admin invited an email that turned out to already be an
-    engineer account, the UI said "they'll get a sign-up email" regardless
-    of which path fired, and no email arrived because none was ever sent."""
+    LIVE INCIDENT, not a hypothetical -- read before touching this again.
+    The first version of this function asked Supabase's admin "list users"
+    endpoint with `params={"email": email}` and trusted `users[0]["id"]`.
+    That query param does NOT filter server-side (confirmed live: two
+    different invited emails both resolved to the SAME unrelated third
+    account's id), so this was silently granting console-admin access to
+    whatever account happened to be first in Supabase's unfiltered list --
+    a real privilege-escalation bug, not a cosmetic one. The corrupted
+    kryex.admins rows it produced were deleted by hand as an incident
+    response; this rewrite is the actual fix, not just cleanup.
+
+    The fix has two layers:
+      1. Check kryex.profiles FIRST. This is our own table, upserted only
+         by verify_supabase_bearer/verify_supabase_user's already-correct
+         Supabase verification (main.py) -- every engineer who has ever
+         signed in is here with their REAL user_id, so this covers the
+         common case without depending on Supabase's list API at all.
+      2. Only if not found there, ask Supabase directly -- but require an
+         EXACT case-insensitive email match on whatever comes back, never
+         trust position/ordering again.
+    """
+    with db() as con:
+        row = con.run("select user_id from kryex.profiles where lower(email) = :e",
+                      e=email)
+        if row:
+            return str(row[0][0]), "linked"
+
     r = requests.get(f"{SUPABASE_URL}/auth/v1/admin/users",
                      headers=_supabase_admin_headers(),
-                     params={"email": email}, timeout=10)
+                     params={"per_page": 1000}, timeout=15)
     if r.status_code == 200:
-        users = (r.json() or {}).get("users") or []
-        if users:
-            return users[0]["id"], "linked"
+        for u in (r.json() or {}).get("users") or []:
+            if (u.get("email") or "").strip().lower() == email:
+                return u["id"], "linked"
+
     r = requests.post(f"{SUPABASE_URL}/auth/v1/invite",
                       headers=_supabase_admin_headers(),
                       json={"email": email}, timeout=10)
     if r.status_code not in (200, 201):
         raise HTTPException(502, f"Could not invite {email} via Supabase: {r.text[:200]}")
-    return r.json()["id"], "invited"
+    invited = r.json()
+    if (invited.get("email") or "").strip().lower() != email:
+        # Belt and suspenders: if Supabase's own invite response somehow
+        # doesn't echo the email we asked for, something is wrong enough
+        # not to trust the returned id either.
+        raise HTTPException(502, "Supabase invite response did not match the requested email")
+    return invited["id"], "invited"
 
 
 @router.post("/admins", dependencies=[Depends(admin_auth)])
