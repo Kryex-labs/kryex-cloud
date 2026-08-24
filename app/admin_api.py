@@ -110,39 +110,49 @@ def _supabase_admin_headers() -> dict:
             "Authorization": f"Bearer {SUPABASE_SERVICE_KEY}"}
 
 
-def _find_or_invite_supabase_user(email: str) -> tuple[str, str]:
-    """Returns (user_id, method) for `email`, where method is "linked" (an
-    account already existed -- most commonly: they're already an engineer
-    with a kryex.profiles row, so they can sign in immediately with their
-    EXISTING password, no email involved at all) or "invited" (a brand new
-    Supabase account was created and a real invite email was sent).
+KRYEX_ADMIN_URL = os.environ.get("KRYEX_ADMIN_URL", "https://kryex-admin.vercel.app")
 
-    LIVE INCIDENT, not a hypothetical -- read before touching this again.
-    The first version of this function asked Supabase's admin "list users"
-    endpoint with `params={"email": email}` and trusted `users[0]["id"]`.
-    That query param does NOT filter server-side (confirmed live: two
-    different invited emails both resolved to the SAME unrelated third
-    account's id), so this was silently granting console-admin access to
-    whatever account happened to be first in Supabase's unfiltered list --
-    a real privilege-escalation bug, not a cosmetic one. The corrupted
-    kryex.admins rows it produced were deleted by hand as an incident
-    response; this rewrite is the actual fix, not just cleanup.
 
-    The fix has two layers:
-      1. Check kryex.profiles FIRST. This is our own table, upserted only
-         by verify_supabase_bearer/verify_supabase_user's already-correct
-         Supabase verification (main.py) -- every engineer who has ever
-         signed in is here with their REAL user_id, so this covers the
-         common case without depending on Supabase's list API at all.
-      2. Only if not found there, ask Supabase directly -- but require an
-         EXACT case-insensitive email match on whatever comes back, never
-         trust position/ordering again.
+def _find_or_invite_supabase_user(email: str) -> tuple[str, str, str]:
+    """Returns (user_id, method, invite_link) for `email`, where method is
+    "linked" (an account already existed -- most commonly: they're already
+    an engineer with a kryex.profiles row, so they can sign in immediately
+    with their EXISTING password, invite_link is "") or "invited" (a brand
+    new Supabase account was created; invite_link is a real, immediately
+    usable URL).
+
+    LIVE INCIDENT #1, not a hypothetical -- read before touching this again.
+    An earlier version asked Supabase's admin "list users" endpoint with
+    `params={"email": email}` and trusted `users[0]["id"]`. That query param
+    does NOT filter server-side (confirmed live: two different invited
+    emails both resolved to the SAME unrelated third account's id), so this
+    was silently granting console-admin access to whatever account happened
+    to be first in Supabase's unfiltered list -- a real privilege-escalation
+    bug. Fixed below by checking kryex.profiles FIRST (our own table,
+    trustworthy) and, only as a fallback, requiring an EXACT match on
+    whatever Supabase's list returns.
+
+    LIVE INCIDENT #2, also not a hypothetical. `/auth/v1/invite` returned
+    200 and `confirmation_sent_at` was genuinely set on the Supabase side --
+    the API call itself was never the problem -- but the email never
+    arrived. Supabase's own built-in/shared mailer (as opposed to a
+    project's own configured SMTP) is well known to have a very low, easy
+    to exhaust rate limit; there is no way to inspect or fix that from this
+    codebase, it lives entirely in the Supabase project dashboard. Rather
+    than depend on Supabase's mail delivery working at all, this now calls
+    `/auth/v1/admin/generate_link` instead of `/auth/v1/invite` -- it does
+    the identical account-creation work, but hands back a real, immediately
+    usable action_link synchronously in the API response, with zero
+    dependency on whether any mail server anywhere actually delivers
+    anything. The admin can copy that link and send it through whatever
+    channel they trust (Slack, a text message, in person) -- the product
+    no longer has a single point of failure it can't see into.
     """
     with db() as con:
         row = con.run("select user_id from kryex.profiles where lower(email) = :e",
                       e=email)
         if row:
-            return str(row[0][0]), "linked"
+            return str(row[0][0]), "linked", ""
 
     r = requests.get(f"{SUPABASE_URL}/auth/v1/admin/users",
                      headers=_supabase_admin_headers(),
@@ -150,20 +160,25 @@ def _find_or_invite_supabase_user(email: str) -> tuple[str, str]:
     if r.status_code == 200:
         for u in (r.json() or {}).get("users") or []:
             if (u.get("email") or "").strip().lower() == email:
-                return u["id"], "linked"
+                return u["id"], "linked", ""
 
-    r = requests.post(f"{SUPABASE_URL}/auth/v1/invite",
+    r = requests.post(f"{SUPABASE_URL}/auth/v1/admin/generate_link",
                       headers=_supabase_admin_headers(),
-                      json={"email": email}, timeout=10)
+                      json={"type": "invite", "email": email,
+                            "redirect_to": f"{KRYEX_ADMIN_URL}/set-password"},
+                      timeout=10)
     if r.status_code not in (200, 201):
         raise HTTPException(502, f"Could not invite {email} via Supabase: {r.text[:200]}")
     invited = r.json()
     if (invited.get("email") or "").strip().lower() != email:
-        # Belt and suspenders: if Supabase's own invite response somehow
-        # doesn't echo the email we asked for, something is wrong enough
-        # not to trust the returned id either.
+        # Belt and suspenders: if Supabase's own response somehow doesn't
+        # echo the email we asked for, something is wrong enough not to
+        # trust the returned id or link either.
         raise HTTPException(502, "Supabase invite response did not match the requested email")
-    return invited["id"], "invited"
+    link = invited.get("action_link") or ""
+    if not link:
+        raise HTTPException(502, "Supabase did not return an invite link")
+    return invited["id"], "invited", link
 
 
 @router.post("/admins", dependencies=[Depends(admin_auth)])
@@ -175,7 +190,7 @@ def invite_admin(body: InviteAdminBody):
         oid = body.org_id or _default_org(con)
         if not oid:
             raise HTTPException(404, "no organization found")
-        user_id, method = _find_or_invite_supabase_user(email)
+        user_id, method, invite_link = _find_or_invite_supabase_user(email)
         added_by = (_current_admin.get() or {}).get("user_id")
         con.run(
             """insert into kryex.admins (user_id, org_id, email, added_by, status)
@@ -185,9 +200,13 @@ def invite_admin(body: InviteAdminBody):
                do update set email = excluded.email""",
             u=user_id, o=oid, e=email, by=added_by)
         from . import policy as _policy
+        # The link itself is NOT logged -- it's a live credential (anyone
+        # holding it can complete the invite), and the audit trail is
+        # readable by every admin, not just the one who ran this.
         _policy.audit_event(con, "admin", get_current_admin_email(), "console_admin.invited",
                             {"email": email, "org_id": oid, "method": method}, org_id=oid)
-    return {"ok": True, "email": email, "org_id": oid, "method": method}
+    return {"ok": True, "email": email, "org_id": oid, "method": method,
+            "invite_link": invite_link}
 
 
 @router.get("/admins", dependencies=[Depends(admin_auth)])
@@ -221,6 +240,33 @@ def revoke_admin(body: RevokeAdminBody):
         from . import policy as _policy
         _policy.audit_event(con, "admin", get_current_admin_email(), "console_admin.revoked",
                             {"email": body.email, "org_id": oid}, org_id=oid)
+    return {"ok": True}
+
+
+class SetPasswordBody(BaseModel):
+    access_token: str
+    password: str
+
+
+@router.post("/set-password")
+def set_password(body: SetPasswordBody):
+    """Completes the invite link flow (see _find_or_invite_supabase_user's
+    docstring on why invites are a synchronous action_link now, not a
+    dependency on Supabase's own mail delivery). The browser lands here
+    with a real Supabase access_token in the URL hash fragment after
+    clicking that link -- this exchanges it for a real password, so the
+    person can log in normally afterward through the same /admin/session
+    path everyone else uses. Not gated by admin_auth: the access_token
+    itself, freshly minted by Supabase for this one invite, IS the
+    credential proving this request is legitimate."""
+    if len(body.password) < 8:
+        raise HTTPException(422, "password must be at least 8 characters")
+    r = requests.put(f"{SUPABASE_URL}/auth/v1/user",
+                     headers={"apikey": ANON_KEY,
+                              "Authorization": f"Bearer {body.access_token}"},
+                     json={"password": body.password}, timeout=10)
+    if r.status_code != 200:
+        raise HTTPException(401, "Could not set password — the invite link may have expired")
     return {"ok": True}
 
 
