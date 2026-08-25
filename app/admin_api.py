@@ -22,8 +22,11 @@ email() below, which policy.audit_event() calls read from by default.
 Upstream api_key material is NEVER returned — masked to last 4 chars.
 """
 import os
+import smtplib
 from contextvars import ContextVar
 from datetime import date, timedelta
+from email.mime.multipart import MIMEMultipart
+from email.mime.text import MIMEText
 
 import requests
 from fastapi import APIRouter, Depends, HTTPException, Header
@@ -196,6 +199,84 @@ def _issue_invite_link(email: str) -> tuple[str, str]:
     return body["id"], link
 
 
+SMTP_HOST     = os.environ.get("SMTP_HOST", "")
+SMTP_PORT     = int(os.environ.get("SMTP_PORT", "465") or 465)
+SMTP_USER     = os.environ.get("SMTP_USER", "")
+SMTP_PASSWORD = os.environ.get("SMTP_PASSWORD", "")
+
+
+def _send_invite_email(to_email: str, invite_link: str, invited_by: str) -> None:
+    """Sends the invite ourselves, directly over SMTP -- deliberately NOT
+    relying on Supabase's own mail delivery (see _issue_invite_link's
+    docstring: their built-in mailer's shared/rate-limited sending is what
+    caused a genuinely-issued invite to never arrive, twice, confirmed
+    live). Uses the SAME Hostinger account already sending real mail for
+    kryexlabs.com's contact form -- a real, already-proven-working sender,
+    not a new untested one -- and stays correct even if this product ever
+    moves off Supabase entirely, since it has no dependency on Supabase's
+    mail system at all, only on the link Supabase's auth API issued.
+
+    Raises on any failure rather than swallowing it -- an admin needs to
+    know definitively whether the email actually went out, not just that
+    the link was generated. A generated-but-undelivered invite is exactly
+    the dead end this whole feature exists to close."""
+    if not (SMTP_HOST and SMTP_USER and SMTP_PASSWORD):
+        raise HTTPException(500, "SMTP is not configured (SMTP_HOST/SMTP_USER/SMTP_PASSWORD)")
+
+    msg = MIMEMultipart("alternative")
+    msg["Subject"] = "You've been invited to Kryex Admin"
+    msg["From"] = f"Kryex Labs <{SMTP_USER}>"
+    msg["To"] = to_email
+
+    text = (f"{invited_by} has invited you as an admin on Kryex Admin.\n\n"
+            f"Set your password here: {invite_link}\n\n"
+            f"This link is single-use and expires after a short time — "
+            f"if it stops working, ask {invited_by} to resend it.")
+    html = f"""<!DOCTYPE html><html><body style="margin:0;padding:0;background:#F0F2F8;
+      font-family:Inter,Arial,sans-serif;">
+      <table width="100%" cellpadding="0" cellspacing="0" style="padding:48px 20px;">
+        <tr><td align="center">
+          <table width="480" cellpadding="0" cellspacing="0" style="background:#fff;
+            border-radius:16px;overflow:hidden;box-shadow:0 8px 40px rgba(0,0,0,0.10);">
+            <tr><td style="background:#0D1B3E;padding:32px 40px;">
+              <p style="margin:0;font-size:11px;font-weight:700;letter-spacing:0.12em;
+                text-transform:uppercase;color:#1A6FFF;">Kryex Admin</p>
+              <h1 style="margin:6px 0 0;font-size:20px;font-weight:800;color:#fff;">
+                You've been invited</h1>
+            </td></tr>
+            <tr><td style="padding:36px 40px;">
+              <p style="margin:0 0 20px;font-size:14.5px;color:#3d4e6b;line-height:1.7;">
+                <strong style="color:#0D1B3E;">{invited_by}</strong> has invited you
+                as an admin on the Kryex Admin console.
+              </p>
+              <table cellpadding="0" cellspacing="0" style="margin:0 0 24px;">
+                <tr><td style="background:#1A6FFF;border-radius:10px;">
+                  <a href="{invite_link}" style="display:inline-block;padding:13px 28px;
+                    font-size:14px;font-weight:700;color:#fff;text-decoration:none;">
+                    Set your password →
+                  </a>
+                </td></tr>
+              </table>
+              <p style="margin:0;font-size:12.5px;color:#94a3b8;line-height:1.6;">
+                This link is single-use and expires after a short time. If it stops
+                working, ask {invited_by} to send you a new one from the Admins page.
+              </p>
+            </td></tr>
+          </table>
+        </td></tr>
+      </table>
+    </body></html>"""
+    msg.attach(MIMEText(text, "plain"))
+    msg.attach(MIMEText(html, "html"))
+
+    try:
+        with smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, timeout=15) as server:
+            server.login(SMTP_USER, SMTP_PASSWORD)
+            server.sendmail(SMTP_USER, [to_email], msg.as_string())
+    except Exception as exc:
+        raise HTTPException(502, f"Could not send the invite email: {exc}")
+
+
 @router.post("/admins", dependencies=[Depends(admin_auth)])
 def invite_admin(body: InviteAdminBody):
     """Inviting the SAME email twice is not an error -- it's the recovery
@@ -225,11 +306,18 @@ def invite_admin(body: InviteAdminBody):
             status = existing[0][0]
             if status == "active":
                 return {"ok": True, "email": email, "org_id": oid,
-                        "method": "already_active", "invite_link": ""}
+                        "method": "already_active"}
             # status == "invited" and stuck -- this IS the resend path.
             return _resend_invite(oid, email)
 
         user_id, method, invite_link = _find_or_invite_supabase_user(email)
+        if method == "invited":
+            # Sent BEFORE the row commits -- if delivery fails, the whole
+            # request fails and nothing is written, so a failed send never
+            # leaves a silent "invited" row the admin wrongly believes
+            # reached anyone. The email itself is the source of truth here,
+            # not our own bookkeeping.
+            _send_invite_email(email, invite_link, get_current_admin_email())
         added_by = (_current_admin.get() or {}).get("user_id")
         con.run(
             """insert into kryex.admins (user_id, org_id, email, added_by, status, invite_sent_at)
@@ -244,8 +332,7 @@ def invite_admin(body: InviteAdminBody):
         # readable by every admin, not just the one who ran this.
         _policy.audit_event(con, "admin", get_current_admin_email(), "console_admin.invited",
                             {"email": email, "org_id": oid, "method": method}, org_id=oid)
-    return {"ok": True, "email": email, "org_id": oid, "method": method,
-            "invite_link": invite_link}
+    return {"ok": True, "email": email, "org_id": oid, "method": method}
 
 
 def _resend_invite(org_id: str, email: str) -> dict:
@@ -256,6 +343,10 @@ def _resend_invite(org_id: str, email: str) -> dict:
     wrong in the first place (see _find_or_invite_supabase_user's incident
     #1 docstring)."""
     user_id, link = _issue_invite_link(email)
+    # Same ordering principle as invite_admin: send before committing, so a
+    # failed send never leaves invite_sent_at looking freshly updated when
+    # nothing actually went out.
+    _send_invite_email(email, link, get_current_admin_email())
     with db() as con:
         n = con.run(
             """update kryex.admins
@@ -268,8 +359,7 @@ def _resend_invite(org_id: str, email: str) -> dict:
         from . import policy as _policy
         _policy.audit_event(con, "admin", get_current_admin_email(), "console_admin.invite_resent",
                             {"email": email, "org_id": org_id}, org_id=org_id)
-    return {"ok": True, "email": email, "org_id": org_id, "method": "resent",
-            "invite_link": link}
+    return {"ok": True, "email": email, "org_id": org_id, "method": "resent"}
 
 
 class ResendAdminBody(BaseModel):
