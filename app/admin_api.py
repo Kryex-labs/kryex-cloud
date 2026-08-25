@@ -115,11 +115,11 @@ KRYEX_ADMIN_URL = os.environ.get("KRYEX_ADMIN_URL", "https://kryex-admin.vercel.
 
 def _find_or_invite_supabase_user(email: str) -> tuple[str, str, str]:
     """Returns (user_id, method, invite_link) for `email`, where method is
-    "linked" (an account already existed -- most commonly: they're already
-    an engineer with a kryex.profiles row, so they can sign in immediately
-    with their EXISTING password, invite_link is "") or "invited" (a brand
-    new Supabase account was created; invite_link is a real, immediately
-    usable URL).
+    "linked" (a REAL, already-usable account -- see LIVE INCIDENT #3 below
+    for why this ONLY means "found in kryex.profiles," invite_link is "")
+    or "invited" (a fresh invite link was issued, whether the underlying
+    Supabase account is brand new or already existed; invite_link is a
+    real, immediately usable URL).
 
     LIVE INCIDENT #1, not a hypothetical -- read before touching this again.
     An earlier version asked Supabase's admin "list users" endpoint with
@@ -128,9 +128,7 @@ def _find_or_invite_supabase_user(email: str) -> tuple[str, str, str]:
     emails both resolved to the SAME unrelated third account's id), so this
     was silently granting console-admin access to whatever account happened
     to be first in Supabase's unfiltered list -- a real privilege-escalation
-    bug. Fixed below by checking kryex.profiles FIRST (our own table,
-    trustworthy) and, only as a fallback, requiring an EXACT match on
-    whatever Supabase's list returns.
+    bug.
 
     LIVE INCIDENT #2, also not a hypothetical. `/auth/v1/invite` returned
     200 and `confirmation_sent_at` was genuinely set on the Supabase side --
@@ -139,14 +137,24 @@ def _find_or_invite_supabase_user(email: str) -> tuple[str, str, str]:
     project's own configured SMTP) is well known to have a very low, easy
     to exhaust rate limit; there is no way to inspect or fix that from this
     codebase, it lives entirely in the Supabase project dashboard. Rather
-    than depend on Supabase's mail delivery working at all, this now calls
+    than depend on Supabase's mail delivery working at all, this calls
     `/auth/v1/admin/generate_link` instead of `/auth/v1/invite` -- it does
     the identical account-creation work, but hands back a real, immediately
-    usable action_link synchronously in the API response, with zero
-    dependency on whether any mail server anywhere actually delivers
-    anything. The admin can copy that link and send it through whatever
-    channel they trust (Slack, a text message, in person) -- the product
-    no longer has a single point of failure it can't see into.
+    usable action_link synchronously in the API response.
+
+    LIVE INCIDENT #3. An earlier version of THIS fix still called "linked"
+    (implying "sign in with your existing password") on any EXACT email
+    match found via Supabase's admin list, not just kryex.profiles matches.
+    That's wrong for an account that exists ONLY because of a prior invite
+    that was never completed (created via generate_link, no password ever
+    set) -- telling that person to "sign in with your existing password"
+    when they have none is the exact dead end this whole fix exists to
+    close. kryex.profiles is only ever populated by a REAL successful
+    Supabase verification (verify_supabase_user/verify_supabase_bearer), so
+    it is the only trustworthy signal that a usable password exists. Any
+    other case -- brand new, or a Supabase account stuck mid-invite --
+    goes through _issue_invite_link uniformly, which handles both
+    identically and correctly.
     """
     with db() as con:
         row = con.run("select user_id from kryex.profiles where lower(email) = :e",
@@ -154,35 +162,53 @@ def _find_or_invite_supabase_user(email: str) -> tuple[str, str, str]:
         if row:
             return str(row[0][0]), "linked", ""
 
-    r = requests.get(f"{SUPABASE_URL}/auth/v1/admin/users",
-                     headers=_supabase_admin_headers(),
-                     params={"per_page": 1000}, timeout=15)
-    if r.status_code == 200:
-        for u in (r.json() or {}).get("users") or []:
-            if (u.get("email") or "").strip().lower() == email:
-                return u["id"], "linked", ""
+    user_id, link = _issue_invite_link(email)
+    return user_id, "invited", link
 
+
+def _issue_invite_link(email: str) -> tuple[str, str]:
+    """Ask Supabase for a fresh invite action_link for `email` -- works
+    identically whether the account is brand new or already exists but has
+    never completed setup (Supabase's generate_link handles both). This is
+    ALSO what resend uses: calling it again for the same email issues a NEW
+    one-time token, which supersedes whatever token the previous link was
+    carrying -- Supabase's OTP verification keeps only the latest live
+    token per (user, purpose), so the old link stops working the moment a
+    new one is issued. There is no separate "recall the old email" action
+    possible (no mail system supports that) -- this is the real mechanism
+    for "the old one is dead," not just a UI label change."""
     r = requests.post(f"{SUPABASE_URL}/auth/v1/admin/generate_link",
                       headers=_supabase_admin_headers(),
                       json={"type": "invite", "email": email,
                             "redirect_to": f"{KRYEX_ADMIN_URL}/set-password"},
                       timeout=10)
     if r.status_code not in (200, 201):
-        raise HTTPException(502, f"Could not invite {email} via Supabase: {r.text[:200]}")
-    invited = r.json()
-    if (invited.get("email") or "").strip().lower() != email:
+        raise HTTPException(502, f"Could not issue an invite link for {email}: {r.text[:200]}")
+    body = r.json()
+    if (body.get("email") or "").strip().lower() != email:
         # Belt and suspenders: if Supabase's own response somehow doesn't
         # echo the email we asked for, something is wrong enough not to
         # trust the returned id or link either.
-        raise HTTPException(502, "Supabase invite response did not match the requested email")
-    link = invited.get("action_link") or ""
+        raise HTTPException(502, "Supabase's response did not match the requested email")
+    link = body.get("action_link") or ""
     if not link:
         raise HTTPException(502, "Supabase did not return an invite link")
-    return invited["id"], "invited", link
+    return body["id"], link
 
 
 @router.post("/admins", dependencies=[Depends(admin_auth)])
 def invite_admin(body: InviteAdminBody):
+    """Inviting the SAME email twice is not an error -- it's the recovery
+    path. LIVE INCIDENT #3: an admin invited a genuinely new email, the
+    Supabase-side invite call succeeded (confirmed: confirmation_sent_at
+    was set) but the mail never arrived, and inviting that same email
+    again just hit this table's ON CONFLICT clause and silently did
+    nothing useful -- the console told the admin "this person is already
+    an admin, they need to sign in," which they could never do, a real
+    dead end with zero way forward. Fixed by checking for that exact shape
+    (a non-revoked, non-active row already exists) BEFORE deciding what to
+    do, and treating it as a resend -- see resend_admin_invite below, which
+    shares this logic rather than duplicating it."""
     email = body.email.strip().lower()
     if not email or "@" not in email:
         raise HTTPException(422, "valid email required")
@@ -190,12 +216,25 @@ def invite_admin(body: InviteAdminBody):
         oid = body.org_id or _default_org(con)
         if not oid:
             raise HTTPException(404, "no organization found")
+
+        existing = con.run(
+            """select status from kryex.admins
+                where org_id = cast(:o as uuid) and email = :e and status <> 'revoked'""",
+            o=oid, e=email)
+        if existing:
+            status = existing[0][0]
+            if status == "active":
+                return {"ok": True, "email": email, "org_id": oid,
+                        "method": "already_active", "invite_link": ""}
+            # status == "invited" and stuck -- this IS the resend path.
+            return _resend_invite(oid, email)
+
         user_id, method, invite_link = _find_or_invite_supabase_user(email)
         added_by = (_current_admin.get() or {}).get("user_id")
         con.run(
-            """insert into kryex.admins (user_id, org_id, email, added_by, status)
+            """insert into kryex.admins (user_id, org_id, email, added_by, status, invite_sent_at)
                values (cast(:u as uuid), cast(:o as uuid), :e,
-                       cast(:by as uuid), 'invited')
+                       cast(:by as uuid), 'invited', now())
                on conflict (user_id, org_id) where status <> 'revoked'
                do update set email = excluded.email""",
             u=user_id, o=oid, e=email, by=added_by)
@@ -209,17 +248,54 @@ def invite_admin(body: InviteAdminBody):
             "invite_link": invite_link}
 
 
+def _resend_invite(org_id: str, email: str) -> dict:
+    """Shared by invite_admin (auto-resend on a stuck 'invited' row) and
+    the dedicated /admins/resend endpoint (explicit Resend button). Always
+    re-resolves the Supabase user_id rather than trusting kryex.admins'
+    stored one -- cheap, and guards against the row's user_id having been
+    wrong in the first place (see _find_or_invite_supabase_user's incident
+    #1 docstring)."""
+    user_id, link = _issue_invite_link(email)
+    with db() as con:
+        n = con.run(
+            """update kryex.admins
+                  set invite_sent_at = now(), user_id = cast(:u as uuid)
+                where org_id = cast(:o as uuid) and email = :e and status = 'invited'
+            returning id""",
+            u=user_id, o=org_id, e=email)
+        if not n:
+            raise HTTPException(404, "no pending invite found for this email")
+        from . import policy as _policy
+        _policy.audit_event(con, "admin", get_current_admin_email(), "console_admin.invite_resent",
+                            {"email": email, "org_id": org_id}, org_id=org_id)
+    return {"ok": True, "email": email, "org_id": org_id, "method": "resent",
+            "invite_link": link}
+
+
+class ResendAdminBody(BaseModel):
+    email: str
+    org_id: str = ""
+
+
+@router.post("/admins/resend", dependencies=[Depends(admin_auth)])
+def resend_admin_invite(body: ResendAdminBody):
+    email = body.email.strip().lower()
+    with db() as con:
+        oid = body.org_id or _default_org(con)
+    return _resend_invite(oid, email)
+
+
 @router.get("/admins", dependencies=[Depends(admin_auth)])
 def list_admins(org_id: str = ""):
     with db() as con:
         oid = org_id or _default_org(con)
         rows = con.run(
-            """select email, status, created_at::text, revoked_at::text
+            """select email, status, created_at::text, revoked_at::text, invite_sent_at::text
                  from kryex.admins where org_id = cast(:o as uuid)
                 order by created_at""", o=oid) if oid else []
     return {"org_id": oid,
             "admins": [{"email": r[0], "status": r[1], "created_at": r[2],
-                       "revoked_at": r[3]} for r in rows]}
+                       "revoked_at": r[3], "invite_sent_at": r[4]} for r in rows]}
 
 
 class RevokeAdminBody(BaseModel):
