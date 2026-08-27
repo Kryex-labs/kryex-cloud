@@ -90,7 +90,24 @@ def _verify_admin_bearer(token: str) -> dict:
     profiles side effect), then require a live kryex.admins row for THIS
     person in THIS deployment's org. A valid Supabase session alone is not
     enough — plenty of real Supabase accounts (every engineer) are not
-    console admins."""
+    console admins.
+
+    LIVE INCIDENT, not a hypothetical -- read before touching this again.
+    The platform-admin tenant-onboarding flow (app/platform_api.py's
+    onboard_tenant) creates a NEW org with no admin yet, and a
+    kryex.pending_org_invites row (role='admin') pointing at it -- the
+    kryex.admins row itself only gets created once that person actually
+    completes their invite, via app/tenancy.py's join_org_as_admin. That
+    function was originally wired ONLY into verify_supabase_user
+    (app/main.py), which is the DESKTOP app's signup path -- it is never
+    called by kryex-admin's own web login at all. The result: a genuinely
+    fresh tenant admin who clicked their real invite link, set a real
+    password, and signed into kryex-admin hit a bare 403 here, because no
+    kryex.admins row existed yet and nothing on THIS path ever created one.
+    Fixed by checking for exactly that pending invite before giving up --
+    mirrors verify_supabase_user's own resolution, just reachable from the
+    console login path too, not duplicated logic (both end up calling the
+    same tenancy.join_org_as_admin)."""
     ident = verify_supabase_bearer(token)
     with db() as con:
         rows = con.run(
@@ -98,6 +115,18 @@ def _verify_admin_bearer(token: str) -> dict:
                 where user_id = cast(:u as uuid) and status <> 'revoked'
                 order by created_at limit 1""",
             u=ident["user_id"])
+        if not rows:
+            from . import tenancy
+            invite = tenancy.pending_invite(con, ident["email"])
+            if invite and invite["role"] == "admin":
+                tenancy.join_org_as_admin(
+                    con, ident["user_id"], ident["email"],
+                    invite["org_id"], invite["invited_by"])
+                rows = con.run(
+                    """select org_id, status from kryex.admins
+                        where user_id = cast(:u as uuid) and status <> 'revoked'
+                        order by created_at limit 1""",
+                    u=ident["user_id"])
         if not rows:
             raise HTTPException(403, "This account is not a console admin")
         org_id, status = str(rows[0][0]), rows[0][1]
