@@ -14,15 +14,18 @@ Auth is now two paths into the SAME dependency (admin_auth), not one:
      against kryex.admins (migration 010) for a non-revoked row. Actions
      taken this way are attributed to that person's real email.
 
-Both paths set the SAME per-request ContextVar (_current_admin) so every one
-of the 39 endpoints already gated by `dependencies=[Depends(admin_auth)]`
-gets real attribution with ZERO signature changes — see get_current_admin_
-email() below, which policy.audit_event() calls read from by default.
+Both paths return the SAME identity shape from admin_auth(); every gated
+endpoint declares `admin: dict = Depends(admin_auth)` as a real parameter
+and threads it explicitly into get_current_admin_email(admin) and
+_caller_org(con, admin) — see the LIVE INCIDENT note above _caller_org for
+why this is a required explicit parameter rather than a ContextVar read
+(a ContextVar set inside admin_auth's own dependency call never propagated
+to the endpoint body under FastAPI's real threadpool dispatch, which is
+exactly what this file used before and is why it's gone now).
 
 Upstream api_key material is NEVER returned — masked to last 4 chars.
 """
 import os
-from contextvars import ContextVar
 from datetime import date, timedelta
 
 import requests
@@ -39,25 +42,53 @@ ADMIN_TOKEN = os.environ.get("ADMIN_TOKEN", "")
 # server-side — the anon key (used everywhere else) can't do that.
 SUPABASE_SERVICE_KEY = os.environ.get("SUPABASE_SERVICE_KEY", "")
 
-# Set inside admin_auth() on every gated request; read by
-# get_current_admin_email() so audit_event() calls attribute correctly
-# without every one of the 39 dependent endpoints needing to change its own
-# signature to receive and thread through the identity explicitly.
-_current_admin: ContextVar[dict | None] = ContextVar("_current_admin", default=None)
+# LIVE INCIDENT, not a hypothetical -- read before reviving a ContextVar
+# for this purpose again. This used to be a ContextVar: admin_auth() (a
+# FastAPI dependency) called .set(identity), and get_current_admin_email/
+# _caller_org below called .get() to read it back inside the ENDPOINT
+# body. That silently never worked for real HTTP traffic: FastAPI/Starlette
+# dispatches a sync dependency and the sync endpoint body as SEPARATE calls
+# to anyio.to_thread.run_sync, each of which runs inside its own COPIED
+# context (contextvars.copy_context()) -- a `.set()` made inside one
+# copy is invisible to a later, independently-copied context, even within
+# the same request. Confirmed live: a real HTTP request from a real HDFC
+# admin resolved to DEFAULT_ORG on every single call, because
+# _current_admin.get() inside the endpoint body always saw the ContextVar's
+# untouched default (None), never admin_auth's mutation. This was true for
+# EVERY endpoint in this file and org_api.py that relied on it -- meaning
+# org-scoping never actually worked for real production traffic despite
+# passing every local test (those call functions directly, in one
+# unbroken Python call stack, which never exercises FastAPI's dispatch at
+# all and so never hit this).
+#
+# Fixed by threading the resolved identity explicitly: every gated
+# endpoint now declares `admin: dict = Depends(admin_auth)` as a real
+# parameter (not `dependencies=[Depends(admin_auth)]`), and passes it
+# explicitly into these two functions. A dependency's RETURN VALUE is
+# passed as a normal function argument across that same threadpool
+# boundary -- ordinary Python argument passing, not a ContextVar -- so
+# this is not subject to the same failure. The ContextVar itself is
+# deliberately removed, not just unused, so nobody reaches for it again.
 
 
-def get_current_admin_email() -> str:
+def get_current_admin_email(admin: dict | None) -> str:
     """What policy.audit_event() uses when its caller omits an explicit
-    actor. Defaults to "unknown", never silently to "admin" — an endpoint
-    that somehow runs without admin_auth having set the context should show
-    up as a visible gap in the audit log, not a quiet mis-attribution."""
-    admin = _current_admin.get()
+    actor. `admin` is the identity returned by the CALLING endpoint's own
+    Depends(admin_auth) -- see the LIVE INCIDENT note above for why this
+    must be passed explicitly rather than read back from a ContextVar.
+    Defaults to "unknown" when no identity is available, never silently to
+    "admin" -- a gap here should be visible in the audit log, not quietly
+    mis-attributed."""
     return admin["email"] if admin else "unknown"
 
 
-def _caller_org(con) -> str:
+def _caller_org(con, admin: dict | None) -> str:
     """The org every admin-gated endpoint scopes itself to — resolved from
     the CALLING admin's own identity, never from a client-supplied org_id.
+    `admin` is the identity returned by the CALLING endpoint's own
+    Depends(admin_auth) -- see the LIVE INCIDENT note above this function's
+    sibling, get_current_admin_email, for why this is a required explicit
+    parameter rather than a ContextVar read.
 
     LIVE GAP closed by this function, found while designing multi-tenant
     isolation: before this existed, most endpoints in this file and
@@ -71,15 +102,13 @@ def _caller_org(con) -> str:
 
     A real per-admin session (_verify_admin_bearer's Bearer-token path)
     already resolved and verified this person's org_id server-side, against
-    kryex.admins, at login -- that's the only trustworthy source, so this
-    just reads it back from the context the SAME admin_auth() call already
-    set. The legacy break-glass token has no real per-admin identity at
-    all (see admin_auth's own docstring) and is explicitly org-agnostic by
-    design, so it alone still falls back to _default_org() -- a shared
-    secret with no identity behind it cannot be scoped any more precisely
-    than that, which is exactly why every admin action taken through it is
-    also attributed to the literal "admin" rather than a real person."""
-    admin = _current_admin.get()
+    kryex.admins, at login -- that's the only trustworthy source. The
+    legacy break-glass token has no real per-admin identity at all (see
+    admin_auth's own docstring) and is explicitly org-agnostic by design,
+    so it alone still falls back to _default_org() -- a shared secret with
+    no identity behind it cannot be scoped any more precisely than that,
+    which is exactly why every admin action taken through it is also
+    attributed to the literal "admin" rather than a real person."""
     if admin and admin.get("org_id"):
         return admin["org_id"]
     return _default_org(con)
@@ -191,7 +220,6 @@ def admin_auth(x_admin_token: str = Header(None), authorization: str = Header(No
         identity = _verify_admin_bearer(authorization[7:])
     else:
         raise HTTPException(401, "Bad admin credentials")
-    _current_admin.set(identity)
     return identity
 
 
@@ -358,8 +386,8 @@ def _send_invite_email(to_email: str, invite_link: str, invited_by: str,
         raise HTTPException(502, f"Invite email send failed: {r.text[:300]}")
 
 
-@router.post("/admins", dependencies=[Depends(admin_auth)])
-def invite_admin(body: InviteAdminBody):
+@router.post("/admins")
+def invite_admin(body: InviteAdminBody, admin: dict = Depends(admin_auth)):
     """Inviting the SAME email twice is not an error -- it's the recovery
     path. LIVE INCIDENT #3: an admin invited a genuinely new email, the
     Supabase-side invite call succeeded (confirmed: confirmation_sent_at
@@ -375,7 +403,7 @@ def invite_admin(body: InviteAdminBody):
     if not email or "@" not in email:
         raise HTTPException(422, "valid email required")
     with db() as con:
-        oid = _caller_org(con)  # org_id in the request body is now ignored for scoping -- see _caller_org
+        oid = _caller_org(con, admin)  # org_id in the request body is now ignored for scoping -- see _caller_org
         if not oid:
             raise HTTPException(404, "no organization found")
 
@@ -389,7 +417,7 @@ def invite_admin(body: InviteAdminBody):
                 return {"ok": True, "email": email, "org_id": oid,
                         "method": "already_active"}
             # status == "invited" and stuck -- this IS the resend path.
-            return _resend_invite(oid, email)
+            return _resend_invite(oid, email, admin)
 
         user_id, method, invite_link = _find_or_invite_supabase_user(email)
         if method == "invited":
@@ -398,8 +426,8 @@ def invite_admin(body: InviteAdminBody):
             # leaves a silent "invited" row the admin wrongly believes
             # reached anyone. The email itself is the source of truth here,
             # not our own bookkeeping.
-            _send_invite_email(email, invite_link, get_current_admin_email())
-        added_by = (_current_admin.get() or {}).get("user_id")
+            _send_invite_email(email, invite_link, get_current_admin_email(admin))
+        added_by = (admin or {}).get("user_id")
         con.run(
             """insert into kryex.admins (user_id, org_id, email, added_by, status, invite_sent_at)
                values (cast(:u as uuid), cast(:o as uuid), :e,
@@ -411,23 +439,30 @@ def invite_admin(body: InviteAdminBody):
         # The link itself is NOT logged -- it's a live credential (anyone
         # holding it can complete the invite), and the audit trail is
         # readable by every admin, not just the one who ran this.
-        _policy.audit_event(con, "admin", get_current_admin_email(), "console_admin.invited",
+        _policy.audit_event(con, "admin", get_current_admin_email(admin), "console_admin.invited",
                             {"email": email, "org_id": oid, "method": method}, org_id=oid)
     return {"ok": True, "email": email, "org_id": oid, "method": method}
 
 
-def _resend_invite(org_id: str, email: str) -> dict:
+def _resend_invite(org_id: str, email: str, admin: dict | None) -> dict:
     """Shared by invite_admin (auto-resend on a stuck 'invited' row) and
     the dedicated /admins/resend endpoint (explicit Resend button). Always
     re-resolves the Supabase user_id rather than trusting kryex.admins'
     stored one -- cheap, and guards against the row's user_id having been
     wrong in the first place (see _find_or_invite_supabase_user's incident
-    #1 docstring)."""
+    #1 docstring).
+
+    Takes `admin` explicitly (the resolved identity from the CALLING
+    endpoint's own Depends(admin_auth)) rather than reading the
+    _current_admin ContextVar -- see the LIVE INCIDENT note on
+    _caller_org/get_current_admin_email for why that ContextVar cannot be
+    trusted to carry a value from a dependency into a helper called later
+    in the same request under FastAPI's real threadpool dispatch."""
     user_id, link = _issue_invite_link(email)
     # Same ordering principle as invite_admin: send before committing, so a
     # failed send never leaves invite_sent_at looking freshly updated when
     # nothing actually went out.
-    _send_invite_email(email, link, get_current_admin_email())
+    _send_invite_email(email, link, get_current_admin_email(admin))
     with db() as con:
         n = con.run(
             """update kryex.admins
@@ -438,7 +473,7 @@ def _resend_invite(org_id: str, email: str) -> dict:
         if not n:
             raise HTTPException(404, "no pending invite found for this email")
         from . import policy as _policy
-        _policy.audit_event(con, "admin", get_current_admin_email(), "console_admin.invite_resent",
+        _policy.audit_event(con, "admin", get_current_admin_email(admin), "console_admin.invite_resent",
                             {"email": email, "org_id": org_id}, org_id=org_id)
     return {"ok": True, "email": email, "org_id": org_id, "method": "resent"}
 
@@ -448,18 +483,18 @@ class ResendAdminBody(BaseModel):
     org_id: str = ""
 
 
-@router.post("/admins/resend", dependencies=[Depends(admin_auth)])
-def resend_admin_invite(body: ResendAdminBody):
+@router.post("/admins/resend")
+def resend_admin_invite(body: ResendAdminBody, admin: dict = Depends(admin_auth)):
     email = body.email.strip().lower()
     with db() as con:
-        oid = _caller_org(con)  # org_id in the request body is now ignored for scoping -- see _caller_org
-    return _resend_invite(oid, email)
+        oid = _caller_org(con, admin)  # org_id in the request body is now ignored for scoping -- see _caller_org
+    return _resend_invite(oid, email, admin)
 
 
-@router.get("/admins", dependencies=[Depends(admin_auth)])
-def list_admins(org_id: str = ""):
+@router.get("/admins")
+def list_admins(org_id: str = "", admin: dict = Depends(admin_auth)):
     with db() as con:
-        oid = _caller_org(con)  # org_id query param is now ignored for scoping -- see _caller_org
+        oid = _caller_org(con, admin)  # org_id query param is now ignored for scoping -- see _caller_org
         rows = con.run(
             """select email, status, created_at::text, revoked_at::text, invite_sent_at::text
                  from kryex.admins where org_id = cast(:o as uuid)
@@ -474,10 +509,10 @@ class RevokeAdminBody(BaseModel):
     org_id: str = ""
 
 
-@router.post("/admins/revoke", dependencies=[Depends(admin_auth)])
-def revoke_admin(body: RevokeAdminBody):
+@router.post("/admins/revoke")
+def revoke_admin(body: RevokeAdminBody, admin: dict = Depends(admin_auth)):
     with db() as con:
-        oid = _caller_org(con)  # org_id in the request body is now ignored for scoping -- see _caller_org
+        oid = _caller_org(con, admin)  # org_id in the request body is now ignored for scoping -- see _caller_org
         n = con.run(
             """update kryex.admins set status = 'revoked', revoked_at = now()
                 where org_id = cast(:o as uuid) and email = :e and status <> 'revoked'
@@ -485,7 +520,7 @@ def revoke_admin(body: RevokeAdminBody):
         if not n:
             raise HTTPException(404, "admin not found or already revoked")
         from . import policy as _policy
-        _policy.audit_event(con, "admin", get_current_admin_email(), "console_admin.revoked",
+        _policy.audit_event(con, "admin", get_current_admin_email(admin), "console_admin.revoked",
                             {"email": body.email, "org_id": oid}, org_id=oid)
     return {"ok": True}
 
@@ -571,8 +606,8 @@ def admin_session_refresh(body: AdminRefreshBody):
 
 
 # ── Users ────────────────────────────────────────────────────────────────────
-@router.get("/whoami", dependencies=[Depends(admin_auth)])
-def whoami():
+@router.get("/whoami")
+def whoami(admin: dict = Depends(admin_auth)):
     """Who the console is talking to, and which tenant it's showing.
 
     The console previously had no way to name the org it was displaying --
@@ -583,7 +618,7 @@ def whoami():
     an org whose only member is the admin themselves, with nothing set up
     yet."""
     with db() as con:
-        oid = _caller_org(con)
+        oid = _caller_org(con, admin)
         row = con.run("select name from kryex.orgs where id = cast(:o as uuid)", o=oid)
         members = con.run(
             f"select count(*) from kryex.profiles p where {_ORG_SCOPE}",
@@ -591,17 +626,23 @@ def whoami():
         conns = con.run(
             "select count(*) from kryex.connections where org_id = cast(:o as uuid)",
             o=oid)[0][0]
-    admin = _current_admin.get() or {}
-    return {"email": admin.get("email") or "admin", "org_id": oid,
+    # LIVE INCIDENT: this used to re-fetch `admin` from the _current_admin
+    # ContextVar here, SHADOWING the correctly-passed parameter above with
+    # a call guaranteed to return None under real HTTP dispatch (see the
+    # ContextVar note above _caller_org) -- which is exactly why this
+    # endpoint returned {"email": "admin", "org_id": DEFAULT_ORG} for every
+    # real request regardless of who was actually asking. Just use the
+    # parameter.
+    return {"email": (admin or {}).get("email") or "admin", "org_id": oid,
             "org_name": row[0][0] if row else "Your organization",
             "members": members, "connections": conns,
             "is_new": members <= 1 and conns == 0}
 
 
-@router.get("/users", dependencies=[Depends(admin_auth)])
-def users():
+@router.get("/users")
+def users(admin: dict = Depends(admin_auth)):
     with db() as con:
-        oid = _caller_org(con)
+        oid = _caller_org(con, admin)
         rows = con.run(f"""
             select p.user_id::text, p.email, p.status, p.created_at::text,
                    coalesce(u.tin,0), coalesce(u.tout,0), u.last_ts::text,
@@ -641,12 +682,12 @@ def users():
 # quotas for models, this page for devices because nothing else owns them).
 # Duplicating those controls would mean two code paths to keep correct on
 # something where being wrong means wrongly granting access.
-@router.get("/user-overview", dependencies=[Depends(admin_auth)])
-def user_overview(user_id: str, audit_limit: int = 40):
+@router.get("/user-overview")
+def user_overview(user_id: str, audit_limit: int = 40, admin: dict = Depends(admin_auth)):
     if not user_id:
         raise HTTPException(422, "user_id is required")
     with db() as con:
-        oid = _caller_org(con)
+        oid = _caller_org(con, admin)
         prof = con.run(
             f"""select p.user_id::text, p.email, p.status, p.created_at::text,
                       p.org_id::text, o.name
@@ -837,12 +878,12 @@ class StatusBody(BaseModel):
     status: str          # active | suspended
 
 
-@router.post("/users/status", dependencies=[Depends(admin_auth)])
-def set_status(body: StatusBody):
+@router.post("/users/status")
+def set_status(body: StatusBody, admin: dict = Depends(admin_auth)):
     if body.status not in ("active", "suspended"):
         raise HTTPException(422, "status must be active|suspended")
     with db() as con:
-        _assert_user_in_org(con, body.user_id, _caller_org(con))
+        _assert_user_in_org(con, body.user_id, _caller_org(con, admin))
         n = con.run("update kryex.profiles set status=:s where user_id=:u returning user_id",
                     s=body.status, u=body.user_id)
     if not n:
@@ -877,8 +918,8 @@ class UserPolicyBody(BaseModel):
     deny_destructive_tools: list[str] = []  # additive; blocks only destructive-looking calls
 
 
-@router.post("/user-policy", dependencies=[Depends(admin_auth)])
-def set_user_policy(body: UserPolicyBody):
+@router.post("/user-policy")
+def set_user_policy(body: UserPolicyBody, admin: dict = Depends(admin_auth)):
     """Set (or clear) one person's permission floor and denied-tool list.
 
     min_permission_mode can only TIGHTEN the org-wide setting — effective_
@@ -901,7 +942,7 @@ def set_user_policy(body: UserPolicyBody):
         # creates the LAST path element of a multi-level path, so a missing
         # 'kryex_code' parent otherwise no-ops a nested patch -- hit this
         # exact bug earlier building min_permission_mode; see its own note.)
-        _assert_user_in_org(con, body.user_id, _caller_org(con))
+        _assert_user_in_org(con, body.user_id, _caller_org(con, admin))
         rows = con.run("select settings from kryex.profiles where user_id = cast(:u as uuid)",
                        u=body.user_id)
         if not rows:
@@ -936,7 +977,7 @@ def set_user_policy(body: UserPolicyBody):
             raise HTTPException(404, "user not found")
         try:
             from . import policy as _policy
-            _policy.audit_event(con, "admin", get_current_admin_email(), "user_policy.updated",
+            _policy.audit_event(con, "admin", get_current_admin_email(admin), "user_policy.updated",
                                 {"user_id": body.user_id, "min_permission_mode": mode,
                                  "denied_tools": denied,
                                  "deny_destructive_tools": deny_destructive})
@@ -970,10 +1011,10 @@ def _default_org(con) -> str:
     return str(r[0][0]) if r else ""
 
 
-@router.get("/code-policy", dependencies=[Depends(admin_auth)])
-def get_code_policy(org_id: str = ""):
+@router.get("/code-policy")
+def get_code_policy(org_id: str = "", admin: dict = Depends(admin_auth)):
     with db() as con:
-        oid = _caller_org(con)  # org_id query param is now ignored for scoping -- see _caller_org
+        oid = _caller_org(con, admin)  # org_id query param is now ignored for scoping -- see _caller_org
         rows = con.run("select settings from kryex.orgs where id = cast(:o as uuid)",
                        o=oid) if oid else []
         settings = (rows[0][0] if rows and rows[0][0] else {}) or {}
@@ -989,15 +1030,15 @@ def get_code_policy(org_id: str = ""):
             "deniable_tools": list(_DENIABLE_TOOLS)}
 
 
-@router.post("/code-policy", dependencies=[Depends(admin_auth)])
-def set_code_policy(body: CodePolicyBody):
+@router.post("/code-policy")
+def set_code_policy(body: CodePolicyBody, admin: dict = Depends(admin_auth)):
     mode = (body.min_permission_mode or "").strip().lower()
     if mode and mode not in _MODE_ORDER:
         raise HTTPException(422, f"min_permission_mode must be one of {_MODE_ORDER} or empty")
     denied = _validate_denied_tools(body.denied_tools)
     deny_destructive = _validate_denied_tools(body.deny_destructive_tools)
     with db() as con:
-        oid = _caller_org(con)  # org_id in the request body is now ignored for scoping -- see _caller_org
+        oid = _caller_org(con, admin)  # org_id in the request body is now ignored for scoping -- see _caller_org
         if not oid:
             raise HTTPException(404, "no organization found")
         # Read-merge-write, not a blind jsonb_set of the whole 'kryex_code'
@@ -1034,7 +1075,7 @@ def set_code_policy(body: CodePolicyBody):
                o=oid, kc=__import__("json").dumps(kc))
         try:
             from . import policy as _policy
-            _policy.audit_event(con, "admin", get_current_admin_email(), "code_policy.updated",
+            _policy.audit_event(con, "admin", get_current_admin_email(admin), "code_policy.updated",
                                 {"org_id": oid, "min_permission_mode": mode,
                                  "denied_tools": denied,
                                  "deny_destructive_tools": deny_destructive})
@@ -1062,8 +1103,8 @@ class DeviceRevokeBody(BaseModel):
     revoked: bool = True
 
 
-@router.get("/devices", dependencies=[Depends(admin_auth)])
-def list_devices(user_id: str = ""):
+@router.get("/devices")
+def list_devices(user_id: str = "", admin: dict = Depends(admin_auth)):
     """Devices holding issued licenses. Newest activity first.
 
     `device_id` is the client's own opaque identifier and is returned in full —
@@ -1071,7 +1112,7 @@ def list_devices(user_id: str = ""):
     apart when revoking one.
     """
     with db() as con:
-        oid = _caller_org(con)
+        oid = _caller_org(con, admin)
         if user_id:
             rows = con.run(
                 f"""select d.user_id, d.device_id, d.label, d.platform,
@@ -1101,8 +1142,8 @@ def list_devices(user_id: str = ""):
         for r in rows]}
 
 
-@router.post("/devices/revoke", dependencies=[Depends(admin_auth)])
-def revoke_device(body: DeviceRevokeBody):
+@router.post("/devices/revoke")
+def revoke_device(body: DeviceRevokeBody, admin: dict = Depends(admin_auth)):
     """Revoke (or restore) one device.
 
     Takes effect on that device's NEXT gateway call — license_user checks
@@ -1111,7 +1152,7 @@ def revoke_device(body: DeviceRevokeBody):
     works without any client cooperation.
     """
     with db() as con:
-        _assert_user_in_org(con, body.user_id, _caller_org(con))
+        _assert_user_in_org(con, body.user_id, _caller_org(con, admin))
         if body.revoked:
             n = con.run(
                 """update kryex.devices
@@ -1129,7 +1170,7 @@ def revoke_device(body: DeviceRevokeBody):
         try:
             from . import policy as _policy
             _policy.audit_event(
-                con, "admin", get_current_admin_email(),
+                con, "admin", get_current_admin_email(admin),
                 "device.revoked" if body.revoked else "device.restored",
                 {"user_id": body.user_id, "device_id": body.device_id})
         except Exception:
@@ -1142,8 +1183,8 @@ def _mask(k: str) -> str:
     return ("•" * 8 + k[-4:]) if k and len(k) > 4 else "••••"
 
 
-@router.get("/models", dependencies=[Depends(admin_auth)])
-def models():
+@router.get("/models")
+def models(admin: dict = Depends(admin_auth)):
     with db() as con:
         rows = con.run("""select key, display_name, kind, base_url, upstream_model,
                                  api_key, api_version, enabled, open_to_all, created_at::text
@@ -1171,8 +1212,8 @@ class ModelBody(BaseModel):
     open_to_all: bool = False
 
 
-@router.post("/models", dependencies=[Depends(admin_auth)])
-def upsert_model(body: ModelBody):
+@router.post("/models")
+def upsert_model(body: ModelBody, admin: dict = Depends(admin_auth)):
     if body.kind not in ("openai", "anthropic"):
         raise HTTPException(422, "kind must be openai|anthropic")
     with db() as con:
@@ -1199,8 +1240,8 @@ class ToggleBody(BaseModel):
     open_to_all: bool | None = None
 
 
-@router.post("/models/toggle", dependencies=[Depends(admin_auth)])
-def toggle_model(body: ToggleBody):
+@router.post("/models/toggle")
+def toggle_model(body: ToggleBody, admin: dict = Depends(admin_auth)):
     with db() as con:
         if body.enabled is not None:
             con.run("update kryex.gateway_models set enabled=:v where key=:k",
@@ -1231,10 +1272,10 @@ def _auto_resolve_requests(con, user_id: str, model_key: str):
             u=user_id, m=model_key)
 
 
-@router.post("/access/grant", dependencies=[Depends(admin_auth)])
-def grant(body: GrantBody):
+@router.post("/access/grant")
+def grant(body: GrantBody, admin: dict = Depends(admin_auth)):
     with db() as con:
-        _assert_user_in_org(con, body.user_id, _caller_org(con))
+        _assert_user_in_org(con, body.user_id, _caller_org(con, admin))
         con.run("""insert into kryex.user_model_access(user_id, model_key)
                    values (:u,:m) on conflict do nothing""",
                 u=body.user_id, m=body.model_key)
@@ -1242,21 +1283,21 @@ def grant(body: GrantBody):
     return {"ok": True}
 
 
-@router.post("/access/revoke", dependencies=[Depends(admin_auth)])
-def revoke(body: GrantBody):
+@router.post("/access/revoke")
+def revoke(body: GrantBody, admin: dict = Depends(admin_auth)):
     with db() as con:
-        _assert_user_in_org(con, body.user_id, _caller_org(con))
+        _assert_user_in_org(con, body.user_id, _caller_org(con, admin))
         con.run("delete from kryex.user_model_access where user_id=:u and model_key=:m",
                 u=body.user_id, m=body.model_key)
     return {"ok": True}
 
 
 # ── Usage & coupons overview ─────────────────────────────────────────────────
-@router.get("/usage/summary", dependencies=[Depends(admin_auth)])
-def usage_summary(days: int = 14):
+@router.get("/usage/summary")
+def usage_summary(days: int = 14, admin: dict = Depends(admin_auth)):
     since = date.today() - timedelta(days=max(1, min(days, 90)))
     with db() as con:
-        oid = _caller_org(con)
+        oid = _caller_org(con, admin)
         # Both halves join through profiles purely to scope by org --
         # gateway_usage itself carries no org_id, the user who generated
         # each row is what places it in a tenant.
@@ -1286,14 +1327,14 @@ class EntitlementBody(BaseModel):
     days: int | None = None    # None = no expiry
 
 
-@router.post("/entitlements/set", dependencies=[Depends(admin_auth)])
-def set_entitlement(body: EntitlementBody):
+@router.post("/entitlements/set")
+def set_entitlement(body: EntitlementBody, admin: dict = Depends(admin_auth)):
     if body.tier not in QUOTA_CLASSES:
         raise HTTPException(422, f"tier must be one of {list(QUOTA_CLASSES)}")
     if body.days is not None and body.days < 1:
         raise HTTPException(422, "days must be >= 1")
     with db() as con:
-        _assert_user_in_org(con, body.user_id, _caller_org(con))
+        _assert_user_in_org(con, body.user_id, _caller_org(con, admin))
         if body.days:
             con.run("""insert into kryex.entitlements(user_id, tier, source, ends_at)
                        values (:u, :t, 'manual', now() + make_interval(days => :d))""",
@@ -1311,12 +1352,12 @@ class UserIdBody(BaseModel):
     user_id: str
 
 
-@router.post("/quota/reset-today", dependencies=[Depends(admin_auth)])
-def reset_today(body: UserIdBody):
+@router.post("/quota/reset-today")
+def reset_today(body: UserIdBody, admin: dict = Depends(admin_auth)):
     """Zero out today's global tier-quota counter — an immediate one-time
     unblock, independent of any per-model override below."""
     with db() as con:
-        _assert_user_in_org(con, body.user_id, _caller_org(con))
+        _assert_user_in_org(con, body.user_id, _caller_org(con, admin))
         con.run("""insert into kryex.quota_counters(user_id, day, tokens_used)
                    values (:u, current_date, 0)
                    on conflict (user_id, day) do update set tokens_used = 0""",
@@ -1325,10 +1366,10 @@ def reset_today(body: UserIdBody):
 
 
 # ── Per-user, per-model quota overrides ──────────────────────────────────────
-@router.get("/users/{user_id}/quota", dependencies=[Depends(admin_auth)])
-def user_quota(user_id: str):
+@router.get("/users/{user_id}/quota")
+def user_quota(user_id: str, admin: dict = Depends(admin_auth)):
     with db() as con:
-        _assert_user_in_org(con, user_id, _caller_org(con))
+        _assert_user_in_org(con, user_id, _caller_org(con, admin))
         tier = current_tier(con, user_id)
         global_used = con.run(
             "select coalesce(tokens_used,0) from kryex.quota_counters "
@@ -1355,14 +1396,14 @@ class QuotaOverrideBody(BaseModel):
     reset_hours: int = 24
 
 
-@router.post("/quota/override", dependencies=[Depends(admin_auth)])
-def set_quota_override(body: QuotaOverrideBody):
+@router.post("/quota/override")
+def set_quota_override(body: QuotaOverrideBody, admin: dict = Depends(admin_auth)):
     if body.limit_tokens < 0:
         raise HTTPException(422, "limit_tokens must be >= 0")
     if body.reset_hours < 1:
         raise HTTPException(422, "reset_hours must be >= 1")
     with db() as con:
-        _assert_user_in_org(con, body.user_id, _caller_org(con))
+        _assert_user_in_org(con, body.user_id, _caller_org(con, admin))
         if not con.run("select 1 from kryex.gateway_models where key=:k", k=body.model_key):
             raise HTTPException(404, f"Unknown model '{body.model_key}'")
         # Setting/extending a limit is meant to unblock the user right away —
@@ -1384,22 +1425,22 @@ class QuotaModelBody(BaseModel):
     model_key: str
 
 
-@router.post("/quota/override/clear", dependencies=[Depends(admin_auth)])
-def clear_quota_override(body: QuotaModelBody):
+@router.post("/quota/override/clear")
+def clear_quota_override(body: QuotaModelBody, admin: dict = Depends(admin_auth)):
     """Remove the override entirely — the user reverts to the tier-based
     global daily quota for this model, same as before it was ever set."""
     with db() as con:
-        _assert_user_in_org(con, body.user_id, _caller_org(con))
+        _assert_user_in_org(con, body.user_id, _caller_org(con, admin))
         con.run("delete from kryex.user_model_quota where user_id=:u and model_key=:m",
                 u=body.user_id, m=body.model_key)
     return {"ok": True}
 
 
-@router.post("/quota/override/reset", dependencies=[Depends(admin_auth)])
-def reset_quota_override(body: QuotaModelBody):
+@router.post("/quota/override/reset")
+def reset_quota_override(body: QuotaModelBody, admin: dict = Depends(admin_auth)):
     """Reset the usage window now without changing the configured limit/interval."""
     with db() as con:
-        _assert_user_in_org(con, body.user_id, _caller_org(con))
+        _assert_user_in_org(con, body.user_id, _caller_org(con, admin))
         n = con.run("""update kryex.user_model_quota
                           set tokens_used=0, window_start=now(), updated_at=now()
                         where user_id=:u and model_key=:m returning user_id""",
@@ -1410,10 +1451,10 @@ def reset_quota_override(body: QuotaModelBody):
 
 
 # ── Access requests (user asked admin for more, from the extension) ─────────
-@router.get("/access-requests", dependencies=[Depends(admin_auth)])
-def access_requests(status: str = "pending"):
+@router.get("/access-requests")
+def access_requests(status: str = "pending", admin: dict = Depends(admin_auth)):
     with db() as con:
-        oid = _caller_org(con)
+        oid = _caller_org(con, admin)
         rows = con.run(
             f"""select r.id, r.user_id::text, p.email, r.model_key, m.display_name,
                       r.status, r.created_at::text, r.resolved_at::text
@@ -1434,10 +1475,10 @@ class RequestIdBody(BaseModel):
     id: int
 
 
-@router.post("/access-requests/dismiss", dependencies=[Depends(admin_auth)])
-def dismiss_access_request(body: RequestIdBody):
+@router.post("/access-requests/dismiss")
+def dismiss_access_request(body: RequestIdBody, admin: dict = Depends(admin_auth)):
     with db() as con:
-        oid = _caller_org(con)
+        oid = _caller_org(con, admin)
         # Scoped via the requesting user's own org -- access_requests has no
         # org_id column of its own, so the subquery is what keeps an admin
         # from dismissing another tenant's pending request by id.
@@ -1455,10 +1496,10 @@ def dismiss_access_request(body: RequestIdBody):
     return {"ok": True}
 
 
-@router.get("/coupons", dependencies=[Depends(admin_auth)])
-def coupons():
+@router.get("/coupons")
+def coupons(admin: dict = Depends(admin_auth)):
     with db() as con:
-        oid = _caller_org(con)
+        oid = _caller_org(con, admin)
         # An unredeemed coupon belongs to nobody yet, so it stays visible;
         # a REDEEMED one carries another person's email, which must not
         # cross a tenant boundary -- hence the org-scoped join condition.

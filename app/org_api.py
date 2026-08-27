@@ -18,7 +18,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
 from .admin_api import (admin_auth, get_current_admin_email, _caller_org,
-                        _current_admin, _issue_invite_link, _send_invite_email)
+                        _issue_invite_link, _send_invite_email)
 from .main import db
 from . import policy, tenancy
 
@@ -119,8 +119,8 @@ BROWSER_TOOL_DEFS = [
 ]
 
 
-@router.post("/connections/test", dependencies=[Depends(admin_auth)])
-def test_connection(body: TestBody):
+@router.post("/connections/test")
+def test_connection(body: TestBody, admin: dict = Depends(admin_auth)):
     """Live connectivity test WITHOUT saving anything — powers the 'Test
     connection' button in both the register wizard (full creds required)
     and the edit form (id given: merges onto the stored creds, so testing
@@ -144,8 +144,8 @@ def test_connection(body: TestBody):
     return policy.db_test(body.type, creds)
 
 
-@router.post("/connections", dependencies=[Depends(admin_auth)])
-def create_connection(body: ConnBody):
+@router.post("/connections")
+def create_connection(body: ConnBody, admin: dict = Depends(admin_auth)):
     is_browser = body.type == BROWSER_CONN_TYPE
     if is_browser:
         _validate_browser_conn_input(body.credentials)
@@ -165,7 +165,7 @@ def create_connection(body: ConnBody):
                values (cast(:org as uuid), :type, :name, :descr,
                        cast(:creds as jsonb), now())
                returning id""",
-            org=_caller_org(con), type=body.type, name=body.name,
+            org=_caller_org(con, admin), type=body.type, name=body.name,
             descr=body.description, creds=json.dumps(body.credentials))
         cid = str(row[0][0])
         if is_browser:
@@ -198,7 +198,7 @@ def create_connection(body: ConnBody):
                     "properties": {"sql": {"type": "string",
                                            "description": "SQL to execute"}},
                     "required": ["sql"]}))
-        policy.audit_event(con, "admin", get_current_admin_email(), "connection.created",
+        policy.audit_event(con, "admin", get_current_admin_email(admin), "connection.created",
                            {"connection_id": cid, "name": body.name,
                             "type": body.type})
     return {"ok": True, "id": cid}
@@ -220,14 +220,14 @@ def _safe_creds(ctype: str, creds: dict) -> dict:
     return {k: creds.get(k) for k in fields}
 
 
-@router.get("/connections", dependencies=[Depends(admin_auth)])
-def list_connections():
+@router.get("/connections")
+def list_connections(admin: dict = Depends(admin_auth)):
     # LIVE GAP closed: this used to return every connection across every
     # org to any admin who called it -- the list itself would have leaked
     # other tenants' connection ids and names, which downstream mutating
     # endpoints (update/toggle) then trusted with no org check of their own.
     with db() as con:
-        oid = _caller_org(con)
+        oid = _caller_org(con, admin)
         rows = con.run(
             """select c.id, c.name, c.description, c.type, c.status,
                       c.created_at, c.last_introspected_at, c.credentials,
@@ -254,8 +254,8 @@ class ConnUpdateBody(BaseModel):
     credentials: dict | None = None   # merged with stored creds; tested before saving
 
 
-@router.post("/connections/update", dependencies=[Depends(admin_auth)])
-def update_connection(body: ConnUpdateBody):
+@router.post("/connections/update")
+def update_connection(body: ConnUpdateBody, admin: dict = Depends(admin_auth)):
     """Edit a registered connection in place. Credentials are always
     live-tested before they replace the stored ones — an admin can't
     accidentally brick a connection every developer is using.
@@ -266,7 +266,7 @@ def update_connection(body: ConnUpdateBody):
     aren't rotating; whatever ends up merged is what actually gets tested,
     so a stale password still fails loudly rather than saving silently."""
     with db() as con:
-        oid = _caller_org(con)
+        oid = _caller_org(con, admin)
         # LIVE GAP closed: this used to look the connection up by id alone,
         # with no check it belongs to the calling admin's own org -- any
         # admin who had (or guessed, or saw via the formerly-unfiltered
@@ -316,7 +316,7 @@ def update_connection(body: ConnUpdateBody):
                         where id = cast(:id as uuid)""", n=body.name, id=body.id)
             changed["name"] = {"from": old_name, "to": body.name}
         if changed:
-            policy.audit_event(con, "admin", get_current_admin_email(), "connection.updated",
+            policy.audit_event(con, "admin", get_current_admin_email(admin), "connection.updated",
                                {"connection_id": body.id, "changed": changed})
             _bump_all_manifests(con)
     return {"ok": True, "changed": changed}
@@ -327,12 +327,12 @@ class ConnToggleBody(BaseModel):
     status: str          # active | disabled
 
 
-@router.post("/connections/toggle", dependencies=[Depends(admin_auth)])
-def toggle_connection(body: ConnToggleBody):
+@router.post("/connections/toggle")
+def toggle_connection(body: ConnToggleBody, admin: dict = Depends(admin_auth)):
     if body.status not in ("active", "disabled"):
         raise HTTPException(400, "status must be active|disabled")
     with db() as con:
-        oid = _caller_org(con)
+        oid = _caller_org(con, admin)
         # LIVE GAP closed: scoped by org_id so a cross-org connection id
         # simply matches zero rows instead of being silently toggled.
         rows = con.run("""update kryex.connections set status = :st
@@ -340,7 +340,7 @@ def toggle_connection(body: ConnToggleBody):
                    returning id""", st=body.status, id=body.id, org=oid)
         if not rows:
             raise HTTPException(404, "connection not found")
-        policy.audit_event(con, "admin", get_current_admin_email(), "connection.toggled",
+        policy.audit_event(con, "admin", get_current_admin_email(admin), "connection.toggled",
                            {"connection_id": body.id, "status": body.status})
         _bump_all_manifests(con)
     return {"ok": True}
@@ -360,12 +360,12 @@ class GrantToolBody(BaseModel):
     approve_first: bool = False
 
 
-@router.post("/grants", dependencies=[Depends(admin_auth)])
-def create_grant(body: GrantToolBody):
+@router.post("/grants")
+def create_grant(body: GrantToolBody, admin: dict = Depends(admin_auth)):
     if body.capability not in policy.CAP:
         raise HTTPException(400, "bad capability")
     with db() as con:
-        oid = _caller_org(con)
+        oid = _caller_org(con, admin)
         # LIVE GAP closed: org was hardcoded to DEFAULT_ORG with no check
         # that the target connection actually belongs to the caller's org
         # -- an admin in org A could grant access to a connection that
@@ -399,7 +399,7 @@ def create_grant(body: GrantToolBody):
             cap=body.capability, appr=body.approve_first,
             scope=_caller_root_scope(con, oid))
         gid = row[0][0]
-        policy.audit_event(con, "admin", get_current_admin_email(), "grant.created",
+        policy.audit_event(con, "admin", get_current_admin_email(admin), "grant.created",
                            {"grant_id": gid, "user_id": body.user_id,
                             "connection_id": body.connection_id,
                             "capability": body.capability,
@@ -421,10 +421,10 @@ class RevokeBody(BaseModel):
     grant_id: int
 
 
-@router.post("/grants/revoke", dependencies=[Depends(admin_auth)])
-def revoke_grant(body: RevokeBody):
+@router.post("/grants/revoke")
+def revoke_grant(body: RevokeBody, admin: dict = Depends(admin_auth)):
     with db() as con:
-        oid = _caller_org(con)
+        oid = _caller_org(con, admin)
         # LIVE GAP closed: scoped by org_id so a cross-org grant id simply
         # matches zero rows instead of being silently revoked.
         row = con.run(
@@ -434,14 +434,14 @@ def revoke_grant(body: RevokeBody):
                returning principal_id""", gid=body.grant_id, org=oid)
         if not row:
             raise HTTPException(404, "grant not found or already revoked")
-        policy.audit_event(con, "admin", get_current_admin_email(), "grant.revoked",
+        policy.audit_event(con, "admin", get_current_admin_email(admin), "grant.revoked",
                            {"grant_id": body.grant_id})
         policy.bump_manifest(con, str(row[0][0]))
     return {"ok": True}
 
 
-@router.get("/grants", dependencies=[Depends(admin_auth)])
-def list_grants(connection_id: str = ""):
+@router.get("/grants")
+def list_grants(connection_id: str = "", admin: dict = Depends(admin_auth)):
     # LIVE GAP closed: this had zero org filter -- returned grants across
     # every org to any admin. Scoped by the caller's own org via g.org_id.
     q = """select g.id, g.principal_id, p.email, g.resource_id, c.name,
@@ -452,7 +452,7 @@ def list_grants(connection_id: str = ""):
             where g.revoked_at is null and g.principal_kind = 'user'
               and g.resource_kind = 'connection' and g.org_id = cast(:org as uuid)"""
     with db() as con:
-        oid = _caller_org(con)
+        oid = _caller_org(con, admin)
         rows = (con.run(q + " and g.resource_id = :cid order by p.email",
                         cid=connection_id, org=oid)
                 if connection_id else con.run(q + " order by p.email", org=oid))
@@ -462,10 +462,10 @@ def list_grants(connection_id: str = ""):
 
 
 # ── Approvals (tool access requests + held actions) ──────────────────────────
-@router.get("/approvals", dependencies=[Depends(admin_auth)])
-def list_approvals(status: str = "pending"):
+@router.get("/approvals")
+def list_approvals(status: str = "pending", admin: dict = Depends(admin_auth)):
     with db() as con:
-        oid = _caller_org(con)
+        oid = _caller_org(con, admin)
         # LIVE GAP closed: zero org filter previously -- any admin could see
         # every org's pending/decided approvals. kryex.approvals.org_id is
         # NOT NULL, now used to scope this to the caller's own org.
@@ -488,8 +488,8 @@ class DecideBody(BaseModel):
     capability: str = "read"     # for access_request approvals
 
 
-@router.post("/approvals/decide", dependencies=[Depends(admin_auth)])
-def decide_approval(body: DecideBody):
+@router.post("/approvals/decide")
+def decide_approval(body: DecideBody, admin: dict = Depends(admin_auth)):
     """Decide a pending approval.
 
     kind='access_request': approving creates the grant (unchanged).
@@ -505,7 +505,7 @@ def decide_approval(body: DecideBody):
     approval. Denying stores no result; the agent's retry sees 'denied'
     and stops asking."""
     with db() as con:
-        oid = _caller_org(con)
+        oid = _caller_org(con, admin)
         # LIVE GAP closed: scoped by org_id so an admin cannot decide (or
         # even discover the existence of) another org's approval.
         row = con.run(
@@ -531,7 +531,7 @@ def decide_approval(body: DecideBody):
             result = policy.db_execute(ctype, creds, subject.get("sql", ""))
             subject = {**subject, "result": result}
             policy.audit_event(
-                con, "admin", get_current_admin_email(), "tool.decision",
+                con, "admin", get_current_admin_email(admin), "tool.decision",
                 {"connection": subject.get("connection"),
                  "tool": subject.get("tool"), "decision": "allow",
                  "via": "approval", "approval_id": body.id,
@@ -551,7 +551,7 @@ def decide_approval(body: DecideBody):
             create_grant(GrantToolBody(
                 user_id=uid, connection_id=subject["connection_id"],
                 capability=body.capability))
-        policy.audit_event(con, "admin", get_current_admin_email(), "approval.decided",
+        policy.audit_event(con, "admin", get_current_admin_email(admin), "approval.decided",
                            {"approval_id": body.id, "approved": body.approve,
                             "kind": kind})
     return {"ok": True}
@@ -564,12 +564,12 @@ class ScopeBody(BaseModel):
     parent_id: str = ROOT_SCOPE
 
 
-@router.post("/scopes", dependencies=[Depends(admin_auth)])
-def create_scope(body: ScopeBody):
+@router.post("/scopes")
+def create_scope(body: ScopeBody, admin: dict = Depends(admin_auth)):
     if body.kind not in ("dept", "team", "project"):
         raise HTTPException(400, "kind must be dept|team|project")
     with db() as con:
-        oid = _caller_org(con)
+        oid = _caller_org(con, admin)
         # ScopeBody's default parent_id is the hardcoded ROOT_SCOPE constant
         # (a Pydantic default is fixed at class-definition time, so it can't
         # itself be per-caller) -- that sentinel value means "my org's root
@@ -587,7 +587,7 @@ def create_scope(body: ScopeBody):
             name=body.name)
         if not row:
             raise HTTPException(409, "a sibling scope with that name exists")
-        policy.audit_event(con, "admin", get_current_admin_email(), "scope.created",
+        policy.audit_event(con, "admin", get_current_admin_email(admin), "scope.created",
                            {"scope_id": str(row[0][0]), "name": body.name,
                             "kind": body.kind, "parent": body.parent_id})
     return {"ok": True, "id": str(row[0][0])}
@@ -599,10 +599,10 @@ class AssignBody(BaseModel):
     role: str = "developer"      # builtin role name
 
 
-@router.post("/org/assign", dependencies=[Depends(admin_auth)])
-def assign_user(body: AssignBody):
+@router.post("/org/assign")
+def assign_user(body: AssignBody, admin: dict = Depends(admin_auth)):
     with db() as con:
-        oid = _caller_org(con)
+        oid = _caller_org(con, admin)
         role = con.run(
             """select id from kryex.roles
                 where org_id is null and name = :name""", name=body.role)
@@ -629,19 +629,19 @@ def assign_user(body: AssignBody):
                        cast(:sid as uuid))
                on conflict do nothing""",
             uid=body.user_id, rid=str(role[0][0]), sid=body.scope_id)
-        policy.audit_event(con, "admin", get_current_admin_email(), "org.assigned",
+        policy.audit_event(con, "admin", get_current_admin_email(admin), "org.assigned",
                            {"user_id": body.user_id, "scope_id": body.scope_id,
                             "role": body.role})
     return {"ok": True}
 
 
-@router.get("/org/tree", dependencies=[Depends(admin_auth)])
-def org_tree():
+@router.get("/org/tree")
+def org_tree(admin: dict = Depends(admin_auth)):
     """Everything the org-chart canvas needs in one call: the scope tree,
     every user with their placement + role, and a per-user access summary
     (model count + per-connection capability)."""
     with db() as con:
-        oid = _caller_org(con)
+        oid = _caller_org(con, admin)
         # LIVE GAP closed: scopes were pulled from a hardcoded DEFAULT_ORG
         # with no override even accepted -- now the caller's own org.
         scopes = con.run(
@@ -696,8 +696,8 @@ def org_tree():
     }
 
 
-@router.get("/audit", dependencies=[Depends(admin_auth)])
-def audit_log(limit: int = 100, kind: str = "", session_id: str = ""):
+@router.get("/audit")
+def audit_log(limit: int = 100, kind: str = "", session_id: str = "", admin: dict = Depends(admin_auth)):
     # LIVE GAP closed: zero org filter previously -- any admin could see
     # every org's entire audit trail. audit_events.org_id is NOT NULL,
     # now used to scope this to the caller's own org.
@@ -705,7 +705,7 @@ def audit_log(limit: int = 100, kind: str = "", session_id: str = ""):
                   prev_hash, hash
              from kryex.audit_events where org_id = cast(:org as uuid)"""
     with db() as con:
-        args = {"org": _caller_org(con)}
+        args = {"org": _caller_org(con, admin)}
         if kind:
             q += " and kind = :kind"; args["kind"] = kind
         if session_id:
@@ -727,8 +727,8 @@ def _anomaly_acks(con, org_id: str) -> dict:
             for r in rows}
 
 
-@router.get("/anomalies", dependencies=[Depends(admin_auth)])
-def anomalies(hours: int = 24, org_id: str = "", include_reviewed: bool = False):
+@router.get("/anomalies")
+def anomalies(hours: int = 24, org_id: str = "", include_reviewed: bool = False, admin: dict = Depends(admin_auth)):
     """Five heuristics over the audit trail — see app/anomaly.py for what each
     one means and why it exists. Computed fresh on every call (no worker
     infrastructure exists in this service; every other feature here is
@@ -751,7 +751,7 @@ def anomalies(hours: int = 24, org_id: str = "", include_reviewed: bool = False)
         # LIVE GAP closed: org_id used to be trusted straight from the
         # query string -- now resolved from the caller's own identity;
         # the param is still accepted but ignored for scoping.
-        oid = _caller_org(con)
+        oid = _caller_org(con, admin)
         findings = _anomaly.run_all(con, oid, hours=win)
         acks = _anomaly_acks(con, oid)
     for f in findings:
@@ -772,8 +772,8 @@ class AnomalyAckBody(BaseModel):
     note: str = ""
 
 
-@router.post("/anomalies/ack", dependencies=[Depends(admin_auth)])
-def ack_anomaly(b: AnomalyAckBody, org_id: str = ""):
+@router.post("/anomalies/ack")
+def ack_anomaly(b: AnomalyAckBody, org_id: str = "", admin: dict = Depends(admin_auth)):
     """Record an admin's call on one finding. Upserts on (org_id,
     fingerprint) — re-acking the same finding (e.g. changing resolved ->
     dismissed) overwrites the previous decision rather than stacking rows;
@@ -781,7 +781,7 @@ def ack_anomaly(b: AnomalyAckBody, org_id: str = ""):
     if b.status not in ("resolved", "dismissed"):
         raise HTTPException(400, "status must be 'resolved' or 'dismissed'")
     with db() as con:
-        oid = _caller_org(con)
+        oid = _caller_org(con, admin)
         con.run(
             """insert into kryex.anomaly_acks
                    (org_id, fingerprint, kind, status, note, acted_by)
@@ -790,23 +790,23 @@ def ack_anomaly(b: AnomalyAckBody, org_id: str = ""):
                    set status = excluded.status, note = excluded.note,
                        acted_by = excluded.acted_by, acted_at = now()""",
             o=oid, fp=b.fingerprint, kind=b.kind, status=b.status, note=b.note)
-        policy.audit_event(con, "admin", get_current_admin_email(), "anomaly.reviewed",
+        policy.audit_event(con, "admin", get_current_admin_email(admin), "anomaly.reviewed",
                             {"fingerprint": b.fingerprint, "kind": b.kind,
                              "status": b.status, "note": b.note}, org_id=oid)
     return {"ok": True}
 
 
-@router.delete("/anomalies/ack", dependencies=[Depends(admin_auth)])
-def unack_anomaly(fingerprint: str, org_id: str = ""):
+@router.delete("/anomalies/ack")
+def unack_anomaly(fingerprint: str, org_id: str = "", admin: dict = Depends(admin_auth)):
     """Reopen a previously-reviewed finding — puts it back in the active
     list on the next fetch."""
     with db() as con:
-        oid = _caller_org(con)
+        oid = _caller_org(con, admin)
         con.run(
             """delete from kryex.anomaly_acks
                 where org_id = cast(:o as uuid) and fingerprint = :fp""",
             o=oid, fp=fingerprint)
-        policy.audit_event(con, "admin", get_current_admin_email(), "anomaly.reopened",
+        policy.audit_event(con, "admin", get_current_admin_email(admin), "anomaly.reopened",
                             {"fingerprint": fingerprint}, org_id=oid)
     return {"ok": True}
 
@@ -817,8 +817,8 @@ class TeamInviteBody(BaseModel):
     email: str
 
 
-@router.post("/team/invite", dependencies=[Depends(admin_auth)])
-def invite_team_member(body: TeamInviteBody):
+@router.post("/team/invite")
+def invite_team_member(body: TeamInviteBody, admin: dict = Depends(admin_auth)):
     """Invite an email to join the caller's org as an ordinary engineer.
 
     Reuses the exact invite-link/email machinery already proven live for
@@ -837,13 +837,16 @@ def invite_team_member(body: TeamInviteBody):
     email = body.email.strip().lower()
     if not email or "@" not in email:
         raise HTTPException(422, "valid email required")
-    admin = _current_admin.get() or {}
-    inviter_id = admin.get("user_id")
+    # LIVE INCIDENT: this used to re-fetch `admin` from the _current_admin
+    # ContextVar here, shadowing the correctly-passed parameter with a
+    # call guaranteed to return None under real HTTP dispatch -- see the
+    # ContextVar note above admin_api.py's _caller_org.
+    inviter_id = (admin or {}).get("user_id")
     if not inviter_id:
         raise HTTPException(400, "sign in with your own admin account to invite teammates")
 
     with db() as con:
-        oid = _caller_org(con)
+        oid = _caller_org(con, admin)
         existing_profile = con.run(
             "select org_id from kryex.profiles where lower(email) = :e", e=email)
         if existing_profile:
@@ -853,7 +856,7 @@ def invite_team_member(body: TeamInviteBody):
         # Sent before committing, same ordering principle as invite_admin:
         # a failed send must never leave a pending_org_invites row that
         # looks like it reached someone when it didn't.
-        _send_invite_email(email, invite_link, get_current_admin_email(),
+        _send_invite_email(email, invite_link, get_current_admin_email(admin),
                            kind="team_member")
 
         con.run(
@@ -863,6 +866,6 @@ def invite_team_member(body: TeamInviteBody):
                    set org_id = excluded.org_id, invited_by = excluded.invited_by,
                        created_at = now()""",
             e=email, o=oid, by=inviter_id)
-        policy.audit_event(con, "admin", get_current_admin_email(), "team.invited",
+        policy.audit_event(con, "admin", get_current_admin_email(admin), "team.invited",
                            {"email": email, "org_id": oid}, org_id=oid)
     return {"ok": True, "email": email, "org_id": oid}
