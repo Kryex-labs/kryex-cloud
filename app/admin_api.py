@@ -22,12 +22,8 @@ email() below, which policy.audit_event() calls read from by default.
 Upstream api_key material is NEVER returned — masked to last 4 chars.
 """
 import os
-import smtplib
-import socket
 from contextvars import ContextVar
 from datetime import date, timedelta
-from email.mime.multipart import MIMEMultipart
-from email.mime.text import MIMEText
 
 import requests
 from fastapi import APIRouter, Depends, HTTPException, Header
@@ -200,128 +196,50 @@ def _issue_invite_link(email: str) -> tuple[str, str]:
     return body["id"], link
 
 
-SMTP_HOST     = os.environ.get("SMTP_HOST", "")
-SMTP_PORT     = int(os.environ.get("SMTP_PORT", "465") or 465)
-SMTP_USER     = os.environ.get("SMTP_USER", "")
-SMTP_PASSWORD = os.environ.get("SMTP_PASSWORD", "")
+INTERNAL_EMAIL_SECRET = os.environ.get("INTERNAL_EMAIL_SECRET", "")
 
 
 def _send_invite_email(to_email: str, invite_link: str, invited_by: str) -> None:
-    """Sends the invite ourselves, directly over SMTP -- deliberately NOT
-    relying on Supabase's own mail delivery (see _issue_invite_link's
-    docstring: their built-in mailer's shared/rate-limited sending is what
-    caused a genuinely-issued invite to never arrive, twice, confirmed
-    live). Uses the SAME Hostinger account already sending real mail for
-    kryexlabs.com's contact form -- a real, already-proven-working sender,
-    not a new untested one -- and stays correct even if this product ever
-    moves off Supabase entirely, since it has no dependency on Supabase's
-    mail system at all, only on the link Supabase's auth API issued.
+    """Sends the invite over HTTPS to kryex-admin's own /api/admin/send-invite
+    route (a Vercel serverless function), which does the actual SMTP send.
+
+    LIVE INCIDENT, not a hypothetical -- read before reverting to a direct
+    SMTP call from here again. This used to connect to Hostinger's SMTP
+    directly from kryex-cloud (on Railway). Port 465 failed with
+    "[Errno 101] Network is unreachable"; after forcing IPv4-only DNS
+    resolution, it then failed with a plain timeout; falling back to port
+    587 timed out identically. Confirmed via Railway's own docs/support
+    forum: Railway blocks ALL outbound SMTP ports (25, 465, 587, 2525) on
+    Free/Trial/Hobby plans, deliberately, to prevent spam abuse -- SMTP
+    only works on their Pro plan and above. Not a bug, a platform policy;
+    no port choice or socket trick fixes it.
+
+    The actual fix is architectural: kryex-cloud never does the SMTP
+    connection itself anymore. It makes one HTTPS POST (port 443, blocked
+    nowhere, on any host, on any plan) to kryex-admin, which sends via the
+    SAME Hostinger account already proven live for kryexlabs.com's contact
+    form. This is what makes it genuinely host-agnostic -- kryex-cloud's
+    own hosting choice becomes irrelevant to whether invite email works,
+    because the SMTP connection was never kryex-cloud's problem to solve.
+    If kryex-cloud moves to a different host entirely, this keeps working
+    unchanged.
 
     Raises on any failure rather than swallowing it -- an admin needs to
     know definitively whether the email actually went out, not just that
     the link was generated. A generated-but-undelivered invite is exactly
     the dead end this whole feature exists to close."""
-    if not (SMTP_HOST and SMTP_USER and SMTP_PASSWORD):
-        raise HTTPException(500, "SMTP is not configured (SMTP_HOST/SMTP_USER/SMTP_PASSWORD)")
-
-    msg = MIMEMultipart("alternative")
-    msg["Subject"] = "You've been invited to Kryex Admin"
-    msg["From"] = f"Kryex Labs <{SMTP_USER}>"
-    msg["To"] = to_email
-
-    text = (f"{invited_by} has invited you as an admin on Kryex Admin.\n\n"
-            f"Set your password here: {invite_link}\n\n"
-            f"This link is single-use and expires after a short time — "
-            f"if it stops working, ask {invited_by} to resend it.")
-    html = f"""<!DOCTYPE html><html><body style="margin:0;padding:0;background:#F0F2F8;
-      font-family:Inter,Arial,sans-serif;">
-      <table width="100%" cellpadding="0" cellspacing="0" style="padding:48px 20px;">
-        <tr><td align="center">
-          <table width="480" cellpadding="0" cellspacing="0" style="background:#fff;
-            border-radius:16px;overflow:hidden;box-shadow:0 8px 40px rgba(0,0,0,0.10);">
-            <tr><td style="background:#0D1B3E;padding:32px 40px;">
-              <p style="margin:0;font-size:11px;font-weight:700;letter-spacing:0.12em;
-                text-transform:uppercase;color:#1A6FFF;">Kryex Admin</p>
-              <h1 style="margin:6px 0 0;font-size:20px;font-weight:800;color:#fff;">
-                You've been invited</h1>
-            </td></tr>
-            <tr><td style="padding:36px 40px;">
-              <p style="margin:0 0 20px;font-size:14.5px;color:#3d4e6b;line-height:1.7;">
-                <strong style="color:#0D1B3E;">{invited_by}</strong> has invited you
-                as an admin on the Kryex Admin console.
-              </p>
-              <table cellpadding="0" cellspacing="0" style="margin:0 0 24px;">
-                <tr><td style="background:#1A6FFF;border-radius:10px;">
-                  <a href="{invite_link}" style="display:inline-block;padding:13px 28px;
-                    font-size:14px;font-weight:700;color:#fff;text-decoration:none;">
-                    Set your password →
-                  </a>
-                </td></tr>
-              </table>
-              <p style="margin:0;font-size:12.5px;color:#94a3b8;line-height:1.6;">
-                This link is single-use and expires after a short time. If it stops
-                working, ask {invited_by} to send you a new one from the Admins page.
-              </p>
-            </td></tr>
-          </table>
-        </td></tr>
-      </table>
-    </body></html>"""
-    msg.attach(MIMEText(text, "plain"))
-    msg.attach(MIMEText(html, "html"))
-
-    # LIVE INCIDENT #1: this failed on Railway with "[Errno 101] Network is
-    # unreachable" despite an identical call succeeding from a local
-    # machine. smtp.hostinger.com resolves to both an IPv4 and an IPv6
-    # address, and Railway's container evidently advertises an IPv6 route
-    # in DNS/socket resolution that isn't actually routable from inside it.
-    # Fixed by forcing IPv4-only resolution, scoped tightly to just this
-    # connection (smtplib has no direct "force IPv4" option) -- the real
-    # hostname is still passed to SMTP_SSL, so TLS/SNI/certificate
-    # hostname verification is unaffected.
-    #
-    # LIVE INCIDENT #2, after #1 was deployed: port 465 then failed with a
-    # plain timeout instead of "unreachable" -- a DIFFERENT signature.
-    # "Unreachable" is the OS saying there's no route at all; a silent
-    # timeout on a route that DOES exist is the classic signature of a
-    # firewall dropping packets rather than rejecting them, which is
-    # exactly what cloud platforms commonly do to specific outbound SMTP
-    # ports to curb spam abuse from shared infrastructure -- confirmed NOT
-    # a Hostinger-side issue (both 465 and 587 connect instantly from a
-    # local machine). Which port a given platform allows is not something
-    # this code can know in advance or control, so rather than hard-coding
-    # one port and hoping, this tries 465 (implicit TLS) with a short
-    # timeout first, then falls back to 587 (STARTTLS) automatically --
-    # whichever port Railway's network actually permits gets used, with no
-    # further guess-and-redeploy needed if the platform's policy changes.
-    real_getaddrinfo = socket.getaddrinfo
-    def _ipv4_only(host, port, family=0, type=0, proto=0, flags=0):
-        return real_getaddrinfo(host, port, socket.AF_INET, type, proto, flags)
-
-    def _try_ssl(port, timeout):
-        with smtplib.SMTP_SSL(SMTP_HOST, port, timeout=timeout) as server:
-            server.login(SMTP_USER, SMTP_PASSWORD)
-            server.sendmail(SMTP_USER, [to_email], msg.as_string())
-
-    def _try_starttls(port, timeout):
-        with smtplib.SMTP(SMTP_HOST, port, timeout=timeout) as server:
-            server.starttls()
-            server.login(SMTP_USER, SMTP_PASSWORD)
-            server.sendmail(SMTP_USER, [to_email], msg.as_string())
-
-    socket.getaddrinfo = _ipv4_only
-    errors = []
+    if not INTERNAL_EMAIL_SECRET:
+        raise HTTPException(500, "INTERNAL_EMAIL_SECRET is not configured")
     try:
-        for label, attempt in (("465/SSL", lambda: _try_ssl(465, 8)),
-                               ("587/STARTTLS", lambda: _try_starttls(587, 8))):
-            try:
-                attempt()
-                return
-            except Exception as exc:
-                errors.append(f"{label}: {type(exc).__name__}: {exc}")
-        raise HTTPException(502, f"Could not send the invite email on either port — {'; '.join(errors)}")
-    finally:
-        socket.getaddrinfo = real_getaddrinfo
+        r = requests.post(
+            f"{KRYEX_ADMIN_URL}/api/admin/send-invite",
+            headers={"X-Internal-Secret": INTERNAL_EMAIL_SECRET},
+            json={"to": to_email, "invite_link": invite_link, "invited_by": invited_by},
+            timeout=15)
+    except Exception as exc:
+        raise HTTPException(502, f"Could not reach the invite-mail sender: {exc}")
+    if r.status_code != 200:
+        raise HTTPException(502, f"Invite email send failed: {r.text[:300]}")
 
 
 @router.post("/admins", dependencies=[Depends(admin_auth)])
