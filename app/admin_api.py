@@ -23,6 +23,7 @@ Upstream api_key material is NEVER returned — masked to last 4 chars.
 """
 import os
 import smtplib
+import socket
 from contextvars import ContextVar
 from datetime import date, timedelta
 from email.mime.multipart import MIMEMultipart
@@ -269,12 +270,33 @@ def _send_invite_email(to_email: str, invite_link: str, invited_by: str) -> None
     msg.attach(MIMEText(text, "plain"))
     msg.attach(MIMEText(html, "html"))
 
+    # LIVE INCIDENT, not a hypothetical: this failed on Railway with
+    # "[Errno 101] Network is unreachable" the first time it ran in
+    # production, despite an identical call succeeding from a local
+    # machine minutes earlier. Classic containerized-hosting symptom --
+    # smtp.hostinger.com resolves to both an IPv4 and an IPv6 address, and
+    # many container platforms (Railway included, evidently) advertise an
+    # IPv6 route in DNS/socket resolution that isn't actually routable from
+    # inside the container. Python's socket layer tried the IPv6 result
+    # first and had nowhere to send it. Forcing IPv4-only resolution,
+    # scoped tightly to just this connection via a temporary getaddrinfo
+    # patch (smtplib has no direct "force IPv4" option), fixes it without
+    # touching anything else in the process -- the real hostname is still
+    # passed to SMTP_SSL, so TLS/SNI/certificate hostname verification
+    # still works exactly as normal, only which IP family gets tried is
+    # constrained.
+    real_getaddrinfo = socket.getaddrinfo
+    def _ipv4_only(host, port, family=0, type=0, proto=0, flags=0):
+        return real_getaddrinfo(host, port, socket.AF_INET, type, proto, flags)
+    socket.getaddrinfo = _ipv4_only
     try:
         with smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, timeout=15) as server:
             server.login(SMTP_USER, SMTP_PASSWORD)
             server.sendmail(SMTP_USER, [to_email], msg.as_string())
     except Exception as exc:
         raise HTTPException(502, f"Could not send the invite email: {exc}")
+    finally:
+        socket.getaddrinfo = real_getaddrinfo
 
 
 @router.post("/admins", dependencies=[Depends(admin_auth)])
