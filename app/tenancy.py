@@ -19,10 +19,16 @@ from . import policy
 
 
 def create_org_and_admin(con, user_id: str, email: str, org_name: str) -> str:
-    """A genuinely first-ever signup, with no pending team invite waiting for
-    them (see join_org below for that path): give them their own org and
-    make them its admin #0 — self-created, no separate accept-invite step,
-    since completing Supabase signup already proved their identity.
+    """Self-serve org-per-signup: give a first-ever signup, with no pending
+    invite of any kind, their own org and make them its admin #0.
+
+    NOT currently called by verify_supabase_user — an uninvited signup is
+    denied by default now (see migration 013 and pending_invite below), so
+    every org today is created either by a platform admin (create_org, no
+    self-signup involved) or seeded once via migration. Kept here, tested,
+    and correct (atomicity verified live) for when self-serve is
+    deliberately turned back on as its own product decision, rather than
+    being the silent default for anyone who shows up.
 
     Returns the new org_id. Raises and rolls back completely on any failure
     — a caller must never observe a partially-created org (an org row with
@@ -67,11 +73,36 @@ def create_org_and_admin(con, user_id: str, email: str, org_name: str) -> str:
     return org_id
 
 
+def create_org(con, org_name: str) -> str:
+    """Just the org + its root scope, no admin -- used by the
+    platform-admin tenant-onboarding flow, where the invited admin hasn't
+    signed up yet and so has no user_id to attach kryex.admins to. The
+    admin row is added later, at signup time, by join_org_as_admin below.
+    Still atomic: an org with no root scope is exactly the kind of
+    half-created state create_org_and_admin's own transaction exists to
+    prevent, so this gets the same treatment even though it's simpler."""
+    con.run("begin")
+    try:
+        org_row = con.run(
+            """insert into kryex.orgs (name) values (:name) returning id""",
+            name=org_name)
+        org_id = str(org_row[0][0])
+        con.run(
+            """insert into kryex.scopes (org_id, parent_id, kind, name)
+               values (cast(:org as uuid), null, 'org', 'root')""",
+            org=org_id)
+        con.run("commit")
+    except Exception:
+        con.run("rollback")
+        raise
+    return org_id
+
+
 def join_org(con, user_id: str, email: str, org_id: str) -> None:
-    """A signup that matches a pending team invite: join the inviting org as
-    an ordinary engineer, not a console admin -- kryex.profiles and
-    kryex.admins stay separate concerns, same as everywhere else this
-    session's work has kept them separate."""
+    """A signup that matches a pending team invite (role='member'): join
+    the inviting org as an ordinary engineer, not a console admin --
+    kryex.profiles and kryex.admins stay separate concerns, same as
+    everywhere else this session's work has kept them separate."""
     con.run("begin")
     try:
         con.run(
@@ -89,12 +120,50 @@ def join_org(con, user_id: str, email: str, org_id: str) -> None:
         raise
 
 
-def pending_invite_org(con, email: str) -> str | None:
-    """org_id of a pending team invite for this email, if any -- checked by
-    verify_supabase_user BEFORE deciding to spin up a brand-new org, so a
-    genuinely invited engineer joins their team instead of becoming an
-    admin of a new org of one."""
+def join_org_as_admin(con, user_id: str, email: str, org_id: str, added_by: str) -> None:
+    """A signup that matches a pending TENANT invite (role='admin', issued
+    by a platform admin via create_org above): becomes admin #0 of an
+    already-existing org that had nobody in it yet. `added_by` is the
+    platform admin's own user_id, carried through from the invite row so
+    kryex.admins keeps a real attribution instead of NULL (NULL there is
+    reserved, by migration 010's own convention, for the very first admin
+    of the very first org -- this is a real person inviting a real
+    person, not a bootstrap)."""
+    con.run("begin")
+    try:
+        con.run(
+            """insert into kryex.profiles (user_id, email, org_id)
+               values (cast(:uid as uuid), :email, cast(:org as uuid))
+               on conflict (user_id) do update
+                   set email = excluded.email, org_id = excluded.org_id""",
+            uid=user_id, email=email, org=org_id)
+        con.run(
+            """insert into kryex.admins (user_id, org_id, email, added_by, status)
+               values (cast(:uid as uuid), cast(:org as uuid), :email,
+                       cast(:by as uuid), 'active')
+               on conflict (user_id, org_id) where status <> 'revoked'
+               do update set status = 'active'""",
+            uid=user_id, email=email, org=org_id, by=added_by)
+        con.run(
+            """delete from kryex.pending_org_invites where email = :email""",
+            email=email)
+        con.run("commit")
+    except Exception:
+        con.run("rollback")
+        raise
+
+
+def pending_invite(con, email: str) -> dict | None:
+    """The pending invite for this email, if any -- {org_id, role,
+    invited_by} -- checked by verify_supabase_user for EVERY genuinely
+    first-ever signup. No invite means no access: signup with no invite of
+    any kind is rejected, not given a free org of its own (see
+    migration 013's docstring for why this changed from the org-per-signup
+    default migration 012 shipped)."""
     row = con.run(
-        """select org_id from kryex.pending_org_invites where email = :email""",
-        email=email)
-    return str(row[0][0]) if row else None
+        """select org_id, role, invited_by from kryex.pending_org_invites
+            where email = :email""", email=email)
+    if not row:
+        return None
+    return {"org_id": str(row[0][0]), "role": row[0][1],
+            "invited_by": str(row[0][2])}

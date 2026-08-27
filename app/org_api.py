@@ -853,7 +853,8 @@ def invite_team_member(body: TeamInviteBody):
         # Sent before committing, same ordering principle as invite_admin:
         # a failed send must never leave a pending_org_invites row that
         # looks like it reached someone when it didn't.
-        _send_invite_email(email, invite_link, get_current_admin_email())
+        _send_invite_email(email, invite_link, get_current_admin_email(),
+                           kind="team_member")
 
         con.run(
             """insert into kryex.pending_org_invites (email, org_id, invited_by)

@@ -1,0 +1,164 @@
+"""Platform-admin console: Kryex Labs' own internal surface for deciding
+who gets to exist as a tenant at all.
+
+Separate concern from admin_api.py (a console admin scoped to ONE org) and
+org_api.py (that org's own connections/grants/structure) -- this is the one
+layer above both: creating a brand-new org and handing its first admin the
+keys. Mounted under /platform/*, gated by its own dependency
+(platform_admin_auth), never admin_auth -- a real console admin for org A
+must NOT be able to reach this just because they have a valid admin
+session; platform access is a strictly smaller, separate set of people.
+"""
+import os
+
+import requests
+from fastapi import APIRouter, Depends, Header, HTTPException
+from pydantic import BaseModel
+
+from .admin_api import _issue_invite_link, _send_invite_email
+from .main import db, verify_supabase_bearer, SUPABASE_URL, ANON_KEY
+from . import policy, tenancy
+
+router = APIRouter(prefix="/platform")
+
+PLATFORM_ADMIN_TOKEN = os.environ.get("PLATFORM_ADMIN_TOKEN", "")
+
+
+def platform_admin_auth(x_platform_token: str = Header(None),
+                        authorization: str = Header(None)) -> dict:
+    """Same two-credential shape as admin_api.py's admin_auth (a legacy
+    break-glass token, or a real per-person Bearer session) -- but checked
+    against kryex.platform_admins, a completely separate table from
+    kryex.admins. A valid console-admin session for some org is NOT
+    sufficient here; this table is deliberately small (today: just the
+    founder, bootstrapped via scripts/bootstrap_platform_admin.py)."""
+    if x_platform_token and PLATFORM_ADMIN_TOKEN and x_platform_token == PLATFORM_ADMIN_TOKEN:
+        return {"email": "platform", "user_id": None, "source": "token"}
+    if authorization and authorization.startswith("Bearer "):
+        ident = verify_supabase_bearer(authorization[7:])
+        with db() as con:
+            rows = con.run(
+                """select status from kryex.platform_admins
+                    where user_id = cast(:u as uuid) and status <> 'revoked'""",
+                u=ident["user_id"])
+        if not rows:
+            raise HTTPException(403, "This account is not a platform admin")
+        return {"email": ident["email"], "user_id": ident["user_id"], "source": "session"}
+    raise HTTPException(401, "Bad platform-admin credentials")
+
+
+class PlatformSessionBody(BaseModel):
+    email: str
+    password: str
+
+
+@router.post("/session")
+def platform_session(body: PlatformSessionBody):
+    """Password login for a platform admin -- deliberately separate from
+    admin_api.py's /admin/session, which only ever succeeds for a real
+    kryex.admins row (a console admin scoped to one org). A platform admin
+    like the founder is explicitly NOT required to also be a console admin
+    of any particular org (see platform_api.py's own module docstring), so
+    reusing /admin/session's check would either wrongly reject them or
+    require giving them a kryex.admins row they don't actually need just
+    to log in -- conflating two separate authority levels for convenience.
+
+    Same token shape as /admin/session's response (access_token,
+    refresh_token, expires_in, email) so kryex-admin's existing session
+    storage handles it identically -- org_id is simply absent, since a
+    platform admin isn't scoped to one. The frontend login page tries
+    /admin/session first and falls back to this only on a 403 (a real
+    Supabase account that isn't a console admin), never retrying on a
+    genuine 401 (wrong password)."""
+    r = requests.post(
+        f"{SUPABASE_URL}/auth/v1/token", params={"grant_type": "password"},
+        headers={"apikey": ANON_KEY},
+        json={"email": body.email.strip().lower(), "password": body.password},
+        timeout=10)
+    if r.status_code != 200:
+        raise HTTPException(401, "Invalid email or password")
+    tok = r.json()
+    # Re-validates against kryex.platform_admins with the SAME dependency
+    # every subsequent /platform/* request uses -- one place decides who
+    # counts, not duplicated logic between login and enforcement.
+    identity = platform_admin_auth(x_platform_token=None,
+                                   authorization=f"Bearer {tok['access_token']}")
+    return {"ok": True, "access_token": tok["access_token"],
+            "refresh_token": tok.get("refresh_token", ""),
+            "expires_in": tok.get("expires_in", 3600),
+            "email": identity["email"]}
+
+
+@router.get("/tenants", dependencies=[Depends(platform_admin_auth)])
+def list_tenants():
+    """Every org, with enough at a glance to know if it's actually set up:
+    admin count (0 means an invite was sent but never completed), member
+    count, when it was created."""
+    with db() as con:
+        rows = con.run(
+            """select o.id, o.name, o.created_at,
+                      (select count(*) from kryex.admins a
+                        where a.org_id = o.id and a.status <> 'revoked')      as admins,
+                      (select count(*) from kryex.profiles p
+                        where p.org_id = o.id)                                as members,
+                      (select count(*) from kryex.pending_org_invites i
+                        where i.org_id = o.id)                                as pending
+                 from kryex.orgs o
+                order by o.created_at desc""")
+    return {"tenants": [
+        {"org_id": str(r[0]), "name": r[1], "created_at": str(r[2]),
+         "admins": r[3], "members": r[4], "pending_invites": r[5]}
+        for r in rows]}
+
+
+class OnboardTenantBody(BaseModel):
+    org_name: str
+    admin_email: str
+
+
+@router.post("/tenants", dependencies=[Depends(platform_admin_auth)])
+def onboard_tenant(body: OnboardTenantBody, request_admin: dict = Depends(platform_admin_auth)):
+    """Create a new org and invite its first admin. That person becomes
+    admin #0 the moment they complete signup (app/tenancy.py's
+    join_org_as_admin, triggered from verify_supabase_user) -- there is no
+    separate 'accept' step beyond the invite link itself, same pattern as
+    every other invite flow in this codebase.
+
+    request_admin re-resolves the caller's identity a second time (rather
+    than reusing the router-level Depends) so this endpoint has the
+    inviter's real user_id available for pending_org_invites.invited_by,
+    which is NOT NULL -- the legacy break-glass token has no real
+    user_id, so onboarding a tenant (unlike most break-glass actions)
+    requires a real platform-admin session."""
+    org_name = body.org_name.strip()
+    email = body.admin_email.strip().lower()
+    if not org_name:
+        raise HTTPException(422, "org_name required")
+    if not email or "@" not in email:
+        raise HTTPException(422, "valid admin_email required")
+    inviter_id = request_admin.get("user_id")
+    if not inviter_id:
+        raise HTTPException(400, "sign in with your own platform-admin account to onboard a tenant")
+
+    with db() as con:
+        existing_profile = con.run(
+            "select 1 from kryex.profiles where lower(email) = :e", e=email)
+        if existing_profile:
+            raise HTTPException(409, "this email already has a Kryex account")
+
+        org_id = tenancy.create_org(con, org_name)
+
+        _, invite_link = _issue_invite_link(email)
+        _send_invite_email(email, invite_link, "Kryex Labs", kind="tenant_admin")
+
+        con.run(
+            """insert into kryex.pending_org_invites (email, org_id, invited_by, role)
+               values (:e, cast(:o as uuid), cast(:by as uuid), 'admin')
+               on conflict (email) do update
+                   set org_id = excluded.org_id, invited_by = excluded.invited_by,
+                       role = excluded.role, created_at = now()""",
+            e=email, o=org_id, by=inviter_id)
+        policy.audit_event(con, "admin", "platform", "tenant.onboarded",
+                           {"org_id": org_id, "org_name": org_name, "admin_email": email},
+                           org_id=org_id)
+    return {"ok": True, "org_id": org_id, "org_name": org_name, "admin_email": email}

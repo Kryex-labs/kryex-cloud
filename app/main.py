@@ -181,12 +181,17 @@ def verify_supabase_user(authorization: str = Header(...)) -> dict:
     path in admin_api.py calls verify_supabase_bearer directly instead,
     precisely to avoid this side effect for admin-only accounts.
 
-    Org-per-signup: a genuinely first-ever signup (no existing profiles row)
-    either joins an org that already has a pending team invite waiting for
-    this email, or gets a brand-new org of its own with this person as
-    admin #0 -- both atomic (see app/tenancy.py). An existing profile is
-    untouched here beyond the email refresh, exactly as before this change;
-    org assignment only ever happens once, at the moment of first signup."""
+    Invite-only signup. A genuinely first-ever signup (no existing profiles
+    row) is only ever let in because SOMEONE already vouched for them --
+    either a platform admin onboarding a new tenant (role='admin': becomes
+    that org's admin #0) or an existing org admin inviting a teammate
+    (role='member': joins that org as an engineer). A signup with no
+    pending invite of any kind is rejected outright, not given a free org
+    of its own -- self-serve org-per-signup (app/tenancy.py's
+    create_org_and_admin) is built and correct but deliberately not wired
+    in here; see migration 013's docstring for why this changed. An
+    existing profile is untouched here beyond the email refresh, exactly as
+    before; org assignment only ever happens once, at first signup."""
     if not authorization.startswith("Bearer "):
         raise HTTPException(401, "Bearer token required")
     ident = verify_supabase_bearer(authorization[7:])
@@ -196,12 +201,16 @@ def verify_supabase_user(authorization: str = Header(...)) -> dict:
             "select 1 from kryex.profiles where user_id = :uid", uid=user_id)
         if not existing:
             from . import tenancy
-            invite_org = tenancy.pending_invite_org(con, email)
-            if invite_org:
-                tenancy.join_org(con, user_id, email, invite_org)
+            invite = tenancy.pending_invite(con, email)
+            if not invite:
+                raise HTTPException(
+                    403, "This email has not been invited to Kryex. Ask your "
+                         "organization's admin, or contact Kryex Labs.")
+            if invite["role"] == "admin":
+                tenancy.join_org_as_admin(
+                    con, user_id, email, invite["org_id"], invite["invited_by"])
             else:
-                tenancy.create_org_and_admin(
-                    con, user_id, email, _org_name_for_signup(email))
+                tenancy.join_org(con, user_id, email, invite["org_id"])
         else:
             con.run(
                 """update kryex.profiles set email = :email where user_id = :uid""",
@@ -443,12 +452,14 @@ def redeem(body: RedeemBody, user: dict = Depends(verify_supabase_user)):
 from . import gateway as _gateway          # noqa: E402
 from . import admin_api as _admin          # noqa: E402
 from . import org_api as _org              # noqa: E402
+from . import platform_api as _platform    # noqa: E402
 from . import auth_pages as _auth_pages    # noqa: E402
 from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
 
 app.include_router(_gateway.router)
 app.include_router(_admin.router)
 app.include_router(_org.router)
+app.include_router(_platform.router)
 app.include_router(_auth_pages.router)
 
 # CORS: the admin panel (Vercel) calls /admin/* from the browser.

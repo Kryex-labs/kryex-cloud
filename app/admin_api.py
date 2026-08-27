@@ -229,9 +229,22 @@ def _issue_invite_link(email: str) -> tuple[str, str]:
 INTERNAL_EMAIL_SECRET = os.environ.get("INTERNAL_EMAIL_SECRET", "")
 
 
-def _send_invite_email(to_email: str, invite_link: str, invited_by: str) -> None:
+def _send_invite_email(to_email: str, invite_link: str, invited_by: str,
+                       kind: str = "console_admin") -> None:
     """Sends the invite over HTTPS to kryex-admin's own /api/admin/send-invite
     route (a Vercel serverless function), which does the actual SMTP send.
+
+    `kind` picks the copy the recipient actually sees -- three real,
+    different situations share this one send path:
+      - "console_admin" (default): invited to operate kryex-admin itself
+        for their org (the original, still most common case).
+      - "team_member": invited to join an org as an engineer (app/org_api.py's
+        /admin/team/invite).
+      - "tenant_admin": invited by Kryex Labs to become the FIRST admin of
+        a brand-new org (app/platform_api.py's tenant onboarding). Telling
+        this person "you've been invited to Kryex Admin" would be actively
+        wrong -- they're not joining someone else's console, a workspace
+        was just created FOR them.
 
     LIVE INCIDENT, not a hypothetical -- read before reverting to a direct
     SMTP call from here again. This used to connect to Hostinger's SMTP
@@ -264,7 +277,8 @@ def _send_invite_email(to_email: str, invite_link: str, invited_by: str) -> None
         r = requests.post(
             f"{KRYEX_ADMIN_URL}/api/admin/send-invite",
             headers={"X-Internal-Secret": INTERNAL_EMAIL_SECRET},
-            json={"to": to_email, "invite_link": invite_link, "invited_by": invited_by},
+            json={"to": to_email, "invite_link": invite_link,
+                 "invited_by": invited_by, "kind": kind},
             timeout=15)
     except Exception as exc:
         raise HTTPException(502, f"Could not reach the invite-mail sender: {exc}")
