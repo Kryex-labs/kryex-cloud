@@ -55,6 +55,36 @@ def get_current_admin_email() -> str:
     return admin["email"] if admin else "unknown"
 
 
+def _caller_org(con) -> str:
+    """The org every admin-gated endpoint scopes itself to — resolved from
+    the CALLING admin's own identity, never from a client-supplied org_id.
+
+    LIVE GAP closed by this function, found while designing multi-tenant
+    isolation: before this existed, most endpoints in this file and
+    org_api.py resolved their org as `org_id or _default_org(con)` --
+    trusting a client-controllable value first. With exactly one org in
+    existence that was invisible; the moment a second org exists, any admin
+    could pass a different org_id and see or act on another tenant's data.
+    That's the same class of bug this whole session has been closing
+    everywhere else (device policy, tool policy, admin invite lookups) --
+    trusting the caller for something only the server should decide.
+
+    A real per-admin session (_verify_admin_bearer's Bearer-token path)
+    already resolved and verified this person's org_id server-side, against
+    kryex.admins, at login -- that's the only trustworthy source, so this
+    just reads it back from the context the SAME admin_auth() call already
+    set. The legacy break-glass token has no real per-admin identity at
+    all (see admin_auth's own docstring) and is explicitly org-agnostic by
+    design, so it alone still falls back to _default_org() -- a shared
+    secret with no identity behind it cannot be scoped any more precisely
+    than that, which is exactly why every admin action taken through it is
+    also attributed to the literal "admin" rather than a real person."""
+    admin = _current_admin.get()
+    if admin and admin.get("org_id"):
+        return admin["org_id"]
+    return _default_org(con)
+
+
 def _verify_admin_bearer(token: str) -> dict:
     """The Bearer-token half of admin_auth: verify against Supabase (no
     profiles side effect), then require a live kryex.admins row for THIS
@@ -259,7 +289,7 @@ def invite_admin(body: InviteAdminBody):
     if not email or "@" not in email:
         raise HTTPException(422, "valid email required")
     with db() as con:
-        oid = body.org_id or _default_org(con)
+        oid = _caller_org(con)  # org_id in the request body is now ignored for scoping -- see _caller_org
         if not oid:
             raise HTTPException(404, "no organization found")
 
@@ -336,14 +366,14 @@ class ResendAdminBody(BaseModel):
 def resend_admin_invite(body: ResendAdminBody):
     email = body.email.strip().lower()
     with db() as con:
-        oid = body.org_id or _default_org(con)
+        oid = _caller_org(con)  # org_id in the request body is now ignored for scoping -- see _caller_org
     return _resend_invite(oid, email)
 
 
 @router.get("/admins", dependencies=[Depends(admin_auth)])
 def list_admins(org_id: str = ""):
     with db() as con:
-        oid = org_id or _default_org(con)
+        oid = _caller_org(con)  # org_id query param is now ignored for scoping -- see _caller_org
         rows = con.run(
             """select email, status, created_at::text, revoked_at::text, invite_sent_at::text
                  from kryex.admins where org_id = cast(:o as uuid)
@@ -361,7 +391,7 @@ class RevokeAdminBody(BaseModel):
 @router.post("/admins/revoke", dependencies=[Depends(admin_auth)])
 def revoke_admin(body: RevokeAdminBody):
     with db() as con:
-        oid = body.org_id or _default_org(con)
+        oid = _caller_org(con)  # org_id in the request body is now ignored for scoping -- see _caller_org
         n = con.run(
             """update kryex.admins set status = 'revoked', revoked_at = now()
                 where org_id = cast(:o as uuid) and email = :e and status <> 'revoked'
@@ -824,7 +854,7 @@ def _default_org(con) -> str:
 @router.get("/code-policy", dependencies=[Depends(admin_auth)])
 def get_code_policy(org_id: str = ""):
     with db() as con:
-        oid = org_id or _default_org(con)
+        oid = _caller_org(con)  # org_id query param is now ignored for scoping -- see _caller_org
         rows = con.run("select settings from kryex.orgs where id = cast(:o as uuid)",
                        o=oid) if oid else []
         settings = (rows[0][0] if rows and rows[0][0] else {}) or {}
@@ -848,7 +878,7 @@ def set_code_policy(body: CodePolicyBody):
     denied = _validate_denied_tools(body.denied_tools)
     deny_destructive = _validate_denied_tools(body.deny_destructive_tools)
     with db() as con:
-        oid = body.org_id or _default_org(con)
+        oid = _caller_org(con)  # org_id in the request body is now ignored for scoping -- see _caller_org
         if not oid:
             raise HTTPException(404, "no organization found")
         # Read-merge-write, not a blind jsonb_set of the whole 'kryex_code'

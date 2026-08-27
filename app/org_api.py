@@ -17,14 +17,36 @@ import json
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
-from .admin_api import admin_auth, get_current_admin_email
+from .admin_api import (admin_auth, get_current_admin_email, _caller_org,
+                        _current_admin, _issue_invite_link, _send_invite_email)
 from .main import db
-from . import policy
+from . import policy, tenancy
 
 router = APIRouter(prefix="/admin")
 
 DEFAULT_ORG = policy.DEFAULT_ORG
-ROOT_SCOPE = "00000000-0000-0000-0000-000000000002"
+ROOT_SCOPE = "00000000-0000-0000-0000-000000000002"   # only valid for DEFAULT_ORG -- see _caller_root_scope
+
+
+def _caller_root_scope(con, org_id: str) -> str:
+    """The root scope ('org'-kind, no parent) that belongs to `org_id`.
+
+    ROOT_SCOPE above is a single hardcoded uuid seeded for the one
+    original org (migration 006) -- fine when only one org existed, wrong
+    the moment a second one does: every org created via app/tenancy.py's
+    create_org_and_admin gets its OWN root scope row, and grants/scopes
+    created under that org must attach to THAT scope, not the first org's.
+    Falls back to the legacy hardcoded constant only for DEFAULT_ORG
+    itself, so the original org's existing grants/scopes are unaffected."""
+    if org_id == DEFAULT_ORG:
+        return ROOT_SCOPE
+    row = con.run(
+        """select id from kryex.scopes
+            where org_id = cast(:o as uuid) and kind = 'org'
+            order by created_at limit 1""", o=org_id)
+    if not row:
+        raise HTTPException(500, "organization has no root scope")
+    return str(row[0][0])
 
 
 # ── Connections ──────────────────────────────────────────────────────────────
@@ -143,7 +165,7 @@ def create_connection(body: ConnBody):
                values (cast(:org as uuid), :type, :name, :descr,
                        cast(:creds as jsonb), now())
                returning id""",
-            org=DEFAULT_ORG, type=body.type, name=body.name,
+            org=_caller_org(con), type=body.type, name=body.name,
             descr=body.description, creds=json.dumps(body.credentials))
         cid = str(row[0][0])
         if is_browser:
@@ -200,7 +222,12 @@ def _safe_creds(ctype: str, creds: dict) -> dict:
 
 @router.get("/connections", dependencies=[Depends(admin_auth)])
 def list_connections():
+    # LIVE GAP closed: this used to return every connection across every
+    # org to any admin who called it -- the list itself would have leaked
+    # other tenants' connection ids and names, which downstream mutating
+    # endpoints (update/toggle) then trusted with no org check of their own.
     with db() as con:
+        oid = _caller_org(con)
         rows = con.run(
             """select c.id, c.name, c.description, c.type, c.status,
                       c.created_at, c.last_introspected_at, c.credentials,
@@ -210,7 +237,9 @@ def list_connections():
                         where g.resource_kind = 'connection'
                           and g.resource_id = cast(c.id as text)
                           and g.revoked_at is null)                  as grants
-                 from kryex.connections c order by c.name""")
+                 from kryex.connections c
+                where c.org_id = cast(:org as uuid)
+                order by c.name""", org=oid)
     return [{"id": str(r[0]), "name": r[1], "description": r[2],
              "type": r[3], "status": r[4], "created_at": str(r[5]),
              "last_introspected_at": str(r[6]) if r[6] else None,
@@ -237,9 +266,18 @@ def update_connection(body: ConnUpdateBody):
     aren't rotating; whatever ends up merged is what actually gets tested,
     so a stale password still fails loudly rather than saving silently."""
     with db() as con:
+        oid = _caller_org(con)
+        # LIVE GAP closed: this used to look the connection up by id alone,
+        # with no check it belongs to the calling admin's own org -- any
+        # admin who had (or guessed, or saw via the formerly-unfiltered
+        # list_connections above) another org's connection id could edit
+        # its credentials. Scoping the lookup itself means a cross-org id
+        # returns 404, identical to a nonexistent one -- it doesn't even
+        # confirm the id exists in another tenant.
         row = con.run("""select type, name, credentials
                           from kryex.connections
-                          where id = cast(:id as uuid)""", id=body.id)
+                          where id = cast(:id as uuid) and org_id = cast(:org as uuid)""",
+                      id=body.id, org=oid)
         if not row:
             raise HTTPException(404, "connection not found")
         ctype, old_name, existing_creds = row[0][0], row[0][1], (row[0][2] or {})
@@ -294,8 +332,14 @@ def toggle_connection(body: ConnToggleBody):
     if body.status not in ("active", "disabled"):
         raise HTTPException(400, "status must be active|disabled")
     with db() as con:
-        con.run("""update kryex.connections set status = :st
-                   where id = cast(:id as uuid)""", st=body.status, id=body.id)
+        oid = _caller_org(con)
+        # LIVE GAP closed: scoped by org_id so a cross-org connection id
+        # simply matches zero rows instead of being silently toggled.
+        rows = con.run("""update kryex.connections set status = :st
+                   where id = cast(:id as uuid) and org_id = cast(:org as uuid)
+                   returning id""", st=body.status, id=body.id, org=oid)
+        if not rows:
+            raise HTTPException(404, "connection not found")
         policy.audit_event(con, "admin", get_current_admin_email(), "connection.toggled",
                            {"connection_id": body.id, "status": body.status})
         _bump_all_manifests(con)
@@ -321,6 +365,17 @@ def create_grant(body: GrantToolBody):
     if body.capability not in policy.CAP:
         raise HTTPException(400, "bad capability")
     with db() as con:
+        oid = _caller_org(con)
+        # LIVE GAP closed: org was hardcoded to DEFAULT_ORG with no check
+        # that the target connection actually belongs to the caller's org
+        # -- an admin in org A could grant access to a connection that
+        # belongs to org B. Both are now scoped to the caller's own org.
+        conn_row = con.run(
+            """select 1 from kryex.connections
+                where id = cast(:cid as uuid) and org_id = cast(:org as uuid)""",
+            cid=body.connection_id, org=oid)
+        if not conn_row:
+            raise HTTPException(404, "connection not found")
         # One active grant per (user, connection): revoke any prior first so
         # the history stays queryable and the PDP never sees conflicts.
         con.run(
@@ -340,8 +395,9 @@ def create_grant(body: GrantToolBody):
                        'connection', :cid, :cap, :appr,
                        cast(:scope as uuid), 'admin')
                returning id""",
-            org=DEFAULT_ORG, uid=body.user_id, cid=body.connection_id,
-            cap=body.capability, appr=body.approve_first, scope=ROOT_SCOPE)
+            org=oid, uid=body.user_id, cid=body.connection_id,
+            cap=body.capability, appr=body.approve_first,
+            scope=_caller_root_scope(con, oid))
         gid = row[0][0]
         policy.audit_event(con, "admin", get_current_admin_email(), "grant.created",
                            {"grant_id": gid, "user_id": body.user_id,
@@ -368,11 +424,14 @@ class RevokeBody(BaseModel):
 @router.post("/grants/revoke", dependencies=[Depends(admin_auth)])
 def revoke_grant(body: RevokeBody):
     with db() as con:
+        oid = _caller_org(con)
+        # LIVE GAP closed: scoped by org_id so a cross-org grant id simply
+        # matches zero rows instead of being silently revoked.
         row = con.run(
             """update kryex.grants
                   set revoked_at = now(), revoked_by = 'admin'
-                where id = :gid and revoked_at is null
-               returning principal_id""", gid=body.grant_id)
+                where id = :gid and org_id = cast(:org as uuid) and revoked_at is null
+               returning principal_id""", gid=body.grant_id, org=oid)
         if not row:
             raise HTTPException(404, "grant not found or already revoked")
         policy.audit_event(con, "admin", get_current_admin_email(), "grant.revoked",
@@ -383,17 +442,20 @@ def revoke_grant(body: RevokeBody):
 
 @router.get("/grants", dependencies=[Depends(admin_auth)])
 def list_grants(connection_id: str = ""):
+    # LIVE GAP closed: this had zero org filter -- returned grants across
+    # every org to any admin. Scoped by the caller's own org via g.org_id.
     q = """select g.id, g.principal_id, p.email, g.resource_id, c.name,
                   g.capability, g.approve_first, g.created_at
              from kryex.grants g
              join kryex.profiles p on p.user_id = g.principal_id
              left join kryex.connections c on cast(c.id as text) = g.resource_id
             where g.revoked_at is null and g.principal_kind = 'user'
-              and g.resource_kind = 'connection'"""
+              and g.resource_kind = 'connection' and g.org_id = cast(:org as uuid)"""
     with db() as con:
+        oid = _caller_org(con)
         rows = (con.run(q + " and g.resource_id = :cid order by p.email",
-                        cid=connection_id)
-                if connection_id else con.run(q + " order by p.email"))
+                        cid=connection_id, org=oid)
+                if connection_id else con.run(q + " order by p.email", org=oid))
     return [{"grant_id": r[0], "user_id": str(r[1]), "email": r[2],
              "connection_id": r[3], "connection": r[4], "capability": r[5],
              "approve_first": r[6], "created_at": str(r[7])} for r in rows]
@@ -403,13 +465,18 @@ def list_grants(connection_id: str = ""):
 @router.get("/approvals", dependencies=[Depends(admin_auth)])
 def list_approvals(status: str = "pending"):
     with db() as con:
+        oid = _caller_org(con)
+        # LIVE GAP closed: zero org filter previously -- any admin could see
+        # every org's pending/decided approvals. kryex.approvals.org_id is
+        # NOT NULL, now used to scope this to the caller's own org.
         rows = con.run(
             """select a.id, a.kind, a.subject, a.requested_by, p.email,
                       a.status, a.created_at
                  from kryex.approvals a
                  join kryex.profiles p on p.user_id = a.requested_by
-                where a.status = :st order by a.created_at desc limit 100""",
-            st=status)
+                where a.status = :st and a.org_id = cast(:org as uuid)
+                order by a.created_at desc limit 100""",
+            st=status, org=oid)
     return [{"id": r[0], "kind": r[1], "subject": r[2],
              "user_id": str(r[3]), "email": r[4], "status": r[5],
              "created_at": str(r[6])} for r in rows]
@@ -438,18 +505,26 @@ def decide_approval(body: DecideBody):
     approval. Denying stores no result; the agent's retry sees 'denied'
     and stops asking."""
     with db() as con:
+        oid = _caller_org(con)
+        # LIVE GAP closed: scoped by org_id so an admin cannot decide (or
+        # even discover the existence of) another org's approval.
         row = con.run(
             """select kind, subject, requested_by from kryex.approvals
-                where id = :id and status = 'pending'""", id=body.id)
+                where id = :id and status = 'pending' and org_id = cast(:org as uuid)""",
+            id=body.id, org=oid)
         if not row:
             raise HTTPException(404, "approval not found or already decided")
         kind, subject, uid = row[0][0], row[0][1], str(row[0][2])
 
         if kind == "action_approval" and body.approve:
             cid = subject.get("connection_id")
+            # Also confirm the held connection still belongs to this org --
+            # otherwise a cross-org connection_id could get its SQL executed
+            # here using another tenant's credentials.
             conn_row = con.run(
                 """select type, credentials from kryex.connections
-                    where id = cast(:cid as uuid)""", cid=cid)
+                    where id = cast(:cid as uuid) and org_id = cast(:org as uuid)""",
+                cid=cid, org=oid)
             if not conn_row:
                 raise HTTPException(404, "connection no longer exists")
             ctype, creds = conn_row[0][0], conn_row[0][1]
@@ -494,12 +569,21 @@ def create_scope(body: ScopeBody):
     if body.kind not in ("dept", "team", "project"):
         raise HTTPException(400, "kind must be dept|team|project")
     with db() as con:
+        oid = _caller_org(con)
+        # ScopeBody's default parent_id is the hardcoded ROOT_SCOPE constant
+        # (a Pydantic default is fixed at class-definition time, so it can't
+        # itself be per-caller) -- that sentinel value means "my org's root
+        # scope," resolved for real here so a non-default-org caller who
+        # never overrode parent_id lands under THEIR org's root, not the
+        # original org's.
+        parent_id = (_caller_root_scope(con, oid)
+                    if body.parent_id == ROOT_SCOPE else body.parent_id)
         row = con.run(
             """insert into kryex.scopes (org_id, parent_id, kind, name)
                values (cast(:org as uuid), cast(:parent as uuid), :kind, :name)
                on conflict (org_id, parent_id, name) do nothing
                returning id""",
-            org=DEFAULT_ORG, parent=body.parent_id, kind=body.kind,
+            org=oid, parent=parent_id, kind=body.kind,
             name=body.name)
         if not row:
             raise HTTPException(409, "a sibling scope with that name exists")
@@ -518,11 +602,21 @@ class AssignBody(BaseModel):
 @router.post("/org/assign", dependencies=[Depends(admin_auth)])
 def assign_user(body: AssignBody):
     with db() as con:
+        oid = _caller_org(con)
         role = con.run(
             """select id from kryex.roles
                 where org_id is null and name = :name""", name=body.role)
         if not role:
             raise HTTPException(400, f"unknown role '{body.role}'")
+        # LIVE GAP closed: previously bound a user to any scope_id supplied,
+        # with no check it belongs to the caller's own org -- confirm it
+        # here before binding.
+        scope_row = con.run(
+            """select 1 from kryex.scopes
+                where id = cast(:sid as uuid) and org_id = cast(:org as uuid)""",
+            sid=body.scope_id, org=oid)
+        if not scope_row:
+            raise HTTPException(404, "scope not found")
         # A user sits in ONE scope on the chart: replace prior placements.
         con.run(
             """delete from kryex.role_bindings
@@ -547,10 +641,19 @@ def org_tree():
     every user with their placement + role, and a per-user access summary
     (model count + per-connection capability)."""
     with db() as con:
+        oid = _caller_org(con)
+        # LIVE GAP closed: scopes were pulled from a hardcoded DEFAULT_ORG
+        # with no override even accepted -- now the caller's own org.
         scopes = con.run(
             """select id, parent_id, kind, name from kryex.scopes
                 where org_id = cast(:org as uuid) order by created_at""",
-            org=DEFAULT_ORG)
+            org=oid)
+        # profiles.org_id is nullable and not yet backfilled for existing
+        # accounts (Phase 1 of org-per-signup assigns it going forward) --
+        # a NULL row is, by the same read-time convention used everywhere
+        # else in this codebase, treated as belonging to the shared
+        # DEFAULT_ORG. Once every profile has a real org_id this OR clause
+        # becomes a no-op.
         users = con.run(
             """select p.user_id, p.email, p.status, p.created_at,
                       rb.scope_id, r.name
@@ -559,7 +662,10 @@ def org_tree():
                         on rb.principal_kind = 'user'
                        and rb.principal_id = p.user_id
                  left join kryex.roles r on r.id = rb.role_id
-                order by p.email""")
+                where p.org_id = cast(:org as uuid)
+                   or (p.org_id is null and cast(:org as uuid) = cast(:default as uuid))
+                order by p.email""",
+            org=oid, default=DEFAULT_ORG)
         model_counts = dict(
             (str(r[0]), r[1]) for r in con.run(
                 """select user_id, count(*) from kryex.user_model_access
@@ -592,16 +698,19 @@ def org_tree():
 
 @router.get("/audit", dependencies=[Depends(admin_auth)])
 def audit_log(limit: int = 100, kind: str = "", session_id: str = ""):
+    # LIVE GAP closed: zero org filter previously -- any admin could see
+    # every org's entire audit trail. audit_events.org_id is NOT NULL,
+    # now used to scope this to the caller's own org.
     q = """select id, ts, actor_kind, actor_id, kind, session_id, payload,
                   prev_hash, hash
-             from kryex.audit_events where true"""
-    args = {}
-    if kind:
-        q += " and kind = :kind"; args["kind"] = kind
-    if session_id:
-        q += " and session_id = :sid"; args["sid"] = session_id
-    q += " order by id desc limit :lim"; args["lim"] = min(limit, 500)
+             from kryex.audit_events where org_id = cast(:org as uuid)"""
     with db() as con:
+        args = {"org": _caller_org(con)}
+        if kind:
+            q += " and kind = :kind"; args["kind"] = kind
+        if session_id:
+            q += " and session_id = :sid"; args["sid"] = session_id
+        q += " order by id desc limit :lim"; args["lim"] = min(limit, 500)
         rows = con.run(q, **args)
     return [{"id": r[0], "ts": str(r[1]), "actor_kind": r[2],
              "actor_id": r[3], "kind": r[4], "session_id": r[5],
@@ -639,7 +748,10 @@ def anomalies(hours: int = 24, org_id: str = "", include_reviewed: bool = False)
     from . import anomaly as _anomaly
     win = max(1, min(int(hours), 168))
     with db() as con:
-        oid = org_id or policy.DEFAULT_ORG
+        # LIVE GAP closed: org_id used to be trusted straight from the
+        # query string -- now resolved from the caller's own identity;
+        # the param is still accepted but ignored for scoping.
+        oid = _caller_org(con)
         findings = _anomaly.run_all(con, oid, hours=win)
         acks = _anomaly_acks(con, oid)
     for f in findings:
@@ -669,7 +781,7 @@ def ack_anomaly(b: AnomalyAckBody, org_id: str = ""):
     if b.status not in ("resolved", "dismissed"):
         raise HTTPException(400, "status must be 'resolved' or 'dismissed'")
     with db() as con:
-        oid = org_id or policy.DEFAULT_ORG
+        oid = _caller_org(con)
         con.run(
             """insert into kryex.anomaly_acks
                    (org_id, fingerprint, kind, status, note, acted_by)
@@ -689,7 +801,7 @@ def unack_anomaly(fingerprint: str, org_id: str = ""):
     """Reopen a previously-reviewed finding — puts it back in the active
     list on the next fetch."""
     with db() as con:
-        oid = org_id or policy.DEFAULT_ORG
+        oid = _caller_org(con)
         con.run(
             """delete from kryex.anomaly_acks
                 where org_id = cast(:o as uuid) and fingerprint = :fp""",
@@ -697,3 +809,59 @@ def unack_anomaly(fingerprint: str, org_id: str = ""):
         policy.audit_event(con, "admin", get_current_admin_email(), "anomaly.reopened",
                             {"fingerprint": fingerprint}, org_id=oid)
     return {"ok": True}
+
+
+# ── Team invites (the design-partner path: invite an ENGINEER into this
+#    org, not a console admin -- see migration 012 and app/tenancy.py) ───────
+class TeamInviteBody(BaseModel):
+    email: str
+
+
+@router.post("/team/invite", dependencies=[Depends(admin_auth)])
+def invite_team_member(body: TeamInviteBody):
+    """Invite an email to join the caller's org as an ordinary engineer.
+
+    Reuses the exact invite-link/email machinery already proven live for
+    console-admin invites (_issue_invite_link, _send_invite_email) -- same
+    Supabase generate_link + Vercel-relayed send, different copy and a
+    different outcome once the invite is completed: verify_supabase_user
+    checks kryex.pending_org_invites for this email BEFORE deciding whether
+    a first-ever signup should get a brand-new org (see app/tenancy.py). No
+    kryex.admins row is created here -- that's a console-operator concept,
+    kept separate on purpose, same as everywhere else in this codebase.
+
+    Requires a real per-admin Bearer session, not the legacy break-glass
+    token -- an invite needs a real person to attribute it to
+    (pending_org_invites.invited_by is NOT NULL), and the break-glass path
+    has no underlying Supabase user_id to use."""
+    email = body.email.strip().lower()
+    if not email or "@" not in email:
+        raise HTTPException(422, "valid email required")
+    admin = _current_admin.get() or {}
+    inviter_id = admin.get("user_id")
+    if not inviter_id:
+        raise HTTPException(400, "sign in with your own admin account to invite teammates")
+
+    with db() as con:
+        oid = _caller_org(con)
+        existing_profile = con.run(
+            "select org_id from kryex.profiles where lower(email) = :e", e=email)
+        if existing_profile:
+            raise HTTPException(409, "this email already has a Kryex account")
+
+        _, invite_link = _issue_invite_link(email)
+        # Sent before committing, same ordering principle as invite_admin:
+        # a failed send must never leave a pending_org_invites row that
+        # looks like it reached someone when it didn't.
+        _send_invite_email(email, invite_link, get_current_admin_email())
+
+        con.run(
+            """insert into kryex.pending_org_invites (email, org_id, invited_by)
+               values (:e, cast(:o as uuid), cast(:by as uuid))
+               on conflict (email) do update
+                   set org_id = excluded.org_id, invited_by = excluded.invited_by,
+                       created_at = now()""",
+            e=email, o=oid, by=inviter_id)
+        policy.audit_event(con, "admin", get_current_admin_email(), "team.invited",
+                           {"email": email, "org_id": oid}, org_id=oid)
+    return {"ok": True, "email": email, "org_id": oid}

@@ -161,20 +161,51 @@ def verify_supabase_bearer(token: str) -> dict:
     return {"user_id": u["id"], "email": u.get("email") or ""}
 
 
+def _org_name_for_signup(email: str) -> str:
+    """No org-name field exists at signup today -- this derives a reasonable
+    default so a fresh org isn't just an opaque uuid in the console. Domain
+    for a real company address, the email itself for a personal one (gmail,
+    outlook, etc. aren't a company name); can be renamed later, this is just
+    what a brand-new org is called on day one."""
+    domain = email.split("@")[-1] if "@" in email else ""
+    personal = {"gmail.com", "outlook.com", "hotmail.com", "yahoo.com",
+                "icloud.com", "protonmail.com", "aol.com", "live.com"}
+    if domain and domain.lower() not in personal:
+        return domain
+    return email or "New Organization"
+
+
 def verify_supabase_user(authorization: str = Header(...)) -> dict:
     """FastAPI dependency: Authorization: Bearer <supabase access token>.
     Engineer-facing — this is the one that upserts kryex.profiles; the admin
     path in admin_api.py calls verify_supabase_bearer directly instead,
-    precisely to avoid this side effect for admin-only accounts."""
+    precisely to avoid this side effect for admin-only accounts.
+
+    Org-per-signup: a genuinely first-ever signup (no existing profiles row)
+    either joins an org that already has a pending team invite waiting for
+    this email, or gets a brand-new org of its own with this person as
+    admin #0 -- both atomic (see app/tenancy.py). An existing profile is
+    untouched here beyond the email refresh, exactly as before this change;
+    org assignment only ever happens once, at the moment of first signup."""
     if not authorization.startswith("Bearer "):
         raise HTTPException(401, "Bearer token required")
     ident = verify_supabase_bearer(authorization[7:])
     user_id, email = ident["user_id"], ident["email"]
     with db() as con:
-        con.run(
-            """insert into kryex.profiles(user_id, email) values (:uid, :email)
-               on conflict (user_id) do update set email = excluded.email""",
-            uid=user_id, email=email)
+        existing = con.run(
+            "select 1 from kryex.profiles where user_id = :uid", uid=user_id)
+        if not existing:
+            from . import tenancy
+            invite_org = tenancy.pending_invite_org(con, email)
+            if invite_org:
+                tenancy.join_org(con, user_id, email, invite_org)
+            else:
+                tenancy.create_org_and_admin(
+                    con, user_id, email, _org_name_for_signup(email))
+        else:
+            con.run(
+                """update kryex.profiles set email = :email where user_id = :uid""",
+                uid=user_id, email=email)
         status = con.run(
             "select status from kryex.profiles where user_id = :uid", uid=user_id)[0][0]
     if status != "active":
