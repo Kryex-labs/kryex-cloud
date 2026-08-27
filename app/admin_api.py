@@ -270,31 +270,56 @@ def _send_invite_email(to_email: str, invite_link: str, invited_by: str) -> None
     msg.attach(MIMEText(text, "plain"))
     msg.attach(MIMEText(html, "html"))
 
-    # LIVE INCIDENT, not a hypothetical: this failed on Railway with
-    # "[Errno 101] Network is unreachable" the first time it ran in
-    # production, despite an identical call succeeding from a local
-    # machine minutes earlier. Classic containerized-hosting symptom --
-    # smtp.hostinger.com resolves to both an IPv4 and an IPv6 address, and
-    # many container platforms (Railway included, evidently) advertise an
-    # IPv6 route in DNS/socket resolution that isn't actually routable from
-    # inside the container. Python's socket layer tried the IPv6 result
-    # first and had nowhere to send it. Forcing IPv4-only resolution,
-    # scoped tightly to just this connection via a temporary getaddrinfo
-    # patch (smtplib has no direct "force IPv4" option), fixes it without
-    # touching anything else in the process -- the real hostname is still
-    # passed to SMTP_SSL, so TLS/SNI/certificate hostname verification
-    # still works exactly as normal, only which IP family gets tried is
-    # constrained.
+    # LIVE INCIDENT #1: this failed on Railway with "[Errno 101] Network is
+    # unreachable" despite an identical call succeeding from a local
+    # machine. smtp.hostinger.com resolves to both an IPv4 and an IPv6
+    # address, and Railway's container evidently advertises an IPv6 route
+    # in DNS/socket resolution that isn't actually routable from inside it.
+    # Fixed by forcing IPv4-only resolution, scoped tightly to just this
+    # connection (smtplib has no direct "force IPv4" option) -- the real
+    # hostname is still passed to SMTP_SSL, so TLS/SNI/certificate
+    # hostname verification is unaffected.
+    #
+    # LIVE INCIDENT #2, after #1 was deployed: port 465 then failed with a
+    # plain timeout instead of "unreachable" -- a DIFFERENT signature.
+    # "Unreachable" is the OS saying there's no route at all; a silent
+    # timeout on a route that DOES exist is the classic signature of a
+    # firewall dropping packets rather than rejecting them, which is
+    # exactly what cloud platforms commonly do to specific outbound SMTP
+    # ports to curb spam abuse from shared infrastructure -- confirmed NOT
+    # a Hostinger-side issue (both 465 and 587 connect instantly from a
+    # local machine). Which port a given platform allows is not something
+    # this code can know in advance or control, so rather than hard-coding
+    # one port and hoping, this tries 465 (implicit TLS) with a short
+    # timeout first, then falls back to 587 (STARTTLS) automatically --
+    # whichever port Railway's network actually permits gets used, with no
+    # further guess-and-redeploy needed if the platform's policy changes.
     real_getaddrinfo = socket.getaddrinfo
     def _ipv4_only(host, port, family=0, type=0, proto=0, flags=0):
         return real_getaddrinfo(host, port, socket.AF_INET, type, proto, flags)
-    socket.getaddrinfo = _ipv4_only
-    try:
-        with smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, timeout=15) as server:
+
+    def _try_ssl(port, timeout):
+        with smtplib.SMTP_SSL(SMTP_HOST, port, timeout=timeout) as server:
             server.login(SMTP_USER, SMTP_PASSWORD)
             server.sendmail(SMTP_USER, [to_email], msg.as_string())
-    except Exception as exc:
-        raise HTTPException(502, f"Could not send the invite email: {exc}")
+
+    def _try_starttls(port, timeout):
+        with smtplib.SMTP(SMTP_HOST, port, timeout=timeout) as server:
+            server.starttls()
+            server.login(SMTP_USER, SMTP_PASSWORD)
+            server.sendmail(SMTP_USER, [to_email], msg.as_string())
+
+    socket.getaddrinfo = _ipv4_only
+    errors = []
+    try:
+        for label, attempt in (("465/SSL", lambda: _try_ssl(465, 8)),
+                               ("587/STARTTLS", lambda: _try_starttls(587, 8))):
+            try:
+                attempt()
+                return
+            except Exception as exc:
+                errors.append(f"{label}: {type(exc).__name__}: {exc}")
+        raise HTTPException(502, f"Could not send the invite email on either port — {'; '.join(errors)}")
     finally:
         socket.getaddrinfo = real_getaddrinfo
 
