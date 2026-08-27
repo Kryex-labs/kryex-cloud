@@ -131,6 +131,14 @@ def join_org_as_admin(con, user_id: str, email: str, org_id: str, added_by: str)
     person, not a bootstrap)."""
     con.run("begin")
     try:
+        # When the invite was actually SENT -- not now, which is when it was
+        # accepted. kryex.admins.invite_sent_at is expected non-null for
+        # every row (migration 011 backfilled it and the admin console reads
+        # it to show "link sent N days ago"); leaving it null here produced
+        # exactly one such row live and tripped that invariant's own test.
+        sent_at = con.run(
+            """select created_at from kryex.pending_org_invites where email = :email""",
+            email=email)
         con.run(
             """insert into kryex.profiles (user_id, email, org_id)
                values (cast(:uid as uuid), :email, cast(:org as uuid))
@@ -138,12 +146,14 @@ def join_org_as_admin(con, user_id: str, email: str, org_id: str, added_by: str)
                    set email = excluded.email, org_id = excluded.org_id""",
             uid=user_id, email=email, org=org_id)
         con.run(
-            """insert into kryex.admins (user_id, org_id, email, added_by, status)
+            """insert into kryex.admins (user_id, org_id, email, added_by, status,
+                                         invite_sent_at)
                values (cast(:uid as uuid), cast(:org as uuid), :email,
-                       cast(:by as uuid), 'active')
+                       cast(:by as uuid), 'active', coalesce(:sent, now()))
                on conflict (user_id, org_id) where status <> 'revoked'
                do update set status = 'active'""",
-            uid=user_id, email=email, org=org_id, by=added_by)
+            uid=user_id, email=email, org=org_id, by=added_by,
+            sent=sent_at[0][0] if sent_at else None)
         con.run(
             """delete from kryex.pending_org_invites where email = :email""",
             email=email)

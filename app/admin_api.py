@@ -85,6 +85,49 @@ def _caller_org(con) -> str:
     return _default_org(con)
 
 
+# Every profiles-backed query in this file scopes through this ONE fragment.
+#
+# LIVE INCIDENT, not a hypothetical -- read before writing another
+# profiles query without it. _caller_org above fixed which org an endpoint
+# ACTS on, and org_api.py's queries were all scoped in the same pass. The
+# model-gateway half of THIS file was not: users(), usage_summary(),
+# list_devices(), access_requests(), coupons() and every per-user quota /
+# entitlement / access mutation queried kryex.profiles with no org filter
+# whatsoever. A freshly onboarded tenant admin (HDFC) signed in, landed
+# correctly in their own org -- and the dashboard still showed the other
+# tenant's 9 users, their token totals, and their recent activity by
+# email, because none of these queries had ever needed an org filter when
+# exactly one org existed.
+#
+# profiles.org_id is nullable and deliberately not backfilled (see
+# migration 012 / MULTI-TENANT-ISOLATION.md): a NULL row is, by the same
+# read-time convention used everywhere else in this codebase, treated as
+# belonging to DEFAULT_ORG. Once every profile carries a real org_id the
+# second half of this predicate becomes dead weight, not wrong.
+_ORG_SCOPE = ("(p.org_id = cast(:org as uuid) or (p.org_id is null "
+              "and cast(:org as uuid) = cast(:default_org as uuid)))")
+
+
+def _org_args(oid: str) -> dict:
+    """Bind params _ORG_SCOPE needs. Separate from the SQL so a caller
+    can't accidentally supply one without the other."""
+    from . import policy as _policy
+    return {"org": oid, "default_org": _policy.DEFAULT_ORG}
+
+
+def _assert_user_in_org(con, user_id: str, oid: str) -> None:
+    """Gate every per-user mutation on the target actually being one of the
+    caller's own people. Raises the SAME 404 a genuinely nonexistent user
+    raises -- an admin in org A must not be able to tell the difference
+    between 'no such user' and 'that user belongs to org B', since that
+    distinction is itself a cross-tenant disclosure."""
+    rows = con.run(
+        f"select 1 from kryex.profiles p where p.user_id = cast(:u as uuid) and {_ORG_SCOPE}",
+        u=user_id, **_org_args(oid))
+    if not rows:
+        raise HTTPException(404, "user not found")
+
+
 def _verify_admin_bearer(token: str) -> dict:
     """The Bearer-token half of admin_auth: verify against Supabase (no
     profiles side effect), then require a live kryex.admins row for THIS
@@ -528,10 +571,38 @@ def admin_session_refresh(body: AdminRefreshBody):
 
 
 # ── Users ────────────────────────────────────────────────────────────────────
+@router.get("/whoami", dependencies=[Depends(admin_auth)])
+def whoami():
+    """Who the console is talking to, and which tenant it's showing.
+
+    The console previously had no way to name the org it was displaying --
+    fine when there was only ever one, actively confusing now that a fresh
+    tenant admin's dashboard legitimately shows zeroes: without the org
+    name they cannot tell 'my new empty org' from 'something is broken'.
+    `is_new` drives the first-run welcome state (see the dashboard page):
+    an org whose only member is the admin themselves, with nothing set up
+    yet."""
+    with db() as con:
+        oid = _caller_org(con)
+        row = con.run("select name from kryex.orgs where id = cast(:o as uuid)", o=oid)
+        members = con.run(
+            f"select count(*) from kryex.profiles p where {_ORG_SCOPE}",
+            **_org_args(oid))[0][0]
+        conns = con.run(
+            "select count(*) from kryex.connections where org_id = cast(:o as uuid)",
+            o=oid)[0][0]
+    admin = _current_admin.get() or {}
+    return {"email": admin.get("email") or "admin", "org_id": oid,
+            "org_name": row[0][0] if row else "Your organization",
+            "members": members, "connections": conns,
+            "is_new": members <= 1 and conns == 0}
+
+
 @router.get("/users", dependencies=[Depends(admin_auth)])
 def users():
     with db() as con:
-        rows = con.run("""
+        oid = _caller_org(con)
+        rows = con.run(f"""
             select p.user_id::text, p.email, p.status, p.created_at::text,
                    coalesce(u.tin,0), coalesce(u.tout,0), u.last_ts::text,
                    coalesce(q.tokens_used,0)
@@ -542,7 +613,8 @@ def users():
                      on u.user_id = p.user_id
               left join kryex.quota_counters q
                      on q.user_id = p.user_id and q.day = current_date
-             order by p.created_at desc""")
+             where {_ORG_SCOPE}
+             order by p.created_at desc""", **_org_args(oid))
         out = []
         for r in rows:
             tier = current_tier(con, r[0])
@@ -574,12 +646,14 @@ def user_overview(user_id: str, audit_limit: int = 40):
     if not user_id:
         raise HTTPException(422, "user_id is required")
     with db() as con:
+        oid = _caller_org(con)
         prof = con.run(
-            """select p.user_id::text, p.email, p.status, p.created_at::text,
+            f"""select p.user_id::text, p.email, p.status, p.created_at::text,
                       p.org_id::text, o.name
                  from kryex.profiles p
                  left join kryex.orgs o on o.id = p.org_id
-                where p.user_id = cast(:u as uuid)""", u=user_id)
+                where p.user_id = cast(:u as uuid) and {_ORG_SCOPE}""",
+            u=user_id, **_org_args(oid))
         if not prof:
             raise HTTPException(404, "user not found")
         r = prof[0]
@@ -768,6 +842,7 @@ def set_status(body: StatusBody):
     if body.status not in ("active", "suspended"):
         raise HTTPException(422, "status must be active|suspended")
     with db() as con:
+        _assert_user_in_org(con, body.user_id, _caller_org(con))
         n = con.run("update kryex.profiles set status=:s where user_id=:u returning user_id",
                     s=body.status, u=body.user_id)
     if not n:
@@ -826,6 +901,7 @@ def set_user_policy(body: UserPolicyBody):
         # creates the LAST path element of a multi-level path, so a missing
         # 'kryex_code' parent otherwise no-ops a nested patch -- hit this
         # exact bug earlier building min_permission_mode; see its own note.)
+        _assert_user_in_org(con, body.user_id, _caller_org(con))
         rows = con.run("select settings from kryex.profiles where user_id = cast(:u as uuid)",
                        u=body.user_id)
         if not rows:
@@ -995,23 +1071,26 @@ def list_devices(user_id: str = ""):
     apart when revoking one.
     """
     with db() as con:
+        oid = _caller_org(con)
         if user_id:
             rows = con.run(
-                """select d.user_id, d.device_id, d.label, d.platform,
+                f"""select d.user_id, d.device_id, d.label, d.platform,
                           d.app_version, d.first_seen_at, d.last_seen_at,
                           d.last_ip, d.revoked_at, d.revoked_by, p.email
                      from kryex.devices d
                      join kryex.profiles p on p.user_id = d.user_id
-                    where d.user_id = :uid
-                    order by d.last_seen_at desc""", uid=user_id)
+                    where d.user_id = :uid and {_ORG_SCOPE}
+                    order by d.last_seen_at desc""",
+                uid=user_id, **_org_args(oid))
         else:
             rows = con.run(
-                """select d.user_id, d.device_id, d.label, d.platform,
+                f"""select d.user_id, d.device_id, d.label, d.platform,
                           d.app_version, d.first_seen_at, d.last_seen_at,
                           d.last_ip, d.revoked_at, d.revoked_by, p.email
                      from kryex.devices d
                      join kryex.profiles p on p.user_id = d.user_id
-                    order by d.last_seen_at desc limit 500""")
+                    where {_ORG_SCOPE}
+                    order by d.last_seen_at desc limit 500""", **_org_args(oid))
     return {"devices": [
         {"user_id": str(r[0]), "device_id": r[1], "label": r[2],
          "platform": r[3], "app_version": r[4],
@@ -1032,6 +1111,7 @@ def revoke_device(body: DeviceRevokeBody):
     works without any client cooperation.
     """
     with db() as con:
+        _assert_user_in_org(con, body.user_id, _caller_org(con))
         if body.revoked:
             n = con.run(
                 """update kryex.devices
@@ -1154,6 +1234,7 @@ def _auto_resolve_requests(con, user_id: str, model_key: str):
 @router.post("/access/grant", dependencies=[Depends(admin_auth)])
 def grant(body: GrantBody):
     with db() as con:
+        _assert_user_in_org(con, body.user_id, _caller_org(con))
         con.run("""insert into kryex.user_model_access(user_id, model_key)
                    values (:u,:m) on conflict do nothing""",
                 u=body.user_id, m=body.model_key)
@@ -1164,6 +1245,7 @@ def grant(body: GrantBody):
 @router.post("/access/revoke", dependencies=[Depends(admin_auth)])
 def revoke(body: GrantBody):
     with db() as con:
+        _assert_user_in_org(con, body.user_id, _caller_org(con))
         con.run("delete from kryex.user_model_access where user_id=:u and model_key=:m",
                 u=body.user_id, m=body.model_key)
     return {"ok": True}
@@ -1174,14 +1256,22 @@ def revoke(body: GrantBody):
 def usage_summary(days: int = 14):
     since = date.today() - timedelta(days=max(1, min(days, 90)))
     with db() as con:
-        daily = con.run("""select ts::date::text, model, sum(tokens_in+tokens_out), count(*)
-                             from kryex.gateway_usage where ts >= :s
-                            group by 1,2 order by 1,2""", s=since)
-        recent = con.run("""select g.ts::text, p.email, g.model, g.tokens_in,
+        oid = _caller_org(con)
+        # Both halves join through profiles purely to scope by org --
+        # gateway_usage itself carries no org_id, the user who generated
+        # each row is what places it in a tenant.
+        daily = con.run(f"""select g.ts::date::text, g.model,
+                                  sum(g.tokens_in+g.tokens_out), count(*)
+                             from kryex.gateway_usage g
+                             join kryex.profiles p on p.user_id = g.user_id
+                            where g.ts >= :s and {_ORG_SCOPE}
+                            group by 1,2 order by 1,2""", s=since, **_org_args(oid))
+        recent = con.run(f"""select g.ts::text, p.email, g.model, g.tokens_in,
                                    g.tokens_out, g.duration_ms, g.status
                               from kryex.gateway_usage g
                               join kryex.profiles p on p.user_id = g.user_id
-                             order by g.ts desc limit 50""")
+                             where {_ORG_SCOPE}
+                             order by g.ts desc limit 50""", **_org_args(oid))
     return {"daily": [{"day": r[0], "model": r[1], "tokens": r[2], "requests": r[3]}
                       for r in daily],
             "recent": [{"ts": r[0], "email": r[1], "model": r[2], "tokens_in": r[3],
@@ -1203,9 +1293,7 @@ def set_entitlement(body: EntitlementBody):
     if body.days is not None and body.days < 1:
         raise HTTPException(422, "days must be >= 1")
     with db() as con:
-        exists = con.run("select 1 from kryex.profiles where user_id=:u", u=body.user_id)
-        if not exists:
-            raise HTTPException(404, "user not found")
+        _assert_user_in_org(con, body.user_id, _caller_org(con))
         if body.days:
             con.run("""insert into kryex.entitlements(user_id, tier, source, ends_at)
                        values (:u, :t, 'manual', now() + make_interval(days => :d))""",
@@ -1228,6 +1316,7 @@ def reset_today(body: UserIdBody):
     """Zero out today's global tier-quota counter — an immediate one-time
     unblock, independent of any per-model override below."""
     with db() as con:
+        _assert_user_in_org(con, body.user_id, _caller_org(con))
         con.run("""insert into kryex.quota_counters(user_id, day, tokens_used)
                    values (:u, current_date, 0)
                    on conflict (user_id, day) do update set tokens_used = 0""",
@@ -1239,9 +1328,7 @@ def reset_today(body: UserIdBody):
 @router.get("/users/{user_id}/quota", dependencies=[Depends(admin_auth)])
 def user_quota(user_id: str):
     with db() as con:
-        exists = con.run("select 1 from kryex.profiles where user_id=:u", u=user_id)
-        if not exists:
-            raise HTTPException(404, "user not found")
+        _assert_user_in_org(con, user_id, _caller_org(con))
         tier = current_tier(con, user_id)
         global_used = con.run(
             "select coalesce(tokens_used,0) from kryex.quota_counters "
@@ -1275,8 +1362,7 @@ def set_quota_override(body: QuotaOverrideBody):
     if body.reset_hours < 1:
         raise HTTPException(422, "reset_hours must be >= 1")
     with db() as con:
-        if not con.run("select 1 from kryex.profiles where user_id=:u", u=body.user_id):
-            raise HTTPException(404, "user not found")
+        _assert_user_in_org(con, body.user_id, _caller_org(con))
         if not con.run("select 1 from kryex.gateway_models where key=:k", k=body.model_key):
             raise HTTPException(404, f"Unknown model '{body.model_key}'")
         # Setting/extending a limit is meant to unblock the user right away —
@@ -1303,6 +1389,7 @@ def clear_quota_override(body: QuotaModelBody):
     """Remove the override entirely — the user reverts to the tier-based
     global daily quota for this model, same as before it was ever set."""
     with db() as con:
+        _assert_user_in_org(con, body.user_id, _caller_org(con))
         con.run("delete from kryex.user_model_quota where user_id=:u and model_key=:m",
                 u=body.user_id, m=body.model_key)
     return {"ok": True}
@@ -1312,6 +1399,7 @@ def clear_quota_override(body: QuotaModelBody):
 def reset_quota_override(body: QuotaModelBody):
     """Reset the usage window now without changing the configured limit/interval."""
     with db() as con:
+        _assert_user_in_org(con, body.user_id, _caller_org(con))
         n = con.run("""update kryex.user_model_quota
                           set tokens_used=0, window_start=now(), updated_at=now()
                         where user_id=:u and model_key=:m returning user_id""",
@@ -1325,15 +1413,16 @@ def reset_quota_override(body: QuotaModelBody):
 @router.get("/access-requests", dependencies=[Depends(admin_auth)])
 def access_requests(status: str = "pending"):
     with db() as con:
+        oid = _caller_org(con)
         rows = con.run(
-            """select r.id, r.user_id::text, p.email, r.model_key, m.display_name,
+            f"""select r.id, r.user_id::text, p.email, r.model_key, m.display_name,
                       r.status, r.created_at::text, r.resolved_at::text
                  from kryex.access_requests r
                  join kryex.profiles p on p.user_id = r.user_id
                  join kryex.gateway_models m on m.key = r.model_key
-                where r.status = :s
+                where r.status = :s and {_ORG_SCOPE}
                 order by r.created_at desc""",
-            s=status)
+            s=status, **_org_args(oid))
     return {"requests": [{
         "id": r[0], "user_id": r[1], "email": r[2], "model_key": r[3],
         "model_display_name": r[4], "status": r[5], "created_at": r[6],
@@ -1348,11 +1437,19 @@ class RequestIdBody(BaseModel):
 @router.post("/access-requests/dismiss", dependencies=[Depends(admin_auth)])
 def dismiss_access_request(body: RequestIdBody):
     with db() as con:
+        oid = _caller_org(con)
+        # Scoped via the requesting user's own org -- access_requests has no
+        # org_id column of its own, so the subquery is what keeps an admin
+        # from dismissing another tenant's pending request by id.
         n = con.run(
-            """update kryex.access_requests set status='dismissed', resolved_at=now(),
+            f"""update kryex.access_requests set status='dismissed', resolved_at=now(),
                  resolved_by='admin'
-               where id=:i and status='pending' returning id""",
-            i=body.id)
+               where id=:i and status='pending'
+                 and exists (select 1 from kryex.profiles p
+                              where p.user_id = kryex.access_requests.user_id
+                                and {_ORG_SCOPE})
+               returning id""",
+            i=body.id, **_org_args(oid))
     if not n:
         raise HTTPException(404, "No pending request with that id")
     return {"ok": True}
@@ -1361,10 +1458,15 @@ def dismiss_access_request(body: RequestIdBody):
 @router.get("/coupons", dependencies=[Depends(admin_auth)])
 def coupons():
     with db() as con:
-        rows = con.run("""select c.code, c.entitlement_template, c.minted_at::text,
+        oid = _caller_org(con)
+        # An unredeemed coupon belongs to nobody yet, so it stays visible;
+        # a REDEEMED one carries another person's email, which must not
+        # cross a tenant boundary -- hence the org-scoped join condition.
+        rows = con.run(f"""select c.code, c.entitlement_template, c.minted_at::text,
                                  p.email, c.redeemed_at::text
                             from kryex.coupons c
                             left join kryex.profiles p on p.user_id = c.redeemed_by
-                           order by c.minted_at desc""")
+                           where c.redeemed_by is null or {_ORG_SCOPE}
+                           order by c.minted_at desc""", **_org_args(oid))
     return {"coupons": [{"code": r[0], "template": r[1], "minted_at": r[2],
                          "redeemed_by": r[3], "redeemed_at": r[4]} for r in rows]}
