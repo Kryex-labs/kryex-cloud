@@ -375,6 +375,31 @@ def _issue_invite_link(email: str) -> tuple[str, str]:
     return body["id"], link
 
 
+def _issue_recovery_link(email: str) -> str:
+    """Same shape as _issue_invite_link, "recovery" type instead of
+    "invite" -- Supabase's generate_link handles both identically from
+    this code's point of view (synchronous action_link back, no
+    dependency on Supabase's own mail delivery, same known-unreliable
+    mailer every other invite/reset flow in this codebase already avoids).
+    Unlike invite, recovery requires the account to already exist, which
+    is exactly the case here -- this is only ever called for someone
+    already signed in via a real password (see request_password_reset)."""
+    r = requests.post(f"{SUPABASE_URL}/auth/v1/admin/generate_link",
+                      headers=_supabase_admin_headers(),
+                      json={"type": "recovery", "email": email,
+                            "redirect_to": f"{KRYEX_ADMIN_URL}/set-password"},
+                      timeout=10)
+    if r.status_code not in (200, 201):
+        raise HTTPException(502, f"Could not issue a reset link for {email}: {r.text[:200]}")
+    body = r.json()
+    if (body.get("email") or "").strip().lower() != email:
+        raise HTTPException(502, "Supabase's response did not match the requested email")
+    link = body.get("action_link") or ""
+    if not link:
+        raise HTTPException(502, "Supabase did not return a reset link")
+    return link
+
+
 INTERNAL_EMAIL_SECRET = os.environ.get("INTERNAL_EMAIL_SECRET", "")
 
 
@@ -598,6 +623,30 @@ def set_password(body: SetPasswordBody):
                      json={"password": body.password}, timeout=10)
     if r.status_code != 200:
         raise HTTPException(401, "Could not set password — the invite link may have expired")
+    return {"ok": True}
+
+
+@router.post("/password-reset/request")
+def request_password_reset(admin: dict = Depends(admin_auth)):
+    """Self-service password reset for the CALLER's own account only --
+    deliberately takes no email in the request body. Taking an arbitrary
+    email here would let anyone spam a reset link to any address; scoping
+    it to the caller's own already-authenticated identity means this can
+    only ever be used on yourself.
+
+    Lands on the exact same /set-password page the invite flow already
+    uses -- Supabase's "recovery" action_link and "invite" action_link are
+    both just a one-time authenticated token in the URL hash fragment;
+    /admin/set-password (above) never distinguished between them, so
+    nothing there needed to change.
+
+    Not usable via the legacy break-glass token -- there is no real
+    account behind it to reset a password for."""
+    email = (admin or {}).get("email")
+    if not email or (admin or {}).get("source") == "token":
+        raise HTTPException(400, "sign in with your own admin account to reset your password")
+    link = _issue_recovery_link(email)
+    _send_invite_email(email, link, "Kryex Admin", kind="password_reset")
     return {"ok": True}
 
 
