@@ -214,18 +214,27 @@ def _verify_admin_bearer(token: str, org_hint: str = "") -> dict:
                 where user_id = cast(:u as uuid) and status <> 'revoked'
                 order by created_at""",
             u=ident["user_id"])
-        if not rows:
-            from . import tenancy
-            invite = tenancy.pending_invite(con, ident["email"])
-            if invite and invite["role"] == "admin":
-                tenancy.join_org_as_admin(
-                    con, ident["user_id"], ident["email"],
-                    invite["org_id"], invite["invited_by"])
-                rows = con.run(
-                    """select org_id, status from kryex.admins
-                        where user_id = cast(:u as uuid) and status <> 'revoked'
-                        order by created_at""",
-                    u=ident["user_id"])
+        # Checked unconditionally, not just when `rows` is empty: an
+        # ALREADY-admin-somewhere-else account can genuinely be invited as
+        # a SECOND org's admin (see tenancy.join_org_as_admin's own
+        # docstring) -- the old `if not rows:` guard here meant that
+        # invite would sit in kryex.pending_org_invites forever, since an
+        # existing admin's login always found rows non-empty and never
+        # looked for it. The extra `not in by_org` check below stops this
+        # from re-running join_org_as_admin every single login once the
+        # invite has already been consumed.
+        by_org_ids = {str(r[0]) for r in rows}
+        from . import tenancy
+        invite = tenancy.pending_invite(con, ident["email"])
+        if invite and invite["role"] == "admin" and invite["org_id"] not in by_org_ids:
+            tenancy.join_org_as_admin(
+                con, ident["user_id"], ident["email"],
+                invite["org_id"], invite["invited_by"])
+            rows = con.run(
+                """select org_id, status from kryex.admins
+                    where user_id = cast(:u as uuid) and status <> 'revoked'
+                    order by created_at""",
+                u=ident["user_id"])
         if not rows:
             raise HTTPException(403, "This account is not a console admin")
 

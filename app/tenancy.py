@@ -128,7 +128,18 @@ def join_org_as_admin(con, user_id: str, email: str, org_id: str, added_by: str)
     kryex.admins keeps a real attribution instead of NULL (NULL there is
     reserved, by migration 010's own convention, for the very first admin
     of the very first org -- this is a real person inviting a real
-    person, not a bootstrap)."""
+    person, not a bootstrap).
+
+    Multi-org admins, real not hypothetical (see admin_api.py's
+    _verify_admin_bearer docstring): this account may ALREADY have a
+    kryex.profiles row -- their own engineer/license identity, scoped to
+    whatever org they signed up under first -- and now they're being made
+    admin of a SECOND, separate org. The profiles upsert below used to
+    unconditionally overwrite org_id on conflict, which would have
+    silently moved their engineer license to the new org as a side effect
+    of an admin invite that has nothing to do with it. It now only sets
+    org_id on a genuinely NEW profile row; an existing one keeps its own
+    org_id untouched -- only kryex.admins gains the new org membership."""
     con.run("begin")
     try:
         # When the invite was actually SENT -- not now, which is when it was
@@ -143,7 +154,7 @@ def join_org_as_admin(con, user_id: str, email: str, org_id: str, added_by: str)
             """insert into kryex.profiles (user_id, email, org_id)
                values (cast(:uid as uuid), :email, cast(:org as uuid))
                on conflict (user_id) do update
-                   set email = excluded.email, org_id = excluded.org_id""",
+                   set email = excluded.email""",
             uid=user_id, email=email, org=org_id)
         con.run(
             """insert into kryex.admins (user_id, org_id, email, added_by, status,

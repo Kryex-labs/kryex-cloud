@@ -15,7 +15,7 @@ import requests
 from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel
 
-from .admin_api import _issue_invite_link, _send_invite_email
+from .admin_api import _find_or_invite_supabase_user, _send_invite_email
 from .main import db, verify_supabase_bearer, SUPABASE_URL, ANON_KEY
 from . import policy, tenancy
 
@@ -141,15 +141,32 @@ def onboard_tenant(body: OnboardTenantBody, request_admin: dict = Depends(platfo
         raise HTTPException(400, "sign in with your own platform-admin account to onboard a tenant")
 
     with db() as con:
-        existing_profile = con.run(
-            "select 1 from kryex.profiles where lower(email) = :e", e=email)
-        if existing_profile:
-            raise HTTPException(409, "this email already has a Kryex account")
-
+        # Multi-org admins are real, not a hypothetical (see
+        # admin_api.py's _verify_admin_bearer docstring) -- a contractor
+        # working with two design partners, or the same person testing
+        # more than one tenant, is a normal case, not something to block.
+        # This USED to reject any email that already had a kryex.profiles
+        # row at all, which made it impossible to onboard someone as a
+        # second org's admin if they'd ever signed up anywhere before.
+        # Safe now that tenancy.join_org_as_admin no longer overwrites an
+        # existing profile's org_id as a side effect of a second admin
+        # invite -- only kryex.admins gains the new membership.
         org_id = tenancy.create_org(con, org_name)
 
-        _, invite_link = _issue_invite_link(email)
-        _send_invite_email(email, invite_link, "Kryex Labs", kind="tenant_admin")
+        # LIVE GAP closed: this used to always call _issue_invite_link
+        # directly, which generates a Supabase "invite" action_link --
+        # Supabase itself REJECTS that for an account that already fully
+        # exists and has a real password (confirmed live: 422
+        # "email_exists"), exactly the case a multi-org admin invite now
+        # legitimately hits. _find_or_invite_supabase_user already solves
+        # this correctly for admin_api.py's own invite_admin (same
+        # underlying problem, same fix, not duplicated): "linked" means a
+        # real usable account already exists -- no link to send, no email
+        # needed, they already know how to sign in. "invited" means a
+        # fresh link genuinely is needed, same as before.
+        _, method, invite_link = _find_or_invite_supabase_user(email)
+        if method == "invited":
+            _send_invite_email(email, invite_link, "Kryex Labs", kind="tenant_admin")
 
         con.run(
             """insert into kryex.pending_org_invites (email, org_id, invited_by, role)
@@ -159,6 +176,8 @@ def onboard_tenant(body: OnboardTenantBody, request_admin: dict = Depends(platfo
                        role = excluded.role, created_at = now()""",
             e=email, o=org_id, by=inviter_id)
         policy.audit_event(con, "admin", "platform", "tenant.onboarded",
-                           {"org_id": org_id, "org_name": org_name, "admin_email": email},
+                           {"org_id": org_id, "org_name": org_name,
+                            "admin_email": email, "method": method},
                            org_id=org_id)
-    return {"ok": True, "org_id": org_id, "org_name": org_name, "admin_email": email}
+    return {"ok": True, "org_id": org_id, "org_name": org_name,
+            "admin_email": email, "method": method}

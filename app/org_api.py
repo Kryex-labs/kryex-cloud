@@ -862,6 +862,18 @@ def invite_team_member(body: TeamInviteBody, admin: dict = Depends(admin_auth)):
 
     with db() as con:
         oid = _caller_org(con, admin)
+        # Deliberately still blocked, unlike platform_api.onboard_tenant's
+        # equivalent check (relaxed this session): kryex.profiles.org_id is
+        # what the DESKTOP APP's license issuance reads to decide which
+        # org governs an engineer's agent -- a single column, not a
+        # membership table. An admin can genuinely belong to more than one
+        # org today (kryex.admins was designed for that from the start,
+        # migration 010), but an ENGINEER cannot yet: there is no org
+        # picker in kryex-desktop, and no membership model underneath one.
+        # Relaxing this here would silently let a second org's invite
+        # reassign someone's existing engineer license out from under
+        # them. Revisit together if/when engineer-side multi-org membership
+        # is actually built.
         existing_profile = con.run(
             "select org_id from kryex.profiles where lower(email) = :e", e=email)
         if existing_profile:
