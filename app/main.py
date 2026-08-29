@@ -181,17 +181,23 @@ def verify_supabase_user(authorization: str = Header(...)) -> dict:
     path in admin_api.py calls verify_supabase_bearer directly instead,
     precisely to avoid this side effect for admin-only accounts.
 
-    Invite-only signup. A genuinely first-ever signup (no existing profiles
-    row) is only ever let in because SOMEONE already vouched for them --
-    either a platform admin onboarding a new tenant (role='admin': becomes
-    that org's admin #0) or an existing org admin inviting a teammate
-    (role='member': joins that org as an engineer). A signup with no
-    pending invite of any kind is rejected outright, not given a free org
-    of its own -- self-serve org-per-signup (app/tenancy.py's
-    create_org_and_admin) is built and correct but deliberately not wired
-    in here; see migration 013's docstring for why this changed. An
-    existing profile is untouched here beyond the email refresh, exactly as
-    before; org assignment only ever happens once, at first signup."""
+    Invite-gated for ORGANIZATIONS, not for individuals. A genuinely
+    first-ever signup (no existing profiles row) resolves in one of three
+    ways, checked in order:
+      1. A pending ADMIN invite (a platform admin onboarded them as a new
+         tenant's admin #0) -- joins that org as its admin.
+      2. A pending MEMBER invite (an existing org admin invited them as a
+         teammate) -- joins that org as an engineer.
+      3. Neither -- an individual developer who downloaded kryex-desktop
+         with no company/team behind them. Lands in policy.FREE_ORG, a
+         single admin-managed org (see FREE_ORG's own docstring), as an
+         ordinary engineer -- NOT rejected, and NOT given a brand-new org
+         of their own the way the old pre-invite-only default did. Every
+         real design-partner org stays exactly as invite-gated as before;
+         this fallback is only ever consulted when tenancy.pending_invite()
+         finds literally nothing.
+    An existing profile is untouched here beyond the email refresh, exactly
+    as before; org assignment only ever happens once, at first signup."""
     if not authorization.startswith("Bearer "):
         raise HTTPException(401, "Bearer token required")
     ident = verify_supabase_bearer(authorization[7:])
@@ -201,12 +207,11 @@ def verify_supabase_user(authorization: str = Header(...)) -> dict:
             "select 1 from kryex.profiles where user_id = :uid", uid=user_id)
         if not existing:
             from . import tenancy
+            from . import policy as _policy
             invite = tenancy.pending_invite(con, email)
             if not invite:
-                raise HTTPException(
-                    403, "This email has not been invited to Kryex. Ask your "
-                         "organization's admin, or contact Kryex Labs.")
-            if invite["role"] == "admin":
+                tenancy.join_org(con, user_id, email, _policy.FREE_ORG)
+            elif invite["role"] == "admin":
                 tenancy.join_org_as_admin(
                     con, user_id, email, invite["org_id"], invite["invited_by"])
             else:

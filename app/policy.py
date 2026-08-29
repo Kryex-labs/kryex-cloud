@@ -25,6 +25,20 @@ import pg8000.native
 CAP = {"none": 0, "read": 1, "write": 2, "admin": 3}
 DEFAULT_ORG = "00000000-0000-0000-0000-000000000001"
 
+# Where a genuinely first-ever signup with NO pending invite lands, as an
+# ordinary engineer -- individual developers downloading kryex-desktop
+# from the website with no company/team behind them yet. Deliberately
+# NOT the same thing as the old (pre-invite-only) org-per-signup default:
+# that gave every uninvited signup its OWN brand-new org, uncontrolled and
+# unbounded. This is ONE admin-managed org (kryex.admins already has a
+# real person watching it), matching how a free tier is actually meant to
+# work -- self-serve access, but not self-serve TENANT CREATION. Every
+# invite-only org (a real design partner) is completely unaffected: this
+# constant is ONLY ever consulted as the last-resort fallback when
+# tenancy.pending_invite() finds nothing at all -- see app/main.py's
+# verify_supabase_user.
+FREE_ORG = "32b85f71-cf17-4cb1-b330-fb587d37839a"   # "kryex-free-users"
+
 def pg_connect(creds: dict, timeout=10):
     """Open a connection to a REGISTERED (customer) database using the
     registry credentials — used by the connection test and the tool proxy.
