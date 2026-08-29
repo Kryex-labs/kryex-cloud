@@ -10,6 +10,7 @@ Per request: verify license → resolve model + access → daily-quota check →
 proxy (pure passthrough for OpenAI-compatible upstreams; live translation for
 Anthropic-style upstreams) → record usage + bump quota counter.
 """
+import base64
 import json
 import time
 from datetime import date, datetime, timedelta, timezone
@@ -216,6 +217,9 @@ async def chat_completions(request: Request, user: dict = Depends(license_user))
     if kind == "anthropic":
         return _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
                                 user_id, model_key, t0, quota_info)
+    if kind == "gemini":
+        return _proxy_gemini(body, base_url, upstream_model, api_key,
+                             user_id, model_key, t0, quota_info)
     return _proxy_openai(body, base_url, upstream_model, api_key,
                          user_id, model_key, t0, quota_info)
 
@@ -545,6 +549,268 @@ def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
                     if sr:
                         stop_reason = sr
             yield chunk({}, finish=_FINISH_MAP.get(stop_reason, "stop"))
+            if quota_info:
+                yield ("data: " + json.dumps({"kryex_quota": quota_info}) + "\n\n").encode()
+            yield b"data: [DONE]\n\n"
+        finally:
+            _record(user_id, model_key, tin, tout, t0)
+    return StreamingResponse(pump(), media_type="text/event-stream")
+
+
+# ── OpenAI <-> Gemini native translation ─────────────────────────────────────
+# Kryex-managed Gemini models used to be dispatched through Google's own
+# OpenAI-compatibility endpoint (kind="openai", base_url ending in
+# /v1beta/openai) — pure passthrough, same as any other OpenAI-shaped
+# upstream. That silently breaks multi-turn tool calling: Gemini 2.5+/3.x
+# requires a Google-only `thoughtSignature` on every functionCall part to be
+# echoed back on the FOLLOWING turn, and Google's compat layer drops that
+# field entirely, producing "Function call is missing a thought_signature in
+# functionCall parts." on the 2nd call of any tool-using conversation.
+# Confirmed live: the desktop app's own native-Gemini path (used only when a
+# user supplies their OWN Gemini API key) already re-attaches thoughtSignature
+# by hand — see _call_gemini_native / _claude_messages_to_gemini_contents in
+# kryex-desktop's code_agent.py — proving the fix is real and necessary, not
+# speculative. This proxy gives Kryex-managed Gemini models the same
+# correctness by talking to Gemini's NATIVE generateContent API directly.
+#
+# This gateway is stateless between HTTP requests (confirmed: no
+# session/conversation state stored server-side) so thoughtSignature can't be
+# cached here — instead it's smuggled through the OpenAI tool_call `id`
+# field, which the wire protocol treats as a fully opaque string the client
+# must only echo back verbatim. Encoded on the way out, decoded on the way
+# back in on the next request. See _gemini_encode_call_id / _decode.
+def _clean_schema_gemini(schema):
+    """Gemini's function-parameter schema is stricter than OpenAI/JSON-Schema
+    — it rejects additionalProperties/$schema/default/examples keys outright.
+    Mirrors code_agent.py's _tool_defs_gemini._clean_schema exactly."""
+    if isinstance(schema, dict):
+        return {k: _clean_schema_gemini(v) for k, v in schema.items()
+                if k not in ("additionalProperties", "$schema", "default", "examples")}
+    if isinstance(schema, list):
+        return [_clean_schema_gemini(v) for v in schema]
+    return schema
+
+
+def _openai_tools_to_gemini(tools):
+    out = []
+    for t in tools or []:
+        fn = t.get("function") or t
+        out.append({
+            "name": fn.get("name"),
+            "description": fn.get("description") or "",
+            "parameters": _clean_schema_gemini(fn.get("parameters") or {"type": "object", "properties": {}}),
+        })
+    return out
+
+
+_GEMINI_ID_SEP = "__ts_"
+
+def _gemini_encode_call_id(raw_id, signature):
+    if not signature:
+        return raw_id
+    enc = base64.urlsafe_b64encode(str(signature).encode()).decode().rstrip("=")
+    return f"{raw_id}{_GEMINI_ID_SEP}{enc}"
+
+
+def _gemini_decode_call_id(call_id):
+    if not call_id or _GEMINI_ID_SEP not in call_id:
+        return call_id, None
+    raw_id, enc = call_id.split(_GEMINI_ID_SEP, 1)
+    try:
+        sig = base64.urlsafe_b64decode(enc + "=" * (-len(enc) % 4)).decode()
+    except Exception:
+        sig = None
+    return raw_id, sig
+
+
+def _openai_messages_to_gemini(messages):
+    """Translate OpenAI-format messages (system/user/assistant, assistant
+    .tool_calls, tool.tool_call_id) into Gemini's native `contents` list
+    (role user/model, functionCall/functionResponse parts). thoughtSignature
+    is recovered from the tool_call id (see module docstring above) and
+    re-attached to the functionCall part exactly as Gemini requires."""
+    contents, system_parts = [], []
+    id_to_name = {}
+    for m in messages or []:
+        role = m.get("role")
+        content = m.get("content")
+        if role == "system":
+            system_parts.append(content if isinstance(content, str) else json.dumps(content))
+            continue
+        if role == "tool":
+            call_id = m.get("tool_call_id") or ""
+            name = id_to_name.get(call_id, "")
+            resp = content if isinstance(content, dict) else {"result": content}
+            part = {"functionResponse": {"name": name, "response": resp}}
+            if contents and contents[-1]["role"] == "user" and contents[-1].get("_tool_turn"):
+                contents[-1]["parts"].append(part)
+            else:
+                contents.append({"role": "user", "parts": [part], "_tool_turn": True})
+            continue
+        if role == "assistant":
+            parts = []
+            if content:
+                parts.append({"text": content if isinstance(content, str) else json.dumps(content)})
+            for tc in m.get("tool_calls") or []:
+                fn = tc.get("function") or {}
+                try:
+                    args = json.loads(fn.get("arguments") or "{}")
+                except Exception:
+                    args = {}
+                _, sig = _gemini_decode_call_id(tc.get("id") or "")
+                id_to_name[tc.get("id") or ""] = fn.get("name") or ""
+                part = {"functionCall": {"name": fn.get("name") or "", "args": args}}
+                if sig:
+                    part["thoughtSignature"] = sig
+                parts.append(part)
+            contents.append({"role": "model", "parts": parts or [{"text": ""}]})
+            continue
+        text = content if isinstance(content, str) else json.dumps(content)
+        contents.append({"role": "user", "parts": [{"text": text}]})
+    for c in contents:
+        c.pop("_tool_turn", None)
+    return contents, system_parts
+
+
+def _gemini_native_base(base_url):
+    # Tolerate a base_url still pointed at Google's OpenAI-compat suffix
+    # (e.g. leftover from before this proxy existed, or a future admin typo)
+    # — never let a stale DB value silently break a model that used to work.
+    base = (base_url or "https://generativelanguage.googleapis.com").rstrip("/")
+    for suf in ("/v1beta/openai", "/openai", "/v1beta"):
+        if base.endswith(suf):
+            return base[: -len(suf)]
+    return base
+
+
+def _proxy_gemini(body, base_url, upstream_model, api_key, user_id, model_key, t0,
+                  quota_info=None):
+    contents, system_parts = _openai_messages_to_gemini(body.get("messages"))
+    up = {"contents": contents}
+    if system_parts:
+        up["systemInstruction"] = {"parts": [{"text": "\n".join(system_parts)}]}
+    gen_cfg = {}
+    if body.get("max_tokens") is not None:
+        gen_cfg["maxOutputTokens"] = int(body["max_tokens"])
+    if body.get("temperature") is not None:
+        gen_cfg["temperature"] = body["temperature"]
+    if gen_cfg:
+        up["generationConfig"] = gen_cfg
+    if body.get("tools"):
+        up["tools"] = [{"functionDeclarations": _openai_tools_to_gemini(body["tools"])}]
+        choice = body.get("tool_choice")
+        if choice == "none":
+            up["toolConfig"] = {"functionCallingConfig": {"mode": "NONE"}}
+        elif choice == "required":
+            up["toolConfig"] = {"functionCallingConfig": {"mode": "ANY"}}
+        elif isinstance(choice, dict):
+            fn = (choice.get("function") or {}).get("name")
+            if fn:
+                up["toolConfig"] = {"functionCallingConfig": {"mode": "ANY", "allowedFunctionNames": [fn]}}
+
+    base = _gemini_native_base(base_url)
+    stream = bool(body.get("stream"))
+    if stream:
+        url = f"{base}/v1beta/models/{upstream_model}:streamGenerateContent?alt=sse&key={api_key}"
+    else:
+        url = f"{base}/v1beta/models/{upstream_model}:generateContent?key={api_key}"
+
+    try:
+        r = requests.post(url, headers={"Content-Type": "application/json"}, json=up,
+                          stream=stream, timeout=_UPSTREAM_TIMEOUT)
+    except requests.RequestException as e:
+        _record(user_id, model_key, 0, 0, t0, "upstream_error")
+        raise HTTPException(502, f"Upstream unreachable: {e.__class__.__name__}")
+    if r.status_code != 200:
+        _record(user_id, model_key, 0, 0, t0, "upstream_error")
+        raise HTTPException(502, f"Upstream error {r.status_code}: {r.text[:300]}")
+
+    created = int(datetime.now(timezone.utc).timestamp())
+    rid = f"chatcmpl-kryex-{created}"
+
+    if not stream:
+        data = r.json()
+        cand = (data.get("candidates") or [{}])[0]
+        parts = ((cand.get("content") or {}).get("parts")) or []
+        text = "".join(p.get("text", "") for p in parts if "text" in p)
+        tool_calls = []
+        for p in parts:
+            fc = p.get("functionCall")
+            if not fc:
+                continue
+            raw_id = f"call_{len(tool_calls)}_{int(time.time()*1000)}"
+            call_id = _gemini_encode_call_id(raw_id, p.get("thoughtSignature"))
+            tool_calls.append({
+                "id": call_id, "type": "function",
+                "function": {"name": fc.get("name") or "", "arguments": json.dumps(fc.get("args") or {})},
+            })
+        um = data.get("usageMetadata") or {}
+        tin, tout = int(um.get("promptTokenCount") or 0), int(um.get("candidatesTokenCount") or 0)
+        _record(user_id, model_key, tin, tout, t0)
+        message = {"role": "assistant", "content": text}
+        if tool_calls:
+            message["tool_calls"] = tool_calls
+        finish = "tool_calls" if tool_calls else \
+                 ("length" if cand.get("finishReason") == "MAX_TOKENS" else "stop")
+        out = {"id": rid, "object": "chat.completion", "created": created, "model": model_key,
+               "choices": [{"index": 0, "finish_reason": finish, "message": message}],
+               "usage": {"prompt_tokens": tin, "completion_tokens": tout, "total_tokens": tin + tout}}
+        if quota_info:
+            out["kryex_quota"] = quota_info
+        return out
+
+    def chunk(delta, finish=None):
+        return ("data: " + json.dumps(
+            {"id": rid, "object": "chat.completion.chunk", "created": created,
+             "model": model_key,
+             "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+        ) + "\n\n").encode()
+
+    def pump():
+        tin = tout = 0
+        tool_idx = 0
+        saw_tool_call = False
+        finish_reason_seen = None
+        try:
+            yield chunk({"role": "assistant"})
+            for line in r.iter_lines(decode_unicode=True):
+                if not line or not line.startswith("data:"):
+                    continue
+                raw = line[5:].strip()
+                if not raw or raw == "[DONE]":
+                    continue
+                try:
+                    ev = json.loads(raw)
+                except Exception:
+                    continue
+                cands = ev.get("candidates") or []
+                if cands:
+                    cand = cands[0]
+                    fr = cand.get("finishReason")
+                    if fr:
+                        finish_reason_seen = fr
+                    parts = ((cand.get("content") or {}).get("parts")) or []
+                    for p in parts:
+                        if p.get("text"):
+                            yield chunk({"content": p["text"]})
+                        fc = p.get("functionCall")
+                        if fc:
+                            saw_tool_call = True
+                            raw_id = f"call_{tool_idx}_{int(time.time()*1000)}"
+                            call_id = _gemini_encode_call_id(raw_id, p.get("thoughtSignature"))
+                            yield chunk({"tool_calls": [{
+                                "index": tool_idx, "id": call_id, "type": "function",
+                                "function": {"name": fc.get("name") or "",
+                                             "arguments": json.dumps(fc.get("args") or {})},
+                            }]})
+                            tool_idx += 1
+                um = ev.get("usageMetadata") or {}
+                if um:
+                    tin = int(um.get("promptTokenCount") or tin)
+                    tout = int(um.get("candidatesTokenCount") or tout)
+            finish = "tool_calls" if saw_tool_call else \
+                     ("length" if finish_reason_seen == "MAX_TOKENS" else "stop")
+            yield chunk({}, finish=finish)
             if quota_info:
                 yield ("data: " + json.dumps({"kryex_quota": quota_info}) + "\n\n").encode()
             yield b"data: [DONE]\n\n"
