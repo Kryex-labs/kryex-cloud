@@ -642,6 +642,8 @@ def org_tree(admin: dict = Depends(admin_auth)):
     (model count + per-connection capability)."""
     with db() as con:
         oid = _caller_org(con, admin)
+        org_row = con.run("select name from kryex.orgs where id = cast(:org as uuid)", org=oid)
+        org_name = org_row[0][0] if org_row else "Your organization"
         # LIVE GAP closed: scopes were pulled from a hardcoded DEFAULT_ORG
         # with no override even accepted -- now the caller's own org.
         scopes = con.run(
@@ -654,14 +656,26 @@ def org_tree(admin: dict = Depends(admin_auth)):
         # else in this codebase, treated as belonging to the shared
         # DEFAULT_ORG. Once every profile has a real org_id this OR clause
         # becomes a no-op.
+        # LIVE GAP closed: the displayed role ignored kryex.admins entirely
+        # and fell back to the literal string "developer" for anyone with
+        # no kryex.role_bindings row -- which is EVERYONE today, since
+        # nothing has ever written to that table (it's a designed-but-
+        # unused per-scope RBAC layer, a separate concept from console-
+        # admin status). A real console admin (e.g. a tenant's admin #0,
+        # created by app/tenancy.py's join_org_as_admin) was shown as a
+        # plain "Developer" with no way to tell them apart from anyone
+        # else. kryex.admins membership now takes priority when present.
         users = con.run(
             """select p.user_id, p.email, p.status, p.created_at,
-                      rb.scope_id, r.name
+                      rb.scope_id, r.name, a.status
                  from kryex.profiles p
                  left join kryex.role_bindings rb
                         on rb.principal_kind = 'user'
                        and rb.principal_id = p.user_id
                  left join kryex.roles r on r.id = rb.role_id
+                 left join kryex.admins a
+                        on a.user_id = p.user_id and a.org_id = cast(:org as uuid)
+                       and a.status <> 'revoked'
                 where p.org_id = cast(:org as uuid)
                    or (p.org_id is null and cast(:org as uuid) = cast(:default as uuid))
                 order by p.email""",
@@ -684,13 +698,14 @@ def org_tree(admin: dict = Depends(admin_auth)):
         tg.setdefault(str(uid), []).append(
             {"connection": cname, "capability": cap, "approve_first": appr})
     return {
+        "org_name": org_name,
         "scopes": [{"id": str(s[0]),
                     "parent_id": str(s[1]) if s[1] else None,
                     "kind": s[2], "name": s[3]} for s in scopes],
         "users": [{"user_id": str(u[0]), "email": u[1], "status": u[2],
                    "created_at": str(u[3]),
                    "scope_id": str(u[4]) if u[4] else None,
-                   "role": u[5] or "developer",
+                   "role": "admin" if u[6] else (u[5] or "developer"),
                    "models": model_counts.get(str(u[0]), 0) + open_models,
                    "tools": tg.get(str(u[0]), [])} for u in users],
     }
