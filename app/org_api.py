@@ -680,6 +680,26 @@ def org_tree(admin: dict = Depends(admin_auth)):
                    or (p.org_id is null and cast(:org as uuid) = cast(:default as uuid))
                 order by p.email""",
             org=oid, default=DEFAULT_ORG)
+        # LIVE GAP closed: multi-org admins are real (kryex.admins has
+        # allowed one person to administer more than one org since
+        # migration 010, and this session added the picker to actually
+        # use it) -- but this org's chart is built entirely from
+        # kryex.profiles, which represents ENGINEER placement, not admin
+        # membership. An admin whose own engineer profile lives in a
+        # DIFFERENT org (the common shape: they signed up once, somewhere,
+        # then were later made admin of a second org they have no
+        # engineer profile in) was a real, active admin who simply never
+        # appeared on their own org's chart -- access worked correctly,
+        # the chart just lied about who was there. Any admin of this org
+        # not already covered by the profiles query above is added here,
+        # at the scope root, with no scope_id (no team placement makes
+        # sense for someone with no engineer profile in this org at all).
+        covered = {str(u[0]) for u in users}
+        admin_only = con.run(
+            """select user_id, email, status, created_at from kryex.admins
+                where org_id = cast(:org as uuid) and status <> 'revoked'""",
+            org=oid)
+        extra_admins = [a for a in admin_only if str(a[0]) not in covered]
         model_counts = dict(
             (str(r[0]), r[1]) for r in con.run(
                 """select user_id, count(*) from kryex.user_model_access
@@ -707,7 +727,11 @@ def org_tree(admin: dict = Depends(admin_auth)):
                    "scope_id": str(u[4]) if u[4] else None,
                    "role": "admin" if u[6] else (u[5] or "developer"),
                    "models": model_counts.get(str(u[0]), 0) + open_models,
-                   "tools": tg.get(str(u[0]), [])} for u in users],
+                   "tools": tg.get(str(u[0]), [])} for u in users] + [
+                  {"user_id": str(a[0]), "email": a[1], "status": a[2],
+                   "created_at": str(a[3]), "scope_id": None, "role": "admin",
+                   "models": model_counts.get(str(a[0]), 0) + open_models,
+                   "tools": tg.get(str(a[0]), [])} for a in extra_admins],
     }
 
 
