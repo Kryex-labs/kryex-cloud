@@ -157,12 +157,39 @@ def _assert_user_in_org(con, user_id: str, oid: str) -> None:
         raise HTTPException(404, "user not found")
 
 
-def _verify_admin_bearer(token: str) -> dict:
+def _verify_admin_bearer(token: str, org_hint: str = "") -> dict:
     """The Bearer-token half of admin_auth: verify against Supabase (no
     profiles side effect), then require a live kryex.admins row for THIS
-    person in THIS deployment's org. A valid Supabase session alone is not
-    enough — plenty of real Supabase accounts (every engineer) are not
-    console admins.
+    person -- in ONE OF the orgs they actually administer. A valid
+    Supabase session alone is not enough — plenty of real Supabase
+    accounts (every engineer) are not console admins.
+
+    Multi-org admins, real not hypothetical: migration 010's own design
+    note says a person administering more than one org (an MSP, an agency,
+    a contractor working with two design partners) is real and meant to be
+    cheap to support -- (user_id, org_id) is the uniqueness key on
+    kryex.admins, not user_id alone. What was never actually built is any
+    way to ACT AS a specific one of those orgs: this used to silently pick
+    whichever org row was earliest (`order by created_at limit 1`), with
+    no way for such a person to ever reach their other org through this
+    console at all.
+
+    `org_hint`, when given, is the caller's OWN prior choice (persisted
+    client-side after login, resent on every request -- see
+    admin_auth/get_current_admin_email's callers) -- it is NEVER trusted
+    on its own; it only selects among rows this SAME Supabase-verified
+    identity already owns in kryex.admins, looked up fresh right here. A
+    hint that doesn't match any of this person's own orgs is rejected
+    outright (403), not silently substituted -- that shape (a value that
+    doesn't apply to you) is exactly what a probing attempt would look
+    like, and the honest response is to refuse it, not guess.
+
+    No hint, exactly one org: unchanged, silent, zero-friction -- true for
+    every admin as of today. No hint, more than one org: still resolves
+    (the earliest, as before) rather than hard-failing, so an
+    already-authenticated multi-org admin who hasn't picked yet keeps
+    working; the LOGIN response is what actually offers the choice (see
+    admin_session below) -- this fallback is a safety net, not the UX.
 
     LIVE INCIDENT, not a hypothetical -- read before touching this again.
     The platform-admin tenant-onboarding flow (app/platform_api.py's
@@ -185,7 +212,7 @@ def _verify_admin_bearer(token: str) -> dict:
         rows = con.run(
             """select org_id, status from kryex.admins
                 where user_id = cast(:u as uuid) and status <> 'revoked'
-                order by created_at limit 1""",
+                order by created_at""",
             u=ident["user_id"])
         if not rows:
             from . import tenancy
@@ -197,11 +224,19 @@ def _verify_admin_bearer(token: str) -> dict:
                 rows = con.run(
                     """select org_id, status from kryex.admins
                         where user_id = cast(:u as uuid) and status <> 'revoked'
-                        order by created_at limit 1""",
+                        order by created_at""",
                     u=ident["user_id"])
         if not rows:
             raise HTTPException(403, "This account is not a console admin")
-        org_id, status = str(rows[0][0]), rows[0][1]
+
+        by_org = {str(r[0]): r[1] for r in rows}
+        if org_hint:
+            if org_hint not in by_org:
+                raise HTTPException(403, "You are not an admin of that organization")
+            org_id = org_hint
+        else:
+            org_id = str(rows[0][0])   # earliest -- the pre-multi-org default, unchanged
+        status = by_org[org_id]
         if status == "invited":
             # First successful real login proves the invite was accepted --
             # this is the only place status transitions to 'active', so an
@@ -209,15 +244,20 @@ def _verify_admin_bearer(token: str) -> dict:
             con.run("""update kryex.admins set status = 'active'
                         where user_id = cast(:u as uuid) and org_id = cast(:o as uuid)""",
                    u=ident["user_id"], o=org_id)
+        org_names = con.run(
+            """select id, name from kryex.orgs where id = any(cast(:ids as uuid[]))""",
+            ids=list(by_org.keys())) if len(by_org) > 1 else []
     return {"email": ident["email"], "user_id": ident["user_id"],
-            "org_id": org_id, "source": "sso_or_password"}
+            "org_id": org_id, "source": "sso_or_password",
+            "available_orgs": [{"org_id": str(r[0]), "org_name": r[1]} for r in org_names]}
 
 
-def admin_auth(x_admin_token: str = Header(None), authorization: str = Header(None)) -> dict:
+def admin_auth(x_admin_token: str = Header(None), authorization: str = Header(None),
+               x_admin_org: str = Header(None)) -> dict:
     if x_admin_token and ADMIN_TOKEN and x_admin_token == ADMIN_TOKEN:
         identity = {"email": "admin", "user_id": None, "org_id": None, "source": "token"}
     elif authorization and authorization.startswith("Bearer "):
-        identity = _verify_admin_bearer(authorization[7:])
+        identity = _verify_admin_bearer(authorization[7:], org_hint=x_admin_org or "")
     else:
         raise HTTPException(401, "Bad admin credentials")
     return identity
@@ -577,11 +617,20 @@ def admin_session(body: AdminSessionBody):
     # This also validates kryex.admins membership and flips invited->active
     # -- reusing _verify_admin_bearer means that logic lives in exactly one
     # place, not duplicated between login and every subsequent request.
+    #
+    # available_orgs is populated ONLY from here on: the password has
+    # already been verified by Supabase two lines up, so revealing which
+    # orgs this account administers is happening strictly AFTER real
+    # authentication succeeded -- never before, never from an unauthenticated
+    # probe. When it's empty (everyone today) or has exactly one entry, the
+    # frontend proceeds straight through exactly as before; a multi-org
+    # admin's login page shows a picker built from this list.
     identity = _verify_admin_bearer(tok["access_token"])
     return {"ok": True, "access_token": tok["access_token"],
             "refresh_token": tok.get("refresh_token", ""),
             "expires_in": tok.get("expires_in", 3600),
-            "email": identity["email"], "org_id": identity["org_id"]}
+            "email": identity["email"], "org_id": identity["org_id"],
+            "available_orgs": identity.get("available_orgs") or []}
 
 
 class AdminRefreshBody(BaseModel):
@@ -636,7 +685,8 @@ def whoami(admin: dict = Depends(admin_auth)):
     return {"email": (admin or {}).get("email") or "admin", "org_id": oid,
             "org_name": row[0][0] if row else "Your organization",
             "members": members, "connections": conns,
-            "is_new": members <= 1 and conns == 0}
+            "is_new": members <= 1 and conns == 0,
+            "available_orgs": (admin or {}).get("available_orgs") or []}
 
 
 @router.get("/users")
