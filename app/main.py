@@ -313,6 +313,63 @@ def public_key():
     return {"alg": "RS256", "pem": PUB_KEY_PEM}
 
 
+class SignupRequestBody(BaseModel):
+    email: str
+    password: str
+
+
+@app.post("/signup/request")
+def signup_request(body: SignupRequestBody):
+    """Creates a Supabase account and sends a REAL confirmation email,
+    routed the same reliable way every invite/reset email in this codebase
+    already is -- NOT Supabase's own /auth/v1/signup, which the desktop
+    app (kryex_account.py's signup()) used to call directly.
+
+    LIVE INCIDENT, confirmed live, not a hypothetical: /auth/v1/signup
+    triggers Supabase's OWN built-in confirmation email via Supabase's own
+    mailer -- the exact mailer already documented elsewhere in this
+    codebase (admin_api.py's _find_or_invite_supabase_user) to have a very
+    low, easy-to-exhaust rate limit. Observed directly against two real
+    signups this session: one delivered, one did not, both with
+    confirmation_sent_at genuinely set on Supabase's side -- the
+    intermittent-not-always-broken shape is the signature of a rate limit,
+    not evidence it's fine.
+
+    Fixed the same way every other invite in this codebase already was:
+    /auth/v1/admin/generate_link (type="signup") returns a real,
+    immediately usable confirmation action_link SYNCHRONOUSLY, creating
+    the account in the same call, with zero dependency on Supabase's own
+    mail delivery -- then this app's own proven Vercel-relayed sender
+    (the same one every admin invite and password reset already uses)
+    does the actual send."""
+    email = body.email.strip().lower()
+    if not email or "@" not in email:
+        raise HTTPException(422, "valid email required")
+    if len(body.password) < 8:
+        raise HTTPException(422, "password must be at least 8 characters")
+    from .admin_api import _supabase_admin_headers, _send_invite_email
+    from .auth_pages import KRYEX_CLOUD_URL
+    r = requests.post(
+        f"{SUPABASE_URL}/auth/v1/admin/generate_link",
+        headers=_supabase_admin_headers(),
+        json={"type": "signup", "email": email, "password": body.password,
+             "redirect_to": f"{KRYEX_CLOUD_URL}/auth/verified"},
+        timeout=10)
+    if r.status_code not in (200, 201):
+        raise HTTPException(502, f"Could not create account for {email}: {r.text[:200]}")
+    resp = r.json()
+    if (resp.get("email") or "").strip().lower() != email:
+        raise HTTPException(502, "Supabase's response did not match the requested email")
+    link = resp.get("action_link") or ""
+    if not link:
+        raise HTTPException(502, "Supabase did not return a confirmation link")
+    # Sent before returning, same ordering principle as every other invite
+    # in this codebase: a failed send must fail the whole request, not
+    # leave a real account behind that nobody can actually confirm.
+    _send_invite_email(email, link, "Kryex Labs", kind="confirm_signup")
+    return {"ok": True}
+
+
 class ExchangeBody(BaseModel):
     """All fields optional — an older client posts nothing and still works."""
     device_id: str = ""

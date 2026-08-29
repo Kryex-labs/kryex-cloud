@@ -42,7 +42,7 @@ from .main import SUPABASE_URL, ANON_KEY
 
 router = APIRouter()
 
-KRYEX_CLOUD_URL = os.environ.get("KRYEX_CLOUD_URL", "https://kryex-cloud-production.up.railway.app").rstrip("/")
+KRYEX_CLOUD_URL = os.environ.get("KRYEX_CLOUD_URL", "https://kryex-cloud-production-3f99.up.railway.app").rstrip("/")
 
 # provider -> Supabase OAuth provider name. Actually usable only once the
 # provider is configured in the Supabase dashboard (Auth -> Providers) with
