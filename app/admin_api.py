@@ -635,6 +635,17 @@ def admin_session(body: AdminSessionBody):
     # frontend proceeds straight through exactly as before; a multi-org
     # admin's login page shows a picker built from this list.
     identity = _verify_admin_bearer(tok["access_token"])
+    # Real sign-in, tracked here specifically -- not inside
+    # _verify_admin_bearer, which runs on EVERY authenticated request, not
+    # just a login. Updates every one of this account's active org
+    # memberships (not only the one org_id this response happens to
+    # resolve to) -- "last login" describes the ACCOUNT signing in, not one
+    # particular org, and a multi-org admin's picker choice comes after
+    # this point anyway.
+    with db() as con:
+        con.run("""update kryex.admins set last_login_at = now()
+                    where user_id = cast(:u as uuid) and status <> 'revoked'""",
+               u=identity["user_id"])
     return {"ok": True, "access_token": tok["access_token"],
             "refresh_token": tok.get("refresh_token", ""),
             "expires_in": tok.get("expires_in", 3600),
@@ -696,6 +707,48 @@ def whoami(admin: dict = Depends(admin_auth)):
             "members": members, "connections": conns,
             "is_new": members <= 1 and conns == 0,
             "available_orgs": (admin or {}).get("available_orgs") or []}
+
+
+@router.get("/account")
+def account(admin: dict = Depends(admin_auth)):
+    """The Account page's own data -- who THIS PERSON is, distinct from
+    whoami's 'which tenant is the console showing' (dashboard-focused).
+    Not gated by _caller_org -- this is about the account itself, not one
+    org's data, so it reports on ALL of this admin's active memberships,
+    not just whichever org the X-Admin-Org header currently points at.
+
+    Legacy break-glass token has no real identity behind it (see
+    admin_auth's own docstring) -- returns the minimum honest shape rather
+    than fabricating account data for a shared secret."""
+    email = (admin or {}).get("email") or "admin"
+    user_id = (admin or {}).get("user_id")
+    if not user_id:
+        return {"email": email, "user_id": None, "source": "token",
+                "orgs": [], "last_login_at": None, "created_at": None,
+                "is_platform_admin": False}
+    with db() as con:
+        rows = con.run(
+            """select a.org_id, o.name, a.status, a.created_at, a.last_login_at
+                 from kryex.admins a join kryex.orgs o on o.id = a.org_id
+                where a.user_id = cast(:u as uuid) and a.status <> 'revoked'
+                order by a.created_at""",
+            u=user_id)
+        is_platform_admin = bool(con.run(
+            """select 1 from kryex.platform_admins
+                where user_id = cast(:u as uuid) and status <> 'revoked'""",
+            u=user_id))
+    orgs = [{"org_id": str(r[0]), "org_name": r[1], "status": r[2],
+             "created_at": str(r[3])} for r in rows]
+    # "Last login" for the ACCOUNT, not any one org -- every row was
+    # stamped together by the same admin_session call (see there), so the
+    # latest across all of them is the same moment either way; max() just
+    # avoids assuming rows[0] is the newest.
+    last_logins = [r[4] for r in rows if r[4] is not None]
+    return {"email": email, "user_id": user_id, "source": admin.get("source"),
+            "orgs": orgs,
+            "last_login_at": str(max(last_logins)) if last_logins else None,
+            "created_at": min((o["created_at"] for o in orgs), default=None),
+            "is_platform_admin": is_platform_admin}
 
 
 @router.get("/users")
