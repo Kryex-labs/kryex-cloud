@@ -657,7 +657,14 @@ def _openai_messages_to_gemini(messages):
                     args = json.loads(fn.get("arguments") or "{}")
                 except Exception:
                     args = {}
-                _, sig = _gemini_decode_call_id(tc.get("id") or "")
+                # Prefer the client's own extra_content.google.thought_signature
+                # (the shape the desktop app's OpenAI-compat client already
+                # captures and re-attaches) — fall back to decoding it out of
+                # the tool_call id, in case some other client only echoes the
+                # id verbatim without preserving extra_content.
+                sig = ((tc.get("extra_content") or {}).get("google") or {}).get("thought_signature")
+                if not sig:
+                    _, sig = _gemini_decode_call_id(tc.get("id") or "")
                 id_to_name[tc.get("id") or ""] = fn.get("name") or ""
                 part = {"functionCall": {"name": fn.get("name") or "", "args": args}}
                 if sig:
@@ -739,11 +746,20 @@ def _proxy_gemini(body, base_url, upstream_model, api_key, user_id, model_key, t
             if not fc:
                 continue
             raw_id = f"call_{len(tool_calls)}_{int(time.time()*1000)}"
-            call_id = _gemini_encode_call_id(raw_id, p.get("thoughtSignature"))
-            tool_calls.append({
+            sig = p.get("thoughtSignature")
+            call_id = _gemini_encode_call_id(raw_id, sig)
+            entry = {
                 "id": call_id, "type": "function",
                 "function": {"name": fc.get("name") or "", "arguments": json.dumps(fc.get("args") or {})},
-            })
+            }
+            if sig:
+                # The desktop client's OpenAI-compat parser already looks for
+                # thoughtSignature at exactly this path (litellm's own
+                # convention) — matching it here, not just the id-encoded
+                # fallback, is what actually lets the client's existing
+                # capture/re-attach code do its job.
+                entry["extra_content"] = {"google": {"thought_signature": sig}}
+            tool_calls.append(entry)
         um = data.get("usageMetadata") or {}
         tin, tout = int(um.get("promptTokenCount") or 0), int(um.get("candidatesTokenCount") or 0)
         _record(user_id, model_key, tin, tout, t0)
@@ -796,13 +812,17 @@ def _proxy_gemini(body, base_url, upstream_model, api_key, user_id, model_key, t
                         fc = p.get("functionCall")
                         if fc:
                             saw_tool_call = True
+                            sig = p.get("thoughtSignature")
                             raw_id = f"call_{tool_idx}_{int(time.time()*1000)}"
-                            call_id = _gemini_encode_call_id(raw_id, p.get("thoughtSignature"))
-                            yield chunk({"tool_calls": [{
+                            call_id = _gemini_encode_call_id(raw_id, sig)
+                            tc_delta = {
                                 "index": tool_idx, "id": call_id, "type": "function",
                                 "function": {"name": fc.get("name") or "",
                                              "arguments": json.dumps(fc.get("args") or {})},
-                            }]})
+                            }
+                            if sig:
+                                tc_delta["extra_content"] = {"google": {"thought_signature": sig}}
+                            yield chunk({"tool_calls": [tc_delta]})
                             tool_idx += 1
                 um = ev.get("usageMetadata") or {}
                 if um:
