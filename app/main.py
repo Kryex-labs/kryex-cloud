@@ -13,6 +13,7 @@ Kryex's own RS256 license with tier/quota claims. Licensing is the product;
 identity is plumbing.
 """
 import os
+import time
 import uuid
 import queue
 import secrets
@@ -323,12 +324,38 @@ class SignupRequestBody(BaseModel):
     password: str
 
 
+# ── Signup OTP cache ─────────────────────────────────────────────────────────
+# email -> {"otp": "12345678", "created": ts}. Needed because Supabase's admin
+# generate_link (below) can only be called ONCE per unconfirmed signup --
+# confirmed live: a second call for the same still-unconfirmed email returns
+# 422, and Supabase's own /auth/v1/resend doesn't hand the code back to us
+# (it would send it through Supabase's own mailer, the exact unreliable path
+# this whole flow exists to avoid). So a "resend" is really "re-send the SAME
+# code we already generated" -- this cache is what makes that possible
+# without a second, rejected, generate_link call.
+#
+# In-memory, single-instance -- same known, documented limitation as
+# auth_pages.py's _oauth_store (a future multi-instance deploy needs Redis
+# here too). TTL kept comfortably under Supabase's own default email-OTP
+# expiry (1h) so this cache never claims a code is valid that Supabase would
+# already have expired.
+_pending_signup_otp: dict[str, dict] = {}
+_SIGNUP_OTP_TTL = 55 * 60
+
+
+def _gc_signup_otp() -> None:
+    now = time.time()
+    dead = [k for k, v in _pending_signup_otp.items() if now - v.get("created", 0) > _SIGNUP_OTP_TTL]
+    for k in dead:
+        _pending_signup_otp.pop(k, None)
+
+
 @app.post("/signup/request")
 def signup_request(body: SignupRequestBody):
-    """Creates a Supabase account and sends a REAL confirmation email,
-    routed the same reliable way every invite/reset email in this codebase
-    already is -- NOT Supabase's own /auth/v1/signup, which the desktop
-    app (kryex_account.py's signup()) used to call directly.
+    """Creates a Supabase account and emails a verification CODE (not a
+    clickable link) -- routed the same reliable way every invite/reset email
+    in this codebase already is, NOT Supabase's own /auth/v1/signup, which
+    the desktop app (kryex_account.py's signup()) used to call directly.
 
     LIVE INCIDENT, confirmed live, not a hypothetical: /auth/v1/signup
     triggers Supabase's OWN built-in confirmation email via Supabase's own
@@ -340,38 +367,68 @@ def signup_request(body: SignupRequestBody):
     intermittent-not-always-broken shape is the signature of a rate limit,
     not evidence it's fine.
 
-    Fixed the same way every other invite in this codebase already was:
-    /auth/v1/admin/generate_link (type="signup") returns a real,
-    immediately usable confirmation action_link SYNCHRONOUSLY, creating
-    the account in the same call, with zero dependency on Supabase's own
-    mail delivery -- then this app's own proven Vercel-relayed sender
+    Why a CODE, not the confirmation LINK this used to send: a real user
+    report, traced live -- they clicked the link, the page never visibly
+    finished redirecting so they closed the tab, then couldn't sign in
+    ("Invalid login credentials" -- Supabase's own generic message for BOTH
+    a wrong password and a not-yet-confirmed email, indistinguishable from
+    the error text alone). A 6-8 digit code typed straight into the desktop
+    app removes the browser hop entirely: no redirect to get wrong, no
+    Supabase dashboard allowlist to misconfigure, no separate "now go sign
+    in" step -- verifying the code IS the sign-in (see /signup/verify-otp's
+    equivalent in kryex_account.py, which calls Supabase's own
+    /auth/v1/verify and gets a real session back directly).
+
+    /auth/v1/admin/generate_link (type="signup") is what makes this
+    possible without depending on Supabase's own mailer at all: it returns
+    the real `email_otp` for this signup SYNCHRONOUSLY, creating the
+    account in the same call -- this app's own proven Vercel-relayed sender
     (the same one every admin invite and password reset already uses)
-    does the actual send."""
+    emails just that code."""
     email = body.email.strip().lower()
     if not email or "@" not in email:
         raise HTTPException(422, "valid email required")
     if len(body.password) < 8:
         raise HTTPException(422, "password must be at least 8 characters")
     from .admin_api import _supabase_admin_headers, _send_invite_email
-    from .auth_pages import KRYEX_CLOUD_URL
     r = requests.post(
         f"{SUPABASE_URL}/auth/v1/admin/generate_link",
         headers=_supabase_admin_headers(),
-        json={"type": "signup", "email": email, "password": body.password,
-             "redirect_to": f"{KRYEX_CLOUD_URL}/auth/verified"},
+        json={"type": "signup", "email": email, "password": body.password},
         timeout=10)
     if r.status_code not in (200, 201):
         raise HTTPException(502, f"Could not create account for {email}: {r.text[:200]}")
     resp = r.json()
     if (resp.get("email") or "").strip().lower() != email:
         raise HTTPException(502, "Supabase's response did not match the requested email")
-    link = resp.get("action_link") or ""
-    if not link:
-        raise HTTPException(502, "Supabase did not return a confirmation link")
+    otp = resp.get("email_otp") or ""
+    if not otp:
+        raise HTTPException(502, "Supabase did not return a verification code")
+    _gc_signup_otp()
+    _pending_signup_otp[email] = {"otp": otp, "created": time.time()}
     # Sent before returning, same ordering principle as every other invite
     # in this codebase: a failed send must fail the whole request, not
     # leave a real account behind that nobody can actually confirm.
-    _send_invite_email(email, link, "Kryex Labs", kind="confirm_signup")
+    _send_invite_email(email, otp, "Kryex Labs", kind="confirm_signup_otp")
+    return {"ok": True}
+
+
+class ResendOtpBody(BaseModel):
+    email: str
+
+
+@app.post("/signup/resend-otp")
+def signup_resend_otp(body: ResendOtpBody):
+    """Re-sends the SAME code from the cache above -- deliberately not a
+    fresh generate_link call (see _pending_signup_otp's docstring for why
+    that's rejected outright by Supabase for a still-unconfirmed user)."""
+    email = body.email.strip().lower()
+    _gc_signup_otp()
+    entry = _pending_signup_otp.get(email)
+    if not entry:
+        raise HTTPException(404, "No pending signup for this email — please sign up again.")
+    from .admin_api import _send_invite_email
+    _send_invite_email(email, entry["otp"], "Kryex Labs", kind="confirm_signup_otp")
     return {"ok": True}
 
 
