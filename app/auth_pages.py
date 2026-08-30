@@ -25,21 +25,23 @@ Why these exist:
            few seconds; the moment tokens appear it collects them (deleted
            immediately after — single use) and proceeds exactly like the
            password flow (license exchange, model sync)
-  • `_oauth_store` is an in-memory dict — correct for a single pilot
-    instance; the TODO at the bottom is the multi-instance fix (Redis),
-    matching the existing note on quota_counters for the same reason.
+  • Pending sessions live in kryex.pending_auth_sessions (a real table, not
+    an in-memory dict — a Railway redeploy mid-flow used to wipe an
+    in-memory store out from under a real user; see _gc_oauth_store's
+    docstring). Also backs /auth/login (browser-based sign-in/register,
+    Cursor-style — see auth_login below), which reuses this SAME state ->
+    poll -> complete handoff for email+password/OTP, not just OAuth.
 """
 import html
 import json
 import os
 import secrets
-import time
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from pydantic import BaseModel
 
-from .main import SUPABASE_URL, ANON_KEY
+from .main import SUPABASE_URL, ANON_KEY, db
 
 router = APIRouter()
 
@@ -57,18 +59,31 @@ def _provider_enabled(key: str) -> bool:
     return os.environ.get(f"OAUTH_{key.upper()}_ENABLED", "false").lower() == "true"
 
 
-# state -> {"created": ts} while waiting for the browser, then
-# -> {"tokens": {...}, "created": ts} once /complete lands, until /poll
-# consumes it once. TTL keeps this from growing unbounded.
-_oauth_store: dict[str, dict] = {}
-_OAUTH_TTL = 600  # 10 minutes — plenty for a consent screen, small enough to bound memory
+# state -> row in kryex.pending_auth_sessions while waiting for the browser,
+# tokens populated once /complete lands, until /poll consumes it (deletes
+# the row) once. TTL keeps this from growing unbounded.
+#
+# LIVE BUG, confirmed live, not a hypothetical: this used to be an in-memory
+# dict with a 600s (10 min) TTL sized only for a quick OAuth consent click.
+# Once /auth/login also started handling create-account-by-email (open the
+# page, wait for a real inbox to deliver a code, copy it, type it), a real
+# user got "Sign-in session expired" on /auth/oauth/complete even though
+# their OTP had verified successfully against Supabase seconds earlier —
+# two compounding causes: the 10-minute TTL was too short for real email
+# lag, AND every Railway redeploy (which happens on every push — including
+# the one that shipped this same flow) wipes an in-memory dict outright,
+# regardless of TTL, if it lands mid-flow. A real user hit exactly that.
+# Moved to this table specifically to kill the SECOND cause: a durable
+# store survives a redeploy that happens to land while someone is mid
+# sign-in. 30 minutes for the TTL comfortably covers real-world email lag
+# + a distracted user without the table growing unbounded (rows are
+# single-use and swept on every init/complete/poll call).
+_OAUTH_TTL = 30 * 60
 
 
 def _gc_oauth_store() -> None:
-    now = time.time()
-    dead = [k for k, v in _oauth_store.items() if now - v.get("created", 0) > _OAUTH_TTL]
-    for k in dead:
-        _oauth_store.pop(k, None)
+    with db() as con:
+        con.run("delete from kryex.pending_auth_sessions where created_at < now() - interval '30 minutes'")
 
 
 # Publicly hosted already (kryex-admin's own favicon/login-page asset) --
@@ -212,7 +227,9 @@ def _sso_buttons_html() -> str:
 
 @router.get("/auth/login", response_class=HTMLResponse)
 def auth_login(state: str = Query(default="")):
-    if not state or state not in _oauth_store:
+    with db() as con:
+        exists = con.run("select 1 from kryex.pending_auth_sessions where state = :s", s=state) if state else []
+    if not state or not exists:
         # A stale/missing state (e.g. this tab reopened long after the
         # desktop's poll gave up) is a dead end for the handoff back to the
         # app no matter what happens next — fail loudly here instead of
@@ -497,8 +514,12 @@ def oauth_init(body: OAuthInitBody):
     if not _provider_enabled(provider):
         raise HTTPException(409, f"{_PROVIDERS[provider]['label']} sign-in isn't enabled yet")
 
-    state = body.state if body.state and body.state in _oauth_store else secrets.token_urlsafe(24)
-    _oauth_store.setdefault(state, {"created": time.time()})
+    with db() as con:
+        existing = con.run("select 1 from kryex.pending_auth_sessions where state = :s",
+                           s=body.state) if body.state else []
+        state = body.state if existing else secrets.token_urlsafe(24)
+        if not existing:
+            con.run("insert into kryex.pending_auth_sessions(state) values (:s)", s=state)
     # Kryex's own `state` rides inside `redirect_to` as a query param —
     # Supabase preserves redirect_to verbatim, so it comes back on the
     # callback URL even though the session itself lands in the fragment.
@@ -519,7 +540,8 @@ def session_init():
     like it already does for Google/Microsoft today."""
     _gc_oauth_store()
     state = secrets.token_urlsafe(24)
-    _oauth_store[state] = {"created": time.time()}
+    with db() as con:
+        con.run("insert into kryex.pending_auth_sessions(state) values (:s)", s=state)
     return {"ok": True, "state": state}
 
 
@@ -568,14 +590,16 @@ async def oauth_complete(request: Request):
     _gc_oauth_store()
     body = await request.json()
     state = body.get("state", "")
-    entry = _oauth_store.get(state)
-    if not entry:
-        return {"ok": False, "error": "Sign-in session expired — try again"}
-    entry["tokens"] = {
+    tokens = {
         "access_token": body.get("access_token", ""),
         "refresh_token": body.get("refresh_token", ""),
         "expires_in": int(body.get("expires_in") or 3600),
     }
+    with db() as con:
+        row = con.run("update kryex.pending_auth_sessions set tokens = :t "
+                      "where state = :s returning state", t=json.dumps(tokens), s=state)
+    if not row:
+        return {"ok": False, "error": "Sign-in session expired — try again"}
     return {"ok": True}
 
 
@@ -583,7 +607,13 @@ async def oauth_complete(request: Request):
 def oauth_poll(state: str):
     """Single-use: the local extension backend calls this once to collect
     the session, then it's gone — nothing sensitive lingers server-side."""
-    entry = _oauth_store.pop(state, None)
-    if not entry or "tokens" not in entry:
-        return {"ok": False, "error": "Not ready yet"}
-    return {"ok": True, **entry["tokens"]}
+    with db() as con:
+        row = con.run("select tokens from kryex.pending_auth_sessions "
+                      "where state = :s and tokens is not null", s=state)
+        if not row:
+            return {"ok": False, "error": "Not ready yet"}
+        con.run("delete from kryex.pending_auth_sessions where state = :s", s=state)
+    tokens = row[0][0]
+    if isinstance(tokens, str):
+        tokens = json.loads(tokens)
+    return {"ok": True, **tokens}
