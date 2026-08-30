@@ -30,6 +30,7 @@ Why these exist:
     matching the existing note on quota_counters for the same reason.
 """
 import html
+import json
 import os
 import secrets
 import time
@@ -184,8 +185,307 @@ def auth_providers():
                           for k, v in _PROVIDERS.items()]}
 
 
+# ── Hosted login/register page ────────────────────────────────────────────────
+# The desktop app no longer collects email/password/OTP itself — it just
+# opens THIS page (after minting a `state` via /auth/session/init) and polls
+# /auth/oauth/poll, same as the OAuth flow already did. Cursor-style: sign-in
+# and account creation both happen entirely in the browser, one continuous
+# session, no cross-app redirect to misinterpret. Everything this page's JS
+# does was already exercised somewhere in this codebase before today —
+# /signup/request and /signup/resend-otp (main.py), Supabase's own
+# /auth/v1/token and /auth/v1/verify (previously called from the desktop,
+# now called directly from the browser instead — the anon key is meant to
+# ship in any client), and /auth/oauth/complete (already fully provider-
+# agnostic — it only ever stores {access_token, refresh_token} against a
+# state, with no idea or care where they came from).
+def _sso_buttons_html() -> str:
+    enabled = [(k, v) for k, v in _PROVIDERS.items() if _provider_enabled(k)]
+    if not enabled:
+        return ""
+    btns = "".join(
+        f'<button type="button" class="sso-btn" data-provider="{k}">'
+        f'{"G" if k == "google" else "M"} Continue with {html.escape(v["label"])}</button>'
+        for k, v in enabled
+    )
+    return f'<div class="sso-row">{btns}</div><div class="divider"><span>or</span></div>'
+
+
+@router.get("/auth/login", response_class=HTMLResponse)
+def auth_login(state: str = Query(default="")):
+    if not state or state not in _oauth_store:
+        # A stale/missing state (e.g. this tab reopened long after the
+        # desktop's poll gave up) is a dead end for the handoff back to the
+        # app no matter what happens next — fail loudly here instead of
+        # letting someone sign in with nowhere for the session to land.
+        return HTMLResponse(_page(
+            "Link expired",
+            f'<div class="status-icon err">{_CROSS_ICON}</div>'
+            f'<h1>This sign-in link expired</h1>'
+            f'<p>Go back to Kryex and click Sign in again to get a fresh one.</p>',
+            accent="#ff7b72"))
+
+    safe_state = html.escape(state)
+    return HTMLResponse(f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1.0">
+<title>Sign in — Kryex</title>
+<style>
+  * {{ box-sizing:border-box; margin:0; padding:0; }}
+  body {{
+    min-height:100vh; display:flex; align-items:center; justify-content:center;
+    background:radial-gradient(120% 90% at 50% -10%, #14141a 0%, #0A0A0C 55%);
+    font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Arial,sans-serif;
+    padding:24px; color:#F5F5F7;
+  }}
+  .card {{
+    width:100%; max-width:400px; background:#111114; border:1px solid rgba(255,255,255,0.08);
+    border-radius:18px; overflow:hidden; box-shadow:0 24px 70px rgba(0,0,0,0.55);
+  }}
+  .bar {{ height:3px; background:linear-gradient(90deg,#1A6FFF,#0A2460); }}
+  .body {{ padding:36px 34px 34px; }}
+  .logo {{
+    width:44px; height:44px; border-radius:12px; margin:0 auto 18px;
+    background:#1A1A20; display:flex; align-items:center; justify-content:center;
+    box-shadow:0 0 0 1px rgba(255,255,255,0.06);
+  }}
+  .logo img {{ width:26px; height:26px; object-fit:contain; }}
+  h1 {{ font-size:20px; font-weight:700; text-align:center; margin-bottom:6px; letter-spacing:-0.01em; }}
+  .sub {{ font-size:13px; color:#9A9AA5; text-align:center; margin-bottom:22px; }}
+  .tabs {{ display:flex; background:#1A1A20; border-radius:9px; padding:3px; margin-bottom:18px; }}
+  .tab {{ flex:1; height:32px; border:none; background:transparent; color:#9A9AA5;
+    font:600 13px/1 inherit; border-radius:7px; cursor:pointer; }}
+  .tab.active {{ background:#26262e; color:#F5F5F7; }}
+  .sso-row {{ display:flex; flex-direction:column; gap:8px; margin-bottom:16px; }}
+  .sso-btn {{
+    height:38px; border-radius:9px; border:1px solid rgba(255,255,255,0.1);
+    background:#17171b; color:#F5F5F7; font:600 13px/1 inherit; cursor:pointer;
+  }}
+  .sso-btn:hover {{ background:#1e1e24; }}
+  .divider {{ display:flex; align-items:center; gap:10px; margin:0 0 16px; }}
+  .divider::before, .divider::after {{ content:''; flex:1; height:1px; background:rgba(255,255,255,0.08); }}
+  .divider span {{ font-size:11px; color:#5A5A66; }}
+  label {{ display:block; font-size:12px; color:#9A9AA5; margin-bottom:6px; }}
+  .field {{ margin-bottom:14px; }}
+  input {{
+    width:100%; height:38px; padding:0 12px; border-radius:9px; border:none;
+    background:#1A1A20; color:#F5F5F7; font:400 14px/1 inherit;
+    box-shadow:inset 0 0 0 1px rgba(255,255,255,0.08);
+  }}
+  input:focus {{ outline:none; box-shadow:inset 0 0 0 1.5px #1A6FFF; }}
+  .primary {{
+    width:100%; height:40px; border:none; border-radius:9px; margin-top:4px;
+    background:#1A6FFF; color:#fff; font:600 14px/1 inherit; cursor:pointer;
+  }}
+  .primary:hover {{ background:#3A83FF; }}
+  .primary:disabled {{ opacity:0.5; cursor:default; }}
+  .linklike {{ background:none; border:none; color:#1A6FFF; font:600 12px/1 inherit;
+    cursor:pointer; padding:0; }}
+  .msg {{ font-size:12.5px; margin-top:12px; text-align:center; min-height:16px; }}
+  .msg.err {{ color:#ff7b72; }}
+  .msg.ok {{ color:#34C57F; }}
+  .otp-code {{ font-size:14px; letter-spacing:2px; text-align:center; }}
+  .back {{ display:block; margin:0 auto 14px; }}
+  .view {{ display:none; }}
+  .view.active {{ display:block; }}
+  .spinner {{
+    width:14px; height:14px; border-radius:50%; border:2px solid rgba(255,255,255,0.2);
+    border-top-color:#fff; animation:spin 0.8s linear infinite; display:inline-block; vertical-align:-2px;
+  }}
+  @keyframes spin {{ to {{ transform:rotate(360deg); }} }}
+</style>
+</head>
+<body>
+  <div class="card">
+    <div class="bar"></div>
+    <div class="body">
+      <div class="logo"><img src="{_LOGO_URL}" alt="Kryex" /></div>
+
+      <div id="view-form" class="view active">
+        <h1 id="hello-title">Welcome to Kryex</h1>
+        <p class="sub" id="hello-sub">Sign in to continue to Kryex Code.</p>
+        <div class="tabs">
+          <button type="button" class="tab active" data-tab="signin">Sign in</button>
+          <button type="button" class="tab" data-tab="signup">Create account</button>
+        </div>
+        {_sso_buttons_html()}
+        <div class="field"><label>Email</label><input type="text" id="f-email" autocomplete="off"></div>
+        <div class="field"><label>Password</label><input type="password" id="f-pass" autocomplete="off"></div>
+        <button type="button" class="primary" id="btn-submit">Sign in</button>
+        <div class="msg" id="msg-form"></div>
+      </div>
+
+      <div id="view-otp" class="view">
+        <h1>Check your email</h1>
+        <p class="sub">We sent a verification code to<br><strong id="otp-email"></strong></p>
+        <div class="field"><label>Verification code</label>
+          <input type="text" id="f-otp" class="otp-code" inputmode="numeric" autocomplete="one-time-code"></div>
+        <button type="button" class="primary" id="btn-verify">Verify &amp; continue</button>
+        <div style="text-align:center;margin-top:12px;">
+          <button type="button" class="linklike" id="btn-resend">Resend code</button>
+        </div>
+        <div class="msg" id="msg-otp"></div>
+      </div>
+
+      <div id="view-wait" class="view">
+        <h1>Finishing up&hellip;</h1>
+        <p class="sub"><span class="spinner"></span>&nbsp; Signing you in</p>
+      </div>
+    </div>
+  </div>
+<script>
+(function() {{
+  var SUPABASE_URL = {json.dumps(SUPABASE_URL)};
+  var ANON_KEY = {json.dumps(ANON_KEY)};
+  var CLOUD_URL = {json.dumps(KRYEX_CLOUD_URL)};
+  var STATE = {json.dumps(state)};
+  var $ = function(id) {{ return document.getElementById(id); }};
+  var tab = 'signin';
+  var pendingEmail = '';
+
+  function showView(id) {{
+    ['view-form','view-otp','view-wait'].forEach(function(v) {{
+      $(v).classList.toggle('active', v === id);
+    }});
+  }}
+  function setMsg(el, text, ok) {{
+    el.textContent = text || '';
+    el.className = 'msg' + (ok ? ' ok' : text ? ' err' : '');
+  }}
+  function setTab(t) {{
+    tab = t;
+    document.querySelectorAll('.tab').forEach(function(b) {{
+      b.classList.toggle('active', b.dataset.tab === t);
+    }});
+    $('hello-title').textContent = t === 'signup' ? 'Create your account' : 'Welcome to Kryex';
+    $('hello-sub').textContent = t === 'signup' ? 'Free models, zero setup.' : 'Sign in to continue to Kryex Code.';
+    $('btn-submit').textContent = t === 'signup' ? 'Create account' : 'Sign in';
+    setMsg($('msg-form'), '', false);
+  }}
+  document.querySelectorAll('[data-tab]').forEach(function(b) {{
+    b.addEventListener('click', function() {{ setTab(b.dataset.tab); }});
+  }});
+
+  async function completeSession(access_token, refresh_token, expires_in) {{
+    showView('view-wait');
+    try {{
+      var r = await fetch(CLOUD_URL + '/auth/oauth/complete', {{
+        method: 'POST', headers: {{'Content-Type':'application/json'}},
+        body: JSON.stringify({{ state: STATE, access_token: access_token,
+          refresh_token: refresh_token, expires_in: expires_in }})
+      }});
+      var d = await r.json();
+      if (d.ok) {{ window.location = CLOUD_URL + '/auth/verified?oauth=1'; }}
+      else {{ window.location = CLOUD_URL + '/auth/error?reason=' + encodeURIComponent(d.error || 'Relay failed'); }}
+    }} catch (e) {{
+      window.location = CLOUD_URL + '/auth/error?reason=' + encodeURIComponent(String(e));
+    }}
+  }}
+
+  async function submitForm() {{
+    var email = ($('f-email').value || '').trim();
+    var pass = $('f-pass').value || '';
+    var msgEl = $('msg-form');
+    if (!email || !pass) {{ setMsg(msgEl, 'Enter email and password', false); return; }}
+    var btn = $('btn-submit');
+    btn.disabled = true;
+    try {{
+      if (tab === 'signup') {{
+        if (pass.length < 8) {{ setMsg(msgEl, 'Password must be at least 8 characters', false); btn.disabled = false; return; }}
+        var r = await fetch(CLOUD_URL + '/signup/request', {{
+          method: 'POST', headers: {{'Content-Type':'application/json'}},
+          body: JSON.stringify({{ email: email, password: pass }})
+        }});
+        var d = await r.json();
+        if (!r.ok) {{ setMsg(msgEl, d.detail || 'Sign-up failed', false); btn.disabled = false; return; }}
+        pendingEmail = email;
+        $('otp-email').textContent = email;
+        setMsg($('msg-otp'), '', false);
+        showView('view-otp');
+        $('f-otp').focus();
+      }} else {{
+        var r2 = await fetch(SUPABASE_URL + '/auth/v1/token?grant_type=password', {{
+          method: 'POST', headers: {{'Content-Type':'application/json', 'apikey': ANON_KEY}},
+          body: JSON.stringify({{ email: email, password: pass }})
+        }});
+        var d2 = await r2.json();
+        if (!r2.ok || !d2.access_token) {{
+          setMsg(msgEl, d2.error_description || d2.msg || 'Sign-in failed', false);
+          btn.disabled = false; return;
+        }}
+        completeSession(d2.access_token, d2.refresh_token, d2.expires_in);
+      }}
+    }} catch (e) {{
+      setMsg(msgEl, 'Request failed — ' + e.message, false);
+      btn.disabled = false;
+    }}
+  }}
+  $('btn-submit').addEventListener('click', submitForm);
+  $('f-pass').addEventListener('keydown', function(e) {{ if (e.key === 'Enter') submitForm(); }});
+
+  async function verifyOtp() {{
+    var code = ($('f-otp').value || '').trim();
+    var msgEl = $('msg-otp');
+    if (!code) {{ setMsg(msgEl, 'Enter the code from your email', false); return; }}
+    var btn = $('btn-verify');
+    btn.disabled = true;
+    try {{
+      var r = await fetch(SUPABASE_URL + '/auth/v1/verify', {{
+        method: 'POST', headers: {{'Content-Type':'application/json', 'apikey': ANON_KEY}},
+        body: JSON.stringify({{ type: 'signup', email: pendingEmail, token: code }})
+      }});
+      var d = await r.json();
+      if (!r.ok || !d.access_token) {{
+        setMsg(msgEl, d.error_description || d.msg || "That code didn't work — check it and try again.", false);
+        btn.disabled = false; return;
+      }}
+      completeSession(d.access_token, d.refresh_token, d.expires_in);
+    }} catch (e) {{
+      setMsg(msgEl, 'Verify failed — ' + e.message, false);
+      btn.disabled = false;
+    }}
+  }}
+  $('btn-verify').addEventListener('click', verifyOtp);
+  $('f-otp').addEventListener('keydown', function(e) {{ if (e.key === 'Enter') verifyOtp(); }});
+
+  $('btn-resend').addEventListener('click', async function() {{
+    var msgEl = $('msg-otp');
+    try {{
+      var r = await fetch(CLOUD_URL + '/signup/resend-otp', {{
+        method: 'POST', headers: {{'Content-Type':'application/json'}},
+        body: JSON.stringify({{ email: pendingEmail }})
+      }});
+      var d = await r.json();
+      setMsg(msgEl, r.ok ? 'Code re-sent' : (d.detail || 'Resend failed'), r.ok);
+    }} catch (e) {{ setMsg(msgEl, 'Resend failed — ' + e.message, false); }}
+  }});
+
+  document.querySelectorAll('.sso-btn').forEach(function(b) {{
+    b.addEventListener('click', async function() {{
+      try {{
+        var r = await fetch(CLOUD_URL + '/auth/oauth/init', {{
+          method: 'POST', headers: {{'Content-Type':'application/json'}},
+          body: JSON.stringify({{ provider: b.dataset.provider, state: STATE }})
+        }});
+        var d = await r.json();
+        if (!d.ok) {{ setMsg($('msg-form'), d.detail || 'Could not start sign-in', false); return; }}
+        window.location = d.authorize_url;
+      }} catch (e) {{ setMsg($('msg-form'), 'Failed — ' + e.message, false); }}
+    }});
+  }});
+}})();
+</script>
+</body>
+</html>""")
+
+
 class OAuthInitBody(BaseModel):
     provider: str
+    state: str = ""   # reuse an existing pending session (see /auth/session/init)
+                      # instead of minting a new one — lets /auth/login carry ONE
+                      # state across every path the user might pick (email,
+                      # Google, Microsoft, ...) so the desktop's single poll
+                      # catches whichever one actually completes.
 
 
 @router.post("/auth/oauth/init")
@@ -197,8 +497,8 @@ def oauth_init(body: OAuthInitBody):
     if not _provider_enabled(provider):
         raise HTTPException(409, f"{_PROVIDERS[provider]['label']} sign-in isn't enabled yet")
 
-    state = secrets.token_urlsafe(24)
-    _oauth_store[state] = {"created": time.time()}
+    state = body.state if body.state and body.state in _oauth_store else secrets.token_urlsafe(24)
+    _oauth_store.setdefault(state, {"created": time.time()})
     # Kryex's own `state` rides inside `redirect_to` as a query param —
     # Supabase preserves redirect_to verbatim, so it comes back on the
     # callback URL even though the session itself lands in the fragment.
@@ -208,6 +508,19 @@ def oauth_init(body: OAuthInitBody):
         f"&redirect_to={KRYEX_CLOUD_URL}/auth/oauth/callback%3Fstate={state}"
     )
     return {"ok": True, "authorize_url": authorize_url, "state": state}
+
+
+@router.post("/auth/session/init")
+def session_init():
+    """Mints a fresh pending-session `state` with no provider attached yet —
+    the desktop calls this ONCE before opening /auth/login, then polls
+    /auth/oauth/poll (already fully provider-agnostic: it just waits for
+    ANY tokens to land against this state, however they got there) exactly
+    like it already does for Google/Microsoft today."""
+    _gc_oauth_store()
+    state = secrets.token_urlsafe(24)
+    _oauth_store[state] = {"created": time.time()}
+    return {"ok": True, "state": state}
 
 
 @router.get("/auth/oauth/callback", response_class=HTMLResponse)
