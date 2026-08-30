@@ -321,33 +321,44 @@ def public_key():
 
 class SignupRequestBody(BaseModel):
     email: str
-    password: str
+    # Optional now: /auth/login's redesigned signup flow (email -> verify
+    # code -> THEN choose a password -> confirm) doesn't have a password
+    # yet at account-creation time. When omitted, a random one is generated
+    # here -- Supabase's admin API requires SOME password to create the
+    # auth.users row, but it's never shown to or usable by anyone: the real
+    # password the user picks is set afterward via a direct, Supabase-
+    # authenticated PUT /auth/v1/user call once they're verified and signed
+    # in (their own access_token from the OTP verify authorizes that call —
+    # this endpoint is never involved in setting the REAL password at all).
+    # A caller that still passes a password up front (kept for backward
+    # compatibility) works exactly as before.
+    password: str = ""
 
 
 # ── Signup OTP cache ─────────────────────────────────────────────────────────
-# email -> {"otp": "12345678", "created": ts}. Needed because Supabase's admin
-# generate_link (below) can only be called ONCE per unconfirmed signup --
-# confirmed live: a second call for the same still-unconfirmed email returns
-# 422, and Supabase's own /auth/v1/resend doesn't hand the code back to us
-# (it would send it through Supabase's own mailer, the exact unreliable path
-# this whole flow exists to avoid). So a "resend" is really "re-send the SAME
-# code we already generated" -- this cache is what makes that possible
-# without a second, rejected, generate_link call.
+# kryex.pending_signup_otp: email -> {otp, created_at}. Needed because
+# Supabase's admin generate_link (below) can only be called ONCE per
+# unconfirmed signup -- confirmed live: a second call for the same still-
+# unconfirmed email returns 422, and Supabase's own /auth/v1/resend doesn't
+# hand the code back to us (it would send it through Supabase's own mailer,
+# the exact unreliable path this whole flow exists to avoid). So a "resend"
+# is really "re-send the SAME code we already generated" -- this cache is
+# what makes that possible without a second, rejected, generate_link call.
 #
-# In-memory, single-instance -- same known, documented limitation as
-# auth_pages.py's _oauth_store (a future multi-instance deploy needs Redis
-# here too). TTL kept comfortably under Supabase's own default email-OTP
-# expiry (1h) so this cache never claims a code is valid that Supabase would
-# already have expired.
-_pending_signup_otp: dict[str, dict] = {}
-_SIGNUP_OTP_TTL = 55 * 60
+# A REAL table, not an in-memory dict -- confirmed live this was the exact
+# same bug as auth_pages.py's _oauth_store: a Railway redeploy (which
+# happens on every push) wipes an in-memory dict outright regardless of
+# TTL, and this cache lives for up to an hour, comfortably long enough to
+# get caught by one. TTL kept comfortably under Supabase's own default
+# email-OTP expiry (1h) so this cache never claims a code is valid that
+# Supabase would already have expired.
+_SIGNUP_OTP_TTL_MIN = 55
 
 
 def _gc_signup_otp() -> None:
-    now = time.time()
-    dead = [k for k, v in _pending_signup_otp.items() if now - v.get("created", 0) > _SIGNUP_OTP_TTL]
-    for k in dead:
-        _pending_signup_otp.pop(k, None)
+    with db() as con:
+        con.run(f"delete from kryex.pending_signup_otp "
+                f"where created_at < now() - interval '{_SIGNUP_OTP_TTL_MIN} minutes'")
 
 
 @app.post("/signup/request")
@@ -388,13 +399,14 @@ def signup_request(body: SignupRequestBody):
     email = body.email.strip().lower()
     if not email or "@" not in email:
         raise HTTPException(422, "valid email required")
-    if len(body.password) < 8:
+    if body.password and len(body.password) < 8:
         raise HTTPException(422, "password must be at least 8 characters")
+    password = body.password or secrets.token_urlsafe(24)
     from .admin_api import _supabase_admin_headers, _send_invite_email
     r = requests.post(
         f"{SUPABASE_URL}/auth/v1/admin/generate_link",
         headers=_supabase_admin_headers(),
-        json={"type": "signup", "email": email, "password": body.password},
+        json={"type": "signup", "email": email, "password": password},
         timeout=10)
     if r.status_code not in (200, 201):
         raise HTTPException(502, f"Could not create account for {email}: {r.text[:200]}")
@@ -405,7 +417,10 @@ def signup_request(body: SignupRequestBody):
     if not otp:
         raise HTTPException(502, "Supabase did not return a verification code")
     _gc_signup_otp()
-    _pending_signup_otp[email] = {"otp": otp, "created": time.time()}
+    with db() as con:
+        con.run("insert into kryex.pending_signup_otp(email, otp) values (:e, :o) "
+                "on conflict (email) do update set otp = :o, created_at = now()",
+                e=email, o=otp)
     # Sent before returning, same ordering principle as every other invite
     # in this codebase: a failed send must fail the whole request, not
     # leave a real account behind that nobody can actually confirm.
@@ -420,15 +435,16 @@ class ResendOtpBody(BaseModel):
 @app.post("/signup/resend-otp")
 def signup_resend_otp(body: ResendOtpBody):
     """Re-sends the SAME code from the cache above -- deliberately not a
-    fresh generate_link call (see _pending_signup_otp's docstring for why
-    that's rejected outright by Supabase for a still-unconfirmed user)."""
+    fresh generate_link call (see the cache's docstring for why that's
+    rejected outright by Supabase for a still-unconfirmed user)."""
     email = body.email.strip().lower()
     _gc_signup_otp()
-    entry = _pending_signup_otp.get(email)
-    if not entry:
+    with db() as con:
+        row = con.run("select otp from kryex.pending_signup_otp where email = :e", e=email)
+    if not row:
         raise HTTPException(404, "No pending signup for this email — please sign up again.")
     from .admin_api import _send_invite_email
-    _send_invite_email(email, entry["otp"], "Kryex Labs", kind="confirm_signup_otp")
+    _send_invite_email(email, row[0][0], "Kryex Labs", kind="confirm_signup_otp")
     return {"ok": True}
 
 

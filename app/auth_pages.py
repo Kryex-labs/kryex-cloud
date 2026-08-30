@@ -137,6 +137,8 @@ def _page(title: str, body: str, accent: str = "#1A6FFF") -> str:
     border-radius:999px; background:rgba(52,197,127,0.1); color:#34C57F; font-size:13px; font-weight:600;
   }}
   .pill.err {{ background:rgba(255,123,114,0.1); color:#ff7b72; }}
+  a.pill {{ text-decoration:none; cursor:pointer; transition:background var(--dur-1,.15s) ease-out; }}
+  a.pill:hover {{ background:rgba(52,197,127,0.18); }}
   .foot {{ padding:18px 40px; border-top:1px solid rgba(255,255,255,0.06); text-align:center; }}
   .foot span {{ font-size:11px; color:#5A5A66; }}
   /* Genuinely in-progress states ONLY (e.g. the OAuth relay page, which is
@@ -177,7 +179,16 @@ def auth_verified(oauth: str = Query(default="")):
       <p>{"Kryex finished signing you in — return to the app, you're all set."
           if is_oauth else
           "Your account is confirmed. Return to Kryex — it signs you in automatically, no extra steps."}</p>
-      <div class="pill">Return to Kryex Code — you can close this tab</div>
+      <a class="pill" href="kryex://open" id="return-link">Return to Kryex Code</a>
+      <p style="margin-top:14px;font-size:12px;color:#5A5A66;">You can also just close this tab.</p>
+      <script>
+        // Best-effort auto-launch — the desktop app's own poll is the real
+        // source of truth for "signed in" either way, so this is purely a
+        // convenience: if the OS has kryex:// registered (a real install,
+        // not a dev run started without the installer), jump straight back
+        // without making the user click. Silently does nothing otherwise.
+        try {{ window.location.href = 'kryex://open'; }} catch (e) {{}}
+      </script>
     """
     return HTMLResponse(_page("Verified", body))
 
@@ -225,6 +236,25 @@ def _sso_buttons_html() -> str:
     return f'<div class="sso-row">{btns}</div><div class="divider"><span>or</span></div>'
 
 
+_EYE_ICON = ('<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" '
+            'stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">'
+            '<path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7Z"/><circle cx="12" cy="12" r="3"/></svg>')
+_EYE_OFF_ICON = ('<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" '
+                'stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">'
+                '<path d="M17.94 17.94A10.94 10.94 0 0 1 12 19c-7 0-11-7-11-7a20.3 20.3 0 0 1 4.22-5.06M9.9 4.24A10.94 10.94 0 0 1 12 5c7 0 11 7 11 7a20.3 20.3 0 0 1-2.16 3.19M14.12 14.12a3 3 0 1 1-4.24-4.24"/>'
+                '<line x1="1" y1="1" x2="23" y2="23"/></svg>')
+
+
+def _password_field_html(field_id: str, label: str, placeholder: str = "") -> str:
+    return f"""<div class="field">
+      <label>{html.escape(label)}</label>
+      <div class="pass-wrap">
+        <input type="password" id="{field_id}" autocomplete="off" placeholder="{html.escape(placeholder)}">
+        <button type="button" class="eye-btn" data-eye-for="{field_id}" aria-label="Show password">{_EYE_ICON}</button>
+      </div>
+    </div>"""
+
+
 @router.get("/auth/login", response_class=HTMLResponse)
 def auth_login(state: str = Query(default="")):
     with db() as con:
@@ -241,7 +271,6 @@ def auth_login(state: str = Query(default="")):
             f'<p>Go back to Kryex and click Sign in again to get a fresh one.</p>',
             accent="#ff7b72"))
 
-    safe_state = html.escape(state)
     return HTMLResponse(f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -251,58 +280,88 @@ def auth_login(state: str = Query(default="")):
   * {{ box-sizing:border-box; margin:0; padding:0; }}
   body {{
     min-height:100vh; display:flex; align-items:center; justify-content:center;
-    background:radial-gradient(120% 90% at 50% -10%, #14141a 0%, #0A0A0C 55%);
+    background:radial-gradient(130% 100% at 50% -10%, #191924 0%, #0A0A0C 55%);
     font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Arial,sans-serif;
-    padding:24px; color:#F5F5F7;
+    padding:24px; color:#F5F5F7; position:relative;
   }}
+  /* Page-level brand mark, top-left — deliberately OUTSIDE the card, same
+     placement convention as Cursor's own hosted login page. */
+  .brand {{
+    position:fixed; top:28px; left:32px; display:flex; align-items:center; gap:9px;
+  }}
+  .brand img {{ width:22px; height:22px; object-fit:contain; border-radius:6px; }}
+  .brand span {{ font-size:14px; font-weight:700; letter-spacing:0.02em; color:#EDEDf2; }}
+  /* Glassy premium card: translucent + blur instead of a flat fill, a hairline
+     gradient border instead of a solid one, soft ambient shadow. */
   .card {{
-    width:100%; max-width:400px; background:#111114; border:1px solid rgba(255,255,255,0.08);
-    border-radius:18px; overflow:hidden; box-shadow:0 24px 70px rgba(0,0,0,0.55);
+    width:100%; max-width:392px; position:relative; border-radius:20px;
+    background:rgba(20,20,25,0.72); backdrop-filter:blur(22px) saturate(140%);
+    -webkit-backdrop-filter:blur(22px) saturate(140%);
+    box-shadow:0 30px 80px rgba(0,0,0,0.5), inset 0 1px 0 rgba(255,255,255,0.06);
+    padding:1px; background-clip:padding-box;
   }}
-  .bar {{ height:3px; background:linear-gradient(90deg,#1A6FFF,#0A2460); }}
-  .body {{ padding:36px 34px 34px; }}
-  .logo {{
-    width:44px; height:44px; border-radius:12px; margin:0 auto 18px;
-    background:#1A1A20; display:flex; align-items:center; justify-content:center;
-    box-shadow:0 0 0 1px rgba(255,255,255,0.06);
+  .card::before {{
+    content:''; position:absolute; inset:0; border-radius:20px; padding:1px;
+    background:linear-gradient(160deg, rgba(255,255,255,0.14), rgba(255,255,255,0.02) 40%, rgba(26,111,255,0.18));
+    -webkit-mask:linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+    -webkit-mask-composite:xor; mask-composite:exclude; pointer-events:none;
   }}
-  .logo img {{ width:26px; height:26px; object-fit:contain; }}
-  h1 {{ font-size:20px; font-weight:700; text-align:center; margin-bottom:6px; letter-spacing:-0.01em; }}
-  .sub {{ font-size:13px; color:#9A9AA5; text-align:center; margin-bottom:22px; }}
-  .tabs {{ display:flex; background:#1A1A20; border-radius:9px; padding:3px; margin-bottom:18px; }}
-  .tab {{ flex:1; height:32px; border:none; background:transparent; color:#9A9AA5;
-    font:600 13px/1 inherit; border-radius:7px; cursor:pointer; }}
-  .tab.active {{ background:#26262e; color:#F5F5F7; }}
-  .sso-row {{ display:flex; flex-direction:column; gap:8px; margin-bottom:16px; }}
+  .body {{ padding:38px 32px 32px; position:relative; }}
+  h1 {{ font-size:19px; font-weight:700; text-align:center; margin-bottom:6px; letter-spacing:-0.01em; }}
+  .sub {{ font-size:13px; color:#9A9AA5; text-align:center; margin-bottom:24px; line-height:1.5; }}
+  .sso-row {{ display:flex; flex-direction:column; gap:8px; margin-bottom:18px; }}
   .sso-btn {{
-    height:38px; border-radius:9px; border:1px solid rgba(255,255,255,0.1);
-    background:#17171b; color:#F5F5F7; font:600 13px/1 inherit; cursor:pointer;
+    height:40px; border-radius:10px; border:1px solid rgba(255,255,255,0.09);
+    background:rgba(255,255,255,0.03); color:#F5F5F7; font:600 13px/1 inherit; cursor:pointer;
+    display:flex; align-items:center; justify-content:center; gap:8px;
+    transition:background .15s ease-out, border-color .15s ease-out;
   }}
-  .sso-btn:hover {{ background:#1e1e24; }}
-  .divider {{ display:flex; align-items:center; gap:10px; margin:0 0 16px; }}
+  .sso-btn:hover {{ background:rgba(255,255,255,0.07); border-color:rgba(255,255,255,0.16); }}
+  .divider {{ display:flex; align-items:center; gap:10px; margin:0 0 18px; }}
   .divider::before, .divider::after {{ content:''; flex:1; height:1px; background:rgba(255,255,255,0.08); }}
   .divider span {{ font-size:11px; color:#5A5A66; }}
   label {{ display:block; font-size:12px; color:#9A9AA5; margin-bottom:6px; }}
   .field {{ margin-bottom:14px; }}
   input {{
-    width:100%; height:38px; padding:0 12px; border-radius:9px; border:none;
-    background:#1A1A20; color:#F5F5F7; font:400 14px/1 inherit;
-    box-shadow:inset 0 0 0 1px rgba(255,255,255,0.08);
+    width:100%; height:40px; padding:0 13px; border-radius:10px; border:none;
+    background:rgba(255,255,255,0.04); color:#F5F5F7; font:400 14px/1 inherit;
+    box-shadow:inset 0 0 0 1px rgba(255,255,255,0.09);
   }}
   input:focus {{ outline:none; box-shadow:inset 0 0 0 1.5px #1A6FFF; }}
+  input::placeholder {{ color:#5A5A66; }}
+  .pass-wrap {{ position:relative; }}
+  .pass-wrap input {{ padding-right:40px; }}
+  .eye-btn {{
+    position:absolute; right:4px; top:50%; transform:translateY(-50%);
+    width:32px; height:32px; border:none; background:transparent; color:#7A7A85;
+    cursor:pointer; border-radius:7px; display:flex; align-items:center; justify-content:center;
+  }}
+  .eye-btn:hover {{ color:#C5C5CC; background:rgba(255,255,255,0.06); }}
   .primary {{
-    width:100%; height:40px; border:none; border-radius:9px; margin-top:4px;
+    width:100%; height:41px; border:none; border-radius:10px; margin-top:4px;
     background:#1A6FFF; color:#fff; font:600 14px/1 inherit; cursor:pointer;
+    box-shadow:0 1px 0 rgba(255,255,255,0.14) inset, 0 8px 20px rgba(26,111,255,0.25);
+    transition:background .15s ease-out, transform .1s ease-out;
   }}
   .primary:hover {{ background:#3A83FF; }}
-  .primary:disabled {{ opacity:0.5; cursor:default; }}
-  .linklike {{ background:none; border:none; color:#1A6FFF; font:600 12px/1 inherit;
+  .primary:active {{ transform:translateY(1px); }}
+  .primary:disabled {{ opacity:0.5; cursor:default; transform:none; box-shadow:none; }}
+  .linklike {{ background:none; border:none; color:#6FA3FF; font:600 12.5px/1 inherit;
     cursor:pointer; padding:0; }}
+  .linklike:hover {{ color:#8FB8FF; }}
+  .switch-mode {{ text-align:center; margin-top:20px; font-size:12.5px; color:#7A7A85; }}
+  .back-row {{ margin-bottom:14px; }}
+  .back-row button {{
+    background:none; border:none; color:#7A7A85; font:500 12.5px/1 inherit; cursor:pointer;
+    display:inline-flex; align-items:center; gap:5px; padding:0;
+  }}
+  .back-row button:hover {{ color:#C5C5CC; }}
+  .as-email {{ font-size:12.5px; color:#7A7A85; text-align:center; margin-bottom:18px; }}
+  .as-email strong {{ color:#D5D5DA; font-weight:600; }}
   .msg {{ font-size:12.5px; margin-top:12px; text-align:center; min-height:16px; }}
   .msg.err {{ color:#ff7b72; }}
   .msg.ok {{ color:#34C57F; }}
-  .otp-code {{ font-size:14px; letter-spacing:2px; text-align:center; }}
-  .back {{ display:block; margin:0 auto 14px; }}
+  .otp-code {{ font-size:16px; letter-spacing:4px; text-align:center; }}
   .view {{ display:none; }}
   .view.active {{ display:block; }}
   .spinner {{
@@ -313,43 +372,59 @@ def auth_login(state: str = Query(default="")):
 </style>
 </head>
 <body>
-  <div class="card">
-    <div class="bar"></div>
-    <div class="body">
-      <div class="logo"><img src="{_LOGO_URL}" alt="Kryex" /></div>
+  <div class="brand"><img src="{_LOGO_URL}" alt="Kryex" /><span>KRYEX</span></div>
+  <div class="card"><div class="body">
 
-      <div id="view-form" class="view active">
-        <h1 id="hello-title">Welcome to Kryex</h1>
-        <p class="sub" id="hello-sub">Sign in to continue to Kryex Code.</p>
-        <div class="tabs">
-          <button type="button" class="tab active" data-tab="signin">Sign in</button>
-          <button type="button" class="tab" data-tab="signup">Create account</button>
-        </div>
-        {_sso_buttons_html()}
-        <div class="field"><label>Email</label><input type="text" id="f-email" autocomplete="off"></div>
-        <div class="field"><label>Password</label><input type="password" id="f-pass" autocomplete="off"></div>
-        <button type="button" class="primary" id="btn-submit">Sign in</button>
-        <div class="msg" id="msg-form"></div>
-      </div>
-
-      <div id="view-otp" class="view">
-        <h1>Check your email</h1>
-        <p class="sub">We sent a verification code to<br><strong id="otp-email"></strong></p>
-        <div class="field"><label>Verification code</label>
-          <input type="text" id="f-otp" class="otp-code" inputmode="numeric" autocomplete="one-time-code"></div>
-        <button type="button" class="primary" id="btn-verify">Verify &amp; continue</button>
-        <div style="text-align:center;margin-top:12px;">
-          <button type="button" class="linklike" id="btn-resend">Resend code</button>
-        </div>
-        <div class="msg" id="msg-otp"></div>
-      </div>
-
-      <div id="view-wait" class="view">
-        <h1>Finishing up&hellip;</h1>
-        <p class="sub"><span class="spinner"></span>&nbsp; Signing you in</p>
+    <div id="view-email" class="view active">
+      <h1 id="hello-title">Welcome to Kryex</h1>
+      <p class="sub" id="hello-sub">Sign in to continue to Kryex Code.</p>
+      {_sso_buttons_html()}
+      <div class="field"><label>Email</label><input type="text" id="f-email" placeholder="you@example.com" autocomplete="off"></div>
+      <button type="button" class="primary" id="btn-continue">Continue with email</button>
+      <div class="msg" id="msg-email"></div>
+      <div class="switch-mode">
+        <span id="switch-copy">Don't have an account?</span>
+        <button type="button" class="linklike" id="btn-switch-mode">Sign up</button>
       </div>
     </div>
-  </div>
+
+    <div id="view-signin-pass" class="view">
+      <div class="back-row"><button type="button" data-back="view-email">&larr; Back</button></div>
+      <h1>Enter your password</h1>
+      <p class="as-email">Signing in as <strong id="signin-email-label"></strong></p>
+      {_password_field_html("f-pass", "Password")}
+      <button type="button" class="primary" id="btn-signin">Sign in</button>
+      <div class="msg" id="msg-signin"></div>
+    </div>
+
+    <div id="view-otp" class="view">
+      <div class="back-row"><button type="button" data-back="view-email">&larr; Back</button></div>
+      <h1>Check your email</h1>
+      <p class="sub">We sent a verification code to<br><strong id="otp-email"></strong></p>
+      <div class="field"><label>Verification code</label>
+        <input type="text" id="f-otp" class="otp-code" inputmode="numeric" autocomplete="one-time-code"></div>
+      <button type="button" class="primary" id="btn-verify">Verify &amp; continue</button>
+      <div style="text-align:center;margin-top:12px;">
+        <button type="button" class="linklike" id="btn-resend">Resend code</button>
+      </div>
+      <div class="msg" id="msg-otp"></div>
+    </div>
+
+    <div id="view-signup-pass" class="view">
+      <h1>Create a password</h1>
+      <p class="sub">Last step — this is what you'll sign in with next time.</p>
+      {_password_field_html("f-newpass", "Password")}
+      {_password_field_html("f-newpass2", "Confirm password")}
+      <button type="button" class="primary" id="btn-register">Create account</button>
+      <div class="msg" id="msg-signup-pass"></div>
+    </div>
+
+    <div id="view-wait" class="view">
+      <h1>Finishing up&hellip;</h1>
+      <p class="sub"><span class="spinner"></span>&nbsp; Signing you in</p>
+    </div>
+
+  </div></div>
 <script>
 (function() {{
   var SUPABASE_URL = {json.dumps(SUPABASE_URL)};
@@ -357,31 +432,45 @@ def auth_login(state: str = Query(default="")):
   var CLOUD_URL = {json.dumps(KRYEX_CLOUD_URL)};
   var STATE = {json.dumps(state)};
   var $ = function(id) {{ return document.getElementById(id); }};
-  var tab = 'signin';
+  var mode = 'signin';   // 'signin' | 'signup'
   var pendingEmail = '';
+  var verifiedTokens = null;   // {{access_token, refresh_token, expires_in}} — held between
+                                // the OTP step and the password step for a NEW account.
 
+  var VIEWS = ['view-email', 'view-signin-pass', 'view-otp', 'view-signup-pass', 'view-wait'];
   function showView(id) {{
-    ['view-form','view-otp','view-wait'].forEach(function(v) {{
-      $(v).classList.toggle('active', v === id);
-    }});
+    VIEWS.forEach(function(v) {{ $(v).classList.toggle('active', v === id); }});
   }}
   function setMsg(el, text, ok) {{
     el.textContent = text || '';
     el.className = 'msg' + (ok ? ' ok' : text ? ' err' : '');
   }}
-  function setTab(t) {{
-    tab = t;
-    document.querySelectorAll('.tab').forEach(function(b) {{
-      b.classList.toggle('active', b.dataset.tab === t);
-    }});
-    $('hello-title').textContent = t === 'signup' ? 'Create your account' : 'Welcome to Kryex';
-    $('hello-sub').textContent = t === 'signup' ? 'Free models, zero setup.' : 'Sign in to continue to Kryex Code.';
-    $('btn-submit').textContent = t === 'signup' ? 'Create account' : 'Sign in';
-    setMsg($('msg-form'), '', false);
-  }}
-  document.querySelectorAll('[data-tab]').forEach(function(b) {{
-    b.addEventListener('click', function() {{ setTab(b.dataset.tab); }});
+  document.querySelectorAll('[data-back]').forEach(function(b) {{
+    b.addEventListener('click', function() {{ showView(b.dataset.back); }});
   }});
+
+  // Eye-toggle: click shows plaintext, click again hides it. Shared across
+  // every password field on this page via the shared markup helper.
+  document.querySelectorAll('.eye-btn').forEach(function(btn) {{
+    btn.addEventListener('click', function() {{
+      var input = $(btn.dataset.eyeFor);
+      var showing = input.type === 'text';
+      input.type = showing ? 'password' : 'text';
+      btn.setAttribute('aria-label', showing ? 'Show password' : 'Hide password');
+      btn.innerHTML = showing ? {json.dumps(_EYE_ICON)} : {json.dumps(_EYE_OFF_ICON)};
+    }});
+  }});
+
+  function setMode(m) {{
+    mode = m;
+    $('hello-title').textContent = m === 'signup' ? 'Create your account' : 'Welcome to Kryex';
+    $('hello-sub').textContent = m === 'signup' ? 'Free models, zero setup — takes seconds.' : 'Sign in to continue to Kryex Code.';
+    $('btn-continue').textContent = m === 'signup' ? 'Continue with email' : 'Continue with email';
+    $('switch-copy').textContent = m === 'signup' ? 'Already have an account?' : "Don't have an account?";
+    $('btn-switch-mode').textContent = m === 'signup' ? 'Sign in' : 'Sign up';
+    setMsg($('msg-email'), '', false);
+  }}
+  $('btn-switch-mode').addEventListener('click', function() {{ setMode(mode === 'signup' ? 'signin' : 'signup'); }});
 
   async function completeSession(access_token, refresh_token, expires_in) {{
     showView('view-wait');
@@ -399,47 +488,71 @@ def auth_login(state: str = Query(default="")):
     }}
   }}
 
-  async function submitForm() {{
+  // Step 1 (both modes): email only. Sign-in reveals a password field next;
+  // sign-up creates the account (no password yet — see /signup/request's
+  // docstring) and moves straight to the verification code.
+  async function continueWithEmail() {{
     var email = ($('f-email').value || '').trim();
-    var pass = $('f-pass').value || '';
-    var msgEl = $('msg-form');
-    if (!email || !pass) {{ setMsg(msgEl, 'Enter email and password', false); return; }}
-    var btn = $('btn-submit');
+    var msgEl = $('msg-email');
+    if (!email || email.indexOf('@') === -1) {{ setMsg(msgEl, 'Enter a valid email', false); return; }}
+    var btn = $('btn-continue');
     btn.disabled = true;
+    pendingEmail = email;
     try {{
-      if (tab === 'signup') {{
-        if (pass.length < 8) {{ setMsg(msgEl, 'Password must be at least 8 characters', false); btn.disabled = false; return; }}
+      if (mode === 'signup') {{
         var r = await fetch(CLOUD_URL + '/signup/request', {{
           method: 'POST', headers: {{'Content-Type':'application/json'}},
-          body: JSON.stringify({{ email: email, password: pass }})
+          body: JSON.stringify({{ email: email }})
         }});
         var d = await r.json();
         if (!r.ok) {{ setMsg(msgEl, d.detail || 'Sign-up failed', false); btn.disabled = false; return; }}
-        pendingEmail = email;
         $('otp-email').textContent = email;
         setMsg($('msg-otp'), '', false);
         showView('view-otp');
         $('f-otp').focus();
       }} else {{
-        var r2 = await fetch(SUPABASE_URL + '/auth/v1/token?grant_type=password', {{
-          method: 'POST', headers: {{'Content-Type':'application/json', 'apikey': ANON_KEY}},
-          body: JSON.stringify({{ email: email, password: pass }})
-        }});
-        var d2 = await r2.json();
-        if (!r2.ok || !d2.access_token) {{
-          setMsg(msgEl, d2.error_description || d2.msg || 'Sign-in failed', false);
-          btn.disabled = false; return;
-        }}
-        completeSession(d2.access_token, d2.refresh_token, d2.expires_in);
+        $('signin-email-label').textContent = email;
+        setMsg($('msg-signin'), '', false);
+        showView('view-signin-pass');
+        $('f-pass').focus();
       }}
+    }} catch (e) {{
+      setMsg(msgEl, 'Request failed — ' + e.message, false);
+    }}
+    btn.disabled = false;
+  }}
+  $('btn-continue').addEventListener('click', continueWithEmail);
+  $('f-email').addEventListener('keydown', function(e) {{ if (e.key === 'Enter') continueWithEmail(); }});
+
+  // Step 2 (sign-in only): password -> straight to session.
+  async function signIn() {{
+    var pass = $('f-pass').value || '';
+    var msgEl = $('msg-signin');
+    if (!pass) {{ setMsg(msgEl, 'Enter your password', false); return; }}
+    var btn = $('btn-signin');
+    btn.disabled = true;
+    try {{
+      var r = await fetch(SUPABASE_URL + '/auth/v1/token?grant_type=password', {{
+        method: 'POST', headers: {{'Content-Type':'application/json', 'apikey': ANON_KEY}},
+        body: JSON.stringify({{ email: pendingEmail, password: pass }})
+      }});
+      var d = await r.json();
+      if (!r.ok || !d.access_token) {{
+        setMsg(msgEl, d.error_description || d.msg || 'Sign-in failed', false);
+        btn.disabled = false; return;
+      }}
+      completeSession(d.access_token, d.refresh_token, d.expires_in);
     }} catch (e) {{
       setMsg(msgEl, 'Request failed — ' + e.message, false);
       btn.disabled = false;
     }}
   }}
-  $('btn-submit').addEventListener('click', submitForm);
-  $('f-pass').addEventListener('keydown', function(e) {{ if (e.key === 'Enter') submitForm(); }});
+  $('btn-signin').addEventListener('click', signIn);
+  $('f-pass').addEventListener('keydown', function(e) {{ if (e.key === 'Enter') signIn(); }});
 
+  // Step 2 (sign-up): verify the emailed code. Success hands back a REAL
+  // Supabase session already — held here, not completed yet, until the
+  // user picks their actual password in step 3.
   async function verifyOtp() {{
     var code = ($('f-otp').value || '').trim();
     var msgEl = $('msg-otp');
@@ -456,7 +569,10 @@ def auth_login(state: str = Query(default="")):
         setMsg(msgEl, d.error_description || d.msg || "That code didn't work — check it and try again.", false);
         btn.disabled = false; return;
       }}
-      completeSession(d.access_token, d.refresh_token, d.expires_in);
+      verifiedTokens = {{ access_token: d.access_token, refresh_token: d.refresh_token, expires_in: d.expires_in }};
+      setMsg($('msg-signup-pass'), '', false);
+      showView('view-signup-pass');
+      $('f-newpass').focus();
     }} catch (e) {{
       setMsg(msgEl, 'Verify failed — ' + e.message, false);
       btn.disabled = false;
@@ -477,6 +593,37 @@ def auth_login(state: str = Query(default="")):
     }} catch (e) {{ setMsg(msgEl, 'Resend failed — ' + e.message, false); }}
   }});
 
+  // Step 3 (sign-up): set the REAL password now that the user is verified
+  // and holds a real session — a direct, Supabase-authenticated PUT to
+  // their own user record. This endpoint never sees or needs Kryex's own
+  // backend at all; it's Supabase's standard "update the signed-in user"
+  // call, using the access_token verifyOtp already got back.
+  async function registerPassword() {{
+    var p1 = $('f-newpass').value || '';
+    var p2 = $('f-newpass2').value || '';
+    var msgEl = $('msg-signup-pass');
+    if (p1.length < 8) {{ setMsg(msgEl, 'Password must be at least 8 characters', false); return; }}
+    if (p1 !== p2) {{ setMsg(msgEl, "Passwords don't match", false); return; }}
+    var btn = $('btn-register');
+    btn.disabled = true;
+    try {{
+      var r = await fetch(SUPABASE_URL + '/auth/v1/user', {{
+        method: 'PUT',
+        headers: {{'Content-Type':'application/json', 'apikey': ANON_KEY,
+                   'Authorization': 'Bearer ' + verifiedTokens.access_token}},
+        body: JSON.stringify({{ password: p1 }})
+      }});
+      var d = await r.json();
+      if (!r.ok) {{ setMsg(msgEl, d.error_description || d.msg || 'Could not set password', false); btn.disabled = false; return; }}
+      completeSession(verifiedTokens.access_token, verifiedTokens.refresh_token, verifiedTokens.expires_in);
+    }} catch (e) {{
+      setMsg(msgEl, 'Request failed — ' + e.message, false);
+      btn.disabled = false;
+    }}
+  }}
+  $('btn-register').addEventListener('click', registerPassword);
+  $('f-newpass2').addEventListener('keydown', function(e) {{ if (e.key === 'Enter') registerPassword(); }});
+
   document.querySelectorAll('.sso-btn').forEach(function(b) {{
     b.addEventListener('click', async function() {{
       try {{
@@ -485,9 +632,9 @@ def auth_login(state: str = Query(default="")):
           body: JSON.stringify({{ provider: b.dataset.provider, state: STATE }})
         }});
         var d = await r.json();
-        if (!d.ok) {{ setMsg($('msg-form'), d.detail || 'Could not start sign-in', false); return; }}
+        if (!d.ok) {{ setMsg($('msg-email'), d.detail || 'Could not start sign-in', false); return; }}
         window.location = d.authorize_url;
-      }} catch (e) {{ setMsg($('msg-form'), 'Failed — ' + e.message, false); }}
+      }} catch (e) {{ setMsg($('msg-email'), 'Failed — ' + e.message, false); }}
     }});
   }});
 }})();
