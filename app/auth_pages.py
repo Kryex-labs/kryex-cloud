@@ -177,7 +177,7 @@ def auth_verified(oauth: str = Query(default="")):
       <p>{"Kryex finished signing you in — return to the app, you're all set."
           if is_oauth else
           "Your account is confirmed. Return to Kryex — it signs you in automatically, no extra steps."}</p>
-      <div class="pill">You can close this tab</div>
+      <div class="pill">Return to Kryex Code — you can close this tab</div>
     """
     return HTMLResponse(_page("Verified", body))
 
