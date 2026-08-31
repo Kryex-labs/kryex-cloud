@@ -676,10 +676,10 @@ def auth_login(state: str = Query(default="")):
 # verified identity straight from the provider before Supabase enters the
 # picture at all.
 #
-# GitHub deliberately NOT included here: classic GitHub OAuth Apps don't
-# issue an OIDC id_token (only an access_token for calling GitHub's own
-# REST API), so it can't use this same grant_type=id_token shortcut — it
-# still goes through the Supabase-relay path below unchanged.
+# GitHub gets the same branded redirect but NOT the id_token shortcut:
+# classic GitHub OAuth Apps only issue an access_token for calling GitHub's
+# own REST API, never an OIDC id_token. See _finish_github_session below
+# for the custom (still fully server-side) path that covers it instead.
 #
 # Rollout is zero-risk by construction: _direct_oauth_enabled() is only
 # true once BOTH env vars for a provider are actually set. Until then,
@@ -701,6 +701,14 @@ _DIRECT_OAUTH = {
         "scope": "openid email profile",
         "supabase_provider": "azure",
     },
+    "github": {
+        "authorize_url": "https://github.com/login/oauth/authorize",
+        "token_url": "https://github.com/login/oauth/access_token",
+        "scope": "read:user user:email",
+        # No supabase_provider -- GitHub doesn't issue an id_token, so this
+        # provider is handled by _finish_github_session's magiclink path
+        # instead of the grant_type=id_token shortcut Google/Microsoft use.
+    },
 }
 
 
@@ -719,14 +727,79 @@ def _direct_oauth_redirect_uri(provider: str) -> str:
     return f"{_OAUTH_REDIRECT_BASE}/auth/oauth/direct/{provider}/callback"
 
 
+def _finish_github_session(gh_access_token: str) -> dict | None:
+    """GitHub's classic OAuth Apps issue only an access_token (no OIDC
+    id_token), so it can't use Supabase's grant_type=id_token shortcut like
+    Google/Microsoft. Instead: fetch the user's GitHub-VERIFIED primary
+    email — never an unverified one, that would let anyone claim an email
+    they don't actually own — then use Supabase's admin generate_link
+    (type="magiclink") + an immediate /auth/v1/verify to mint a real
+    session for that email server-side. This is the EXACT same OTP
+    primitive already proven live for the signup flow (see
+    /signup/request), just consumed internally instead of emailed.
+    magiclink auto-creates the account if this is a brand-new email, or
+    authenticates the existing one if they'd already signed up some other
+    way — same-email linking, the identical rule Supabase's own id_token-
+    based providers use. Returns None on any failure (never partial)."""
+    try:
+        ur = requests.get("https://api.github.com/user",
+                          headers={"Authorization": f"Bearer {gh_access_token}",
+                                   "Accept": "application/vnd.github+json"}, timeout=15)
+        er = requests.get("https://api.github.com/user/emails",
+                          headers={"Authorization": f"Bearer {gh_access_token}",
+                                   "Accept": "application/vnd.github+json"}, timeout=15)
+    except requests.RequestException:
+        return None
+    if ur.status_code != 200 or er.status_code != 200:
+        return None
+    emails = er.json() if isinstance(er.json(), list) else []
+    verified = [e for e in emails if e.get("verified")]
+    primary = next((e for e in verified if e.get("primary")), None) or (verified[0] if verified else None)
+    if not primary or not primary.get("email"):
+        return None
+    email = primary["email"].strip().lower()
+
+    from .admin_api import _supabase_admin_headers
+    try:
+        gl = requests.post(f"{SUPABASE_URL}/auth/v1/admin/generate_link",
+                           headers=_supabase_admin_headers(),
+                           json={"type": "magiclink", "email": email}, timeout=15)
+    except requests.RequestException:
+        return None
+    if gl.status_code not in (200, 201):
+        return None
+    otp = gl.json().get("email_otp") or ""
+    if not otp:
+        return None
+
+    try:
+        # "email", not "magiclink" -- confirmed live: generate_link's own
+        # `verification_type` in its response can come back "signup" (a
+        # brand-new email) or "magiclink" (an existing one) depending on
+        # whether the account already existed, but verify's matching type
+        # in EITHER case is the generic "email", not whatever generate_link
+        # itself reported. Verifying with "magiclink" specifically 403s
+        # with "otp_expired" even on a token that's seconds old.
+        vr = requests.post(f"{SUPABASE_URL}/auth/v1/verify",
+                           headers={"apikey": ANON_KEY, "Content-Type": "application/json"},
+                           json={"type": "email", "email": email, "token": otp}, timeout=15)
+    except requests.RequestException:
+        return None
+    if vr.status_code != 200 or not vr.json().get("access_token"):
+        return None
+    return vr.json()
+
+
 @router.get("/auth/oauth/direct/{provider}/callback")
 def direct_oauth_callback(provider: str, code: str = Query(default=""), state: str = Query(default=""),
                           error: str = Query(default="")):
-    """Google/Microsoft land the browser here with a real authorization
-    `code` (server-side code flow, not the implicit/fragment flow the
-    Supabase-relay path uses) — this exchanges it for the provider's own
-    id_token, hands that to Supabase, and stores the resulting session
-    exactly like oauth_complete does for every other path."""
+    """Google/Microsoft/GitHub land the browser here with a real
+    authorization `code` (server-side code flow, not the implicit/fragment
+    flow the Supabase-relay path uses) — this exchanges it for the
+    provider's own token, turns that into a real Supabase session (via the
+    id_token shortcut for Google/Microsoft, or _finish_github_session for
+    GitHub), and stores it exactly like oauth_complete does for every
+    other path."""
     if error:
         return RedirectResponse(f"{KRYEX_CLOUD_URL}/auth/error?reason={quote(error)}")
     if not _direct_oauth_enabled(provider):
@@ -747,16 +820,27 @@ def direct_oauth_callback(provider: str, code: str = Query(default=""), state: s
     if tr.status_code != 200:
         return RedirectResponse(f"{KRYEX_CLOUD_URL}/auth/error?reason="
                                 f"{quote(f'{provider.title()} rejected the sign-in')}")
-    id_token = tr.json().get("id_token") or ""
-    if not id_token:
-        return RedirectResponse(f"{KRYEX_CLOUD_URL}/auth/error?reason=No+identity+token+returned")
+    token_data = tr.json()
 
-    sr = requests.post(f"{SUPABASE_URL}/auth/v1/token?grant_type=id_token",
-                       headers={"apikey": ANON_KEY, "Content-Type": "application/json"},
-                       json={"provider": cfg["supabase_provider"], "id_token": id_token}, timeout=15)
-    sd = sr.json() if sr.status_code == 200 else {}
-    if not sd.get("access_token"):
-        return RedirectResponse(f"{KRYEX_CLOUD_URL}/auth/error?reason=Could+not+create+a+session")
+    if provider == "github":
+        gh_access_token = token_data.get("access_token") or ""
+        if not gh_access_token:
+            reason = token_data.get("error_description") or "GitHub rejected the sign-in"
+            return RedirectResponse(f"{KRYEX_CLOUD_URL}/auth/error?reason={quote(reason)}")
+        sd = _finish_github_session(gh_access_token)
+        if not sd:
+            return RedirectResponse(f"{KRYEX_CLOUD_URL}/auth/error?reason="
+                                    f"Could+not+verify+a+GitHub+email+for+your+account")
+    else:
+        id_token = token_data.get("id_token") or ""
+        if not id_token:
+            return RedirectResponse(f"{KRYEX_CLOUD_URL}/auth/error?reason=No+identity+token+returned")
+        sr = requests.post(f"{SUPABASE_URL}/auth/v1/token?grant_type=id_token",
+                           headers={"apikey": ANON_KEY, "Content-Type": "application/json"},
+                           json={"provider": cfg["supabase_provider"], "id_token": id_token}, timeout=15)
+        sd = sr.json() if sr.status_code == 200 else {}
+        if not sd.get("access_token"):
+            return RedirectResponse(f"{KRYEX_CLOUD_URL}/auth/error?reason=Could+not+create+a+session")
 
     if not _store_completed_session(state, sd["access_token"], sd.get("refresh_token", ""), sd.get("expires_in")):
         return RedirectResponse(f"{KRYEX_CLOUD_URL}/auth/error?reason=Sign-in+session+expired+%E2%80%94+try+again")
