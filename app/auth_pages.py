@@ -36,7 +36,9 @@ import html
 import json
 import os
 import secrets
+from urllib.parse import quote, urlencode
 
+import requests
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from pydantic import BaseModel
@@ -656,6 +658,111 @@ def auth_login(state: str = Query(default="")):
 </html>""")
 
 
+# ── Direct OAuth (Google / Microsoft) — kryex-cloud owns the redirect ────────
+# Google's (and Microsoft's) consent screen always shows the domain of the
+# ACTUAL redirect_uri — a deliberate anti-phishing safeguard, not a
+# branding setting an app name can override. Routing through Supabase's own
+# /auth/v1/authorize meant that redirect_uri was Supabase's raw project
+# domain (dtbqczgyiqoawmulaean.supabase.co) — accurate, but reads as
+# untrustworthy to a real user mid-signup. This section does the OAuth code
+# exchange directly with the provider ourselves instead: our own domain
+# (auth.kryexlabs.com, a free Railway custom domain — no paid Supabase add-
+# on needed) is what the user is asked to trust, because it genuinely is
+# where the redirect goes now. Supabase remains the identity store
+# underneath — once we have the provider's own verified id_token, we hand
+# it to Supabase's grant_type=id_token endpoint, which mints a real session
+# without Supabase ever touching the browser. This is also a real step
+# toward not being hard-coupled to Supabase: kryex-cloud already holds
+# verified identity straight from the provider before Supabase enters the
+# picture at all.
+#
+# GitHub deliberately NOT included here: classic GitHub OAuth Apps don't
+# issue an OIDC id_token (only an access_token for calling GitHub's own
+# REST API), so it can't use this same grant_type=id_token shortcut — it
+# still goes through the Supabase-relay path below unchanged.
+#
+# Rollout is zero-risk by construction: _direct_oauth_enabled() is only
+# true once BOTH env vars for a provider are actually set. Until then,
+# oauth_init falls through to the exact same Supabase-relay code that was
+# already live and working — nothing about Google's current behavior
+# changes until GOOGLE_OAUTH_CLIENT_ID/SECRET are added.
+_OAUTH_REDIRECT_BASE = os.environ.get("OAUTH_REDIRECT_BASE_URL", "https://auth.kryexlabs.com").rstrip("/")
+
+_DIRECT_OAUTH = {
+    "google": {
+        "authorize_url": "https://accounts.google.com/o/oauth2/v2/auth",
+        "token_url": "https://oauth2.googleapis.com/token",
+        "scope": "openid email profile",
+        "supabase_provider": "google",
+    },
+    "microsoft": {
+        "authorize_url": "https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
+        "token_url": "https://login.microsoftonline.com/common/oauth2/v2.0/token",
+        "scope": "openid email profile",
+        "supabase_provider": "azure",
+    },
+}
+
+
+def _direct_oauth_creds(provider: str) -> tuple[str, str]:
+    cid = os.environ.get(f"{provider.upper()}_OAUTH_CLIENT_ID", "")
+    secret = os.environ.get(f"{provider.upper()}_OAUTH_CLIENT_SECRET", "")
+    return cid, secret
+
+
+def _direct_oauth_enabled(provider: str) -> bool:
+    cid, secret = _direct_oauth_creds(provider)
+    return provider in _DIRECT_OAUTH and bool(cid and secret)
+
+
+def _direct_oauth_redirect_uri(provider: str) -> str:
+    return f"{_OAUTH_REDIRECT_BASE}/auth/oauth/direct/{provider}/callback"
+
+
+@router.get("/auth/oauth/direct/{provider}/callback")
+def direct_oauth_callback(provider: str, code: str = Query(default=""), state: str = Query(default=""),
+                          error: str = Query(default="")):
+    """Google/Microsoft land the browser here with a real authorization
+    `code` (server-side code flow, not the implicit/fragment flow the
+    Supabase-relay path uses) — this exchanges it for the provider's own
+    id_token, hands that to Supabase, and stores the resulting session
+    exactly like oauth_complete does for every other path."""
+    if error:
+        return RedirectResponse(f"{KRYEX_CLOUD_URL}/auth/error?reason={quote(error)}")
+    if not _direct_oauth_enabled(provider):
+        return RedirectResponse(f"{KRYEX_CLOUD_URL}/auth/error?reason=Provider+not+configured")
+    if not code or not state:
+        return RedirectResponse(f"{KRYEX_CLOUD_URL}/auth/error?reason=Missing+code+or+state")
+
+    cfg = _DIRECT_OAUTH[provider]
+    client_id, client_secret = _direct_oauth_creds(provider)
+    try:
+        tr = requests.post(cfg["token_url"], data={
+            "code": code, "client_id": client_id, "client_secret": client_secret,
+            "redirect_uri": _direct_oauth_redirect_uri(provider), "grant_type": "authorization_code",
+        }, headers={"Accept": "application/json"}, timeout=15)
+    except requests.RequestException:
+        return RedirectResponse(f"{KRYEX_CLOUD_URL}/auth/error?reason="
+                                f"{quote(f'Could not reach {provider}')}")
+    if tr.status_code != 200:
+        return RedirectResponse(f"{KRYEX_CLOUD_URL}/auth/error?reason="
+                                f"{quote(f'{provider.title()} rejected the sign-in')}")
+    id_token = tr.json().get("id_token") or ""
+    if not id_token:
+        return RedirectResponse(f"{KRYEX_CLOUD_URL}/auth/error?reason=No+identity+token+returned")
+
+    sr = requests.post(f"{SUPABASE_URL}/auth/v1/token?grant_type=id_token",
+                       headers={"apikey": ANON_KEY, "Content-Type": "application/json"},
+                       json={"provider": cfg["supabase_provider"], "id_token": id_token}, timeout=15)
+    sd = sr.json() if sr.status_code == 200 else {}
+    if not sd.get("access_token"):
+        return RedirectResponse(f"{KRYEX_CLOUD_URL}/auth/error?reason=Could+not+create+a+session")
+
+    if not _store_completed_session(state, sd["access_token"], sd.get("refresh_token", ""), sd.get("expires_in")):
+        return RedirectResponse(f"{KRYEX_CLOUD_URL}/auth/error?reason=Sign-in+session+expired+%E2%80%94+try+again")
+    return RedirectResponse(f"{KRYEX_CLOUD_URL}/auth/verified?oauth=1")
+
+
 class OAuthInitBody(BaseModel):
     provider: str
     state: str = ""   # reuse an existing pending session (see /auth/session/init)
@@ -671,8 +778,6 @@ def oauth_init(body: OAuthInitBody):
     provider = body.provider
     if provider not in _PROVIDERS:
         raise HTTPException(422, "Unknown provider")
-    if not _provider_enabled(provider):
-        raise HTTPException(409, f"{_PROVIDERS[provider]['label']} sign-in isn't enabled yet")
 
     with db() as con:
         existing = con.run("select 1 from kryex.pending_auth_sessions where state = :s",
@@ -680,6 +785,21 @@ def oauth_init(body: OAuthInitBody):
         state = body.state if existing else secrets.token_urlsafe(24)
         if not existing:
             con.run("insert into kryex.pending_auth_sessions(state) values (:s)", s=state)
+
+    if _direct_oauth_enabled(provider):
+        cfg = _DIRECT_OAUTH[provider]
+        client_id, _ = _direct_oauth_creds(provider)
+        qs = urlencode({
+            "client_id": client_id,
+            "redirect_uri": _direct_oauth_redirect_uri(provider),
+            "response_type": "code",
+            "scope": cfg["scope"],
+            "state": state,
+        })
+        return {"ok": True, "authorize_url": f"{cfg['authorize_url']}?{qs}", "state": state}
+
+    if not _provider_enabled(provider):
+        raise HTTPException(409, f"{_PROVIDERS[provider]['label']} sign-in isn't enabled yet")
     # Kryex's own `state` rides inside `redirect_to` as a query param —
     # Supabase preserves redirect_to verbatim, so it comes back on the
     # callback URL even though the session itself lands in the fragment.
@@ -745,20 +865,28 @@ def oauth_callback(state: str = Query(default="")):
     return HTMLResponse(_page("Signing in", body))
 
 
+def _store_completed_session(state: str, access_token: str, refresh_token: str, expires_in) -> bool:
+    """Shared by /auth/oauth/complete (posted from the browser's own JS —
+    email sign-in, the OTP flow, and the Supabase-relay GitHub path all go
+    through here) and direct_oauth_callback below (Google/Microsoft, once
+    kryex-cloud does the code exchange itself). One place that actually
+    writes a completed session against a pending state."""
+    tokens = {"access_token": access_token, "refresh_token": refresh_token,
+             "expires_in": int(expires_in or 3600)}
+    with db() as con:
+        row = con.run("update kryex.pending_auth_sessions set tokens = :t "
+                      "where state = :s returning state", t=json.dumps(tokens), s=state)
+    return bool(row)
+
+
 @router.post("/auth/oauth/complete")
 async def oauth_complete(request: Request):
     _gc_oauth_store()
     body = await request.json()
     state = body.get("state", "")
-    tokens = {
-        "access_token": body.get("access_token", ""),
-        "refresh_token": body.get("refresh_token", ""),
-        "expires_in": int(body.get("expires_in") or 3600),
-    }
-    with db() as con:
-        row = con.run("update kryex.pending_auth_sessions set tokens = :t "
-                      "where state = :s returning state", t=json.dumps(tokens), s=state)
-    if not row:
+    ok = _store_completed_session(state, body.get("access_token", ""),
+                                  body.get("refresh_token", ""), body.get("expires_in"))
+    if not ok:
         return {"ok": False, "error": "Sign-in session expired — try again"}
     return {"ok": True}
 
