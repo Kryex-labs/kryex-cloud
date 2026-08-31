@@ -64,7 +64,17 @@ _PROVIDERS = {
 }
 
 def _provider_enabled(key: str) -> bool:
-    return os.environ.get(f"OAUTH_{key.upper()}_ENABLED", "false").lower() == "true"
+    """True if the button should render at all — either the legacy
+    Supabase-relay toggle (OAUTH_<KEY>_ENABLED, for a provider configured
+    only in Supabase's own dashboard) or _direct_oauth_enabled (real
+    <KEY>_OAUTH_CLIENT_ID/SECRET registered — the branded-redirect path).
+    Real gap this closes: these used to be two independently-required
+    switches, so setting only the direct-OAuth credentials (the ones
+    actually shown in the setup instructions) left the button invisible
+    with no indication why — confirmed live for GitHub."""
+    if os.environ.get(f"OAUTH_{key.upper()}_ENABLED", "false").lower() == "true":
+        return True
+    return _direct_oauth_enabled(key)
 
 
 # state -> row in kryex.pending_auth_sessions while waiting for the browser,
