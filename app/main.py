@@ -260,6 +260,15 @@ def issue_license(user_id: str, email: str, tier: str,
         "email": email,
         "tier": tier,
         "quota_class": QUOTA_CLASSES.get(tier, 0),
+        # Real, always-present claim -- not a future placeholder. Everyone
+        # gets true today (this endpoint is unreachable for a non-active
+        # profile anyway -- verify_supabase_user already 403s before this
+        # function is ever called), but the desktop agent loop checks this
+        # EXACT field before running any turn, local model or not, so
+        # flipping someone to false later (a lapsed subscription, an abuse
+        # cutoff) takes effect with zero client-side changes -- only what
+        # this line computes needs to change.
+        "agentic_enabled": True,
         "jti": uuid.uuid4().hex,
         "iat": now,
         "exp": now + timedelta(hours=LICENSE_TTL_HOURS),
@@ -524,6 +533,31 @@ def license_exchange(body: ExchangeBody | None = None,
         "tier": tier,
         "expires_in_hours": LICENSE_TTL_HOURS,
         "device_id": device_id,
+    }
+
+
+@app.get("/license/status")
+def license_status(request: Request):
+    """Lightweight LIVE re-check of the kill-switch claim, for the desktop
+    agent loop to poll periodically during a session without paying for a
+    full /license/exchange (which also re-registers the device, re-runs
+    anomaly audit logging, etc. -- unnecessary overhead for "am I still
+    allowed to run this turn").
+
+    Deliberately reuses gateway.py's license_user() rather than duplicating
+    its JWT-decode + live-status + device-revocation logic a second time --
+    one enforcement path, not two that could quietly drift apart. Imported
+    locally (not at module load) because gateway.py imports from this
+    module; a top-level import here would be circular."""
+    from .gateway import license_user
+    # license_user() itself already raises 403/401 for a suspended profile
+    # or a revoked device before returning -- reaching the line below means
+    # that already passed, so there is nothing left to re-check here.
+    user = license_user(request.headers.get("authorization") or request.headers.get("Authorization") or "")
+    return {
+        "ok": True,
+        "agentic_enabled": bool(user.get("agentic_enabled", True)),
+        "tier": user.get("tier", DEFAULT_TIER),
     }
 
 
