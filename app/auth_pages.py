@@ -110,8 +110,20 @@ def _gc_oauth_store() -> None:
 _LOGO_URL = "https://kryex-admin.vercel.app/KL_fevicon_logo.png"
 
 
+def _hex_to_rgb(hex_color: str) -> str:
+    h = hex_color.lstrip("#")
+    return ",".join(str(int(h[i:i + 2], 16)) for i in (0, 2, 4))
+
+
 # ── Brand shell ───────────────────────────────────────────────────────────────
+# Same visual language as /auth/login (glassy card, curved glow lines, a
+# page-level brand mark) — this used to be a visibly different, plainer
+# style (flat card, solid accent bar) that read as a leftover placeholder
+# next to the redesigned login page. One shared aesthetic across the whole
+# flow — login through verified/error — is what actually makes it read as
+# a designed product instead of several pages bolted together over time.
 def _page(title: str, body: str, accent: str = "#1A6FFF") -> str:
+    accent_rgb = _hex_to_rgb(accent)
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -119,66 +131,105 @@ def _page(title: str, body: str, accent: str = "#1A6FFF") -> str:
 <title>{html.escape(title)} — Kryex</title>
 <style>
   * {{ box-sizing:border-box; margin:0; padding:0; }}
+  html, body {{ height:100%; }}
   body {{
     min-height:100vh; display:flex; align-items:center; justify-content:center;
-    background:radial-gradient(120% 90% at 50% -10%, #14141a 0%, #0A0A0C 55%);
-    font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Arial,sans-serif;
-    padding:24px;
+    background:#07070A; font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Arial,sans-serif;
+    padding:24px; position:relative; overflow-x:hidden;
   }}
+  /* Curved glow arcs -- CSS only: huge circles, mostly off-screen, with a
+     thin tinted border. Only the arc segment inside the viewport shows. */
+  .bg-arc {{ position:fixed; inset:0; overflow:hidden; z-index:0; pointer-events:none; }}
+  .arc {{ position:absolute; border-radius:50%; border:1.5px solid rgba({accent_rgb},0.32); }}
+  .arc-1 {{ width:1100px; height:1100px; left:-580px; bottom:-640px; }}
+  .arc-2 {{ width:1450px; height:1450px; right:-720px; top:-760px; border-color:rgba({accent_rgb},0.18); }}
+  .glow-top {{
+    position:absolute; width:520px; height:280px; left:50%; top:12%; transform:translateX(-50%);
+    background:radial-gradient(ellipse, rgba({accent_rgb},0.3), transparent 70%); filter:blur(32px);
+  }}
+  .brand {{ position:fixed; top:28px; left:32px; display:flex; align-items:center; gap:10px; z-index:2; }}
+  .brand img {{ width:24px; height:24px; object-fit:contain; border-radius:6px; }}
+  .brand span {{ font-size:15px; font-weight:700; letter-spacing:0.04em; color:#EDEDF2; }}
+  /* Glassy premium card, matching /auth/login exactly: translucent + blur,
+     hairline gradient border, soft ambient shadow. */
   .card {{
-    width:100%; max-width:440px; background:#111114; border:1px solid rgba(255,255,255,0.08);
-    border-radius:18px; overflow:hidden; box-shadow:0 24px 70px rgba(0,0,0,0.55);
-    animation:cardIn .45s cubic-bezier(.16,1,.3,1);
+    width:100%; max-width:440px; position:relative; z-index:1; border-radius:22px;
+    background:rgba(18,18,23,0.7); backdrop-filter:blur(24px) saturate(140%);
+    -webkit-backdrop-filter:blur(24px) saturate(140%);
+    box-shadow:0 40px 100px rgba(0,0,0,0.55), inset 0 1px 0 rgba(255,255,255,0.06);
+    padding:1px; background-clip:padding-box;
+    animation:cardIn .5s cubic-bezier(.16,1,.3,1);
   }}
-  @keyframes cardIn {{ from {{ opacity:0; transform:translateY(10px) scale(.98); }} to {{ opacity:1; transform:none; }} }}
-  .bar {{ height:3px; background:linear-gradient(90deg,{accent},#0A2460); }}
-  .head {{ padding:40px 40px 22px; text-align:center; }}
+  .card::before {{
+    content:''; position:absolute; inset:0; border-radius:22px; padding:1px;
+    background:linear-gradient(160deg, rgba(255,255,255,0.16), rgba(255,255,255,0.02) 40%, rgba({accent_rgb},0.28));
+    -webkit-mask:linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+    -webkit-mask-composite:xor; mask-composite:exclude; pointer-events:none;
+  }}
+  @keyframes cardIn {{ from {{ opacity:0; transform:translateY(14px) scale(.97); }} to {{ opacity:1; transform:none; }} }}
+  .head {{ padding:44px 44px 4px; text-align:center; position:relative; }}
   .logo {{
-    width:52px; height:52px; border-radius:14px; margin:0 auto 20px;
-    background:#1A1A20; display:flex; align-items:center; justify-content:center;
-    box-shadow:0 0 0 1px rgba(255,255,255,0.06), 0 8px 20px rgba(0,0,0,0.35);
+    width:56px; height:56px; border-radius:15px; margin:0 auto 26px;
+    background:#101015; display:flex; align-items:center; justify-content:center;
+    box-shadow:0 0 0 1px rgba(255,255,255,0.07), 0 0 32px rgba({accent_rgb},0.4);
   }}
-  .logo img {{ width:30px; height:30px; object-fit:contain; }}
+  .logo img {{ width:32px; height:32px; object-fit:contain; }}
   .status-icon {{
-    width:56px; height:56px; border-radius:50%; margin:2px auto 22px;
+    width:60px; height:60px; border-radius:50%; margin:2px auto 24px;
     display:flex; align-items:center; justify-content:center;
     animation:iconIn .5s cubic-bezier(.16,1,.3,1) .15s both;
   }}
   @keyframes iconIn {{ from {{ opacity:0; transform:scale(.6); }} to {{ opacity:1; transform:none; }} }}
   .status-icon.ok {{ background:rgba(52,197,127,0.12); }}
   .status-icon.err {{ background:rgba(255,123,114,0.12); }}
-  .body {{ padding:4px 40px 40px; text-align:center; }}
-  h1 {{ font-size:22px; font-weight:700; color:#F5F5F7; margin-bottom:10px; letter-spacing:-0.01em; }}
-  p {{ font-size:14px; color:#9A9AA5; line-height:1.6; margin-bottom:6px; }}
-  .pill {{
-    display:inline-flex; align-items:center; gap:8px; margin-top:20px; padding:10px 18px;
-    border-radius:999px; background:rgba(52,197,127,0.1); color:#34C57F; font-size:13px; font-weight:600;
+  .body {{ padding:4px 44px 44px; text-align:center; position:relative; }}
+  h1 {{ font-size:23px; font-weight:700; color:#F5F5F7; margin-bottom:10px; letter-spacing:-0.015em; }}
+  p {{ font-size:14.5px; color:#9A9AA5; line-height:1.65; margin-bottom:6px; }}
+  .primary-link {{
+    display:flex; align-items:center; justify-content:center; gap:9px; width:100%; height:46px;
+    margin-top:26px; border-radius:12px; text-decoration:none; cursor:pointer; border:none;
+    background:linear-gradient(135deg,#3A83FF,#1A6FFF); color:#fff; font:600 14.5px/1 inherit;
+    box-shadow:0 1px 0 rgba(255,255,255,0.16) inset, 0 14px 32px rgba(26,111,255,0.32);
+    transition:filter .15s ease-out;
   }}
-  .pill.err {{ background:rgba(255,123,114,0.1); color:#ff7b72; }}
-  a.pill {{ text-decoration:none; cursor:pointer; transition:background var(--dur-1,.15s) ease-out; }}
-  a.pill:hover {{ background:rgba(52,197,127,0.18); }}
-  .foot {{ padding:18px 40px; border-top:1px solid rgba(255,255,255,0.06); text-align:center; }}
+  .primary-link.err {{
+    background:linear-gradient(135deg,#ff8a80,#ff7b72);
+    box-shadow:0 1px 0 rgba(255,255,255,0.16) inset, 0 14px 32px rgba(255,123,114,0.28);
+  }}
+  .primary-link:hover {{ filter:brightness(1.08); }}
+  .divider {{ display:flex; align-items:center; gap:10px; margin:22px 0 14px; }}
+  .divider::before, .divider::after {{ content:''; flex:1; height:1px; background:rgba(255,255,255,0.08); }}
+  .divider span {{ font-size:10.5px; letter-spacing:0.06em; color:#5A5A66; }}
+  .close-note {{ font-size:13px; color:#7A7A85; }}
+  .close-note b {{ color:#9FB8FF; font-weight:600; }}
+  .foot {{ padding:18px 44px; border-top:1px solid rgba(255,255,255,0.06); text-align:center; position:relative; }}
   .foot span {{ font-size:11px; color:#5A5A66; }}
   /* Genuinely in-progress states ONLY (e.g. the OAuth relay page, which is
      actively finishing an async step before redirecting) -- never a
      finished state like "verified" or "error", where spinning forever
      falsely implies work is still happening. */
+  .waiting-row {{ display:flex; align-items:center; justify-content:center; gap:9px; margin-top:24px; color:#9A9AA5; font-size:13.5px; }}
   .spinner {{
-    width:16px; height:16px; border-radius:50%; border:2px solid rgba(52,197,127,0.25);
-    border-top-color:#34C57F; animation:spin 0.8s linear infinite; display:inline-block;
+    width:16px; height:16px; border-radius:50%; border:2px solid rgba({accent_rgb},0.25);
+    border-top-color:#{accent.lstrip('#')}; animation:spin 0.8s linear infinite; display:inline-block; flex:none;
   }}
   @keyframes spin {{ to {{ transform:rotate(360deg); }} }}
 </style>
 </head>
 <body>
+  <div class="bg-arc"><div class="glow-top"></div><div class="arc arc-1"></div><div class="arc arc-2"></div></div>
+  <div class="brand"><img src="{_LOGO_URL}" alt="Kryex" /><span>KRYEX</span></div>
   <div class="card">
-    <div class="bar"></div>
     <div class="head"><div class="logo"><img src="{_LOGO_URL}" alt="Kryex" /></div></div>
     <div class="body">{body}</div>
     <div class="foot"><span>Kryex Labs &copy; 2026</span></div>
   </div>
 </body>
 </html>"""
+
+
+_RETURN_ICON = ('<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" '
+               'stroke-linecap="round" stroke-linejoin="round"><path d="M10 17l-5-5 5-5"/><path d="M5 12h13a2 2 0 0 0 2-2V5"/></svg>')
 
 
 _CHECK_ICON = """<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#34C57F"
@@ -197,8 +248,9 @@ def auth_verified(oauth: str = Query(default="")):
       <p>{"Kryex finished signing you in — return to the app, you're all set."
           if is_oauth else
           "Your account is confirmed. Return to Kryex — it signs you in automatically, no extra steps."}</p>
-      <a class="pill" href="kryex://open" id="return-link">Return to Kryex Code</a>
-      <p style="margin-top:14px;font-size:12px;color:#5A5A66;">You can also just close this tab.</p>
+      <a class="primary-link" href="kryex://open" id="return-link">{_RETURN_ICON}Return to Kryex Code</a>
+      <div class="divider"><span>OR</span></div>
+      <p class="close-note">You can also just <b>close this tab</b>.</p>
       <script>
         // Best-effort auto-launch — the desktop app's own poll is the real
         // source of truth for "signed in" either way, so this is purely a
@@ -217,7 +269,9 @@ def auth_error(reason: str = Query(default="Something went wrong")):
       <div class="status-icon err">{_CROSS_ICON}</div>
       <h1>Couldn't complete sign-in</h1>
       <p>{html.escape(reason)}</p>
-      <p style="margin-top:14px;">Go back to Kryex and try again — if this keeps happening, contact support@kryexlabs.com.</p>
+      <a class="primary-link err" href="kryex://open">{_RETURN_ICON}Go back to Kryex Code</a>
+      <p style="margin-top:18px;font-size:12.5px;">If this keeps happening, contact
+        <a href="mailto:support@kryexlabs.com" style="color:#ff9d94;">support@kryexlabs.com</a>.</p>
     """
     return HTMLResponse(_page("Error", body, accent="#ff7b72"))
 
@@ -297,7 +351,8 @@ def auth_login(state: str = Query(default="")):
             "Link expired",
             f'<div class="status-icon err">{_CROSS_ICON}</div>'
             f'<h1>This sign-in link expired</h1>'
-            f'<p>Go back to Kryex and click Sign in again to get a fresh one.</p>',
+            f'<p>Go back to Kryex and click Sign in again to get a fresh one.</p>'
+            f'<a class="primary-link err" href="kryex://open">{_RETURN_ICON}Return to Kryex Code</a>',
             accent="#ff7b72"))
 
     _FEATURES = [
@@ -1024,7 +1079,7 @@ def oauth_callback(state: str = Query(default="")):
     body = f"""
       <h1>Finishing sign-in&hellip;</h1>
       <p>One moment.</p>
-      <div class="pill" id="status"><span class="spinner"></span> Completing</div>
+      <div class="waiting-row" id="status"><span class="spinner"></span> Completing</div>
       <script>
         (function() {{
           var hash = new URLSearchParams(window.location.hash.replace(/^#/, ''));
