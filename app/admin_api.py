@@ -807,7 +807,8 @@ def users(admin: dict = Depends(admin_auth)):
         rows = con.run(f"""
             select p.user_id::text, p.email, p.status, p.created_at::text,
                    coalesce(u.tin,0), coalesce(u.tout,0), u.last_ts::text,
-                   coalesce(q.tokens_used,0)
+                   coalesce(q.tokens_used,0),
+                   p.settings->'kryex_code'->>'local_models_enabled'
               from kryex.profiles p
               left join (select user_id, sum(tokens_in) tin, sum(tokens_out) tout,
                                 max(ts) last_ts
@@ -827,7 +828,8 @@ def users(admin: dict = Depends(admin_auth)):
                         "created_at": r[3], "tier": tier,
                         "tokens_in": r[4], "tokens_out": r[5],
                         "last_active": r[6], "tokens_today": r[7],
-                        "granted_models": grants})
+                        "granted_models": grants,
+                        "local_models_enabled": r[8] != "false"})
     return {"users": out}
 
 
@@ -1050,6 +1052,60 @@ def set_status(body: StatusBody, admin: dict = Depends(admin_auth)):
     if not n:
         raise HTTPException(404, "user not found")
     return {"ok": True}
+
+
+class LocalModelsBody(BaseModel):
+    user_id: str
+    enabled: bool
+
+
+@router.post("/users/local-models")
+def set_local_models(body: LocalModelsBody, admin: dict = Depends(admin_auth)):
+    """Enable/disable a specific user's ability to configure and use their
+    OWN model (own API key/endpoint, never touching Kryex Cloud) — separate
+    from /users/status, which gates the whole product. A suspended user is
+    already blocked from everything; this is for an otherwise-active user an
+    org wants to keep on Kryex-managed models only (cost control, model
+    governance, DLP — their own key is invisible to Kryex Cloud today).
+
+    Same read-merge-write into settings->'kryex_code' as /user-policy, so a
+    future per-user kryex_code key never gets silently clobbered by this one.
+    Default (key absent) is enabled=true — this only ever narrows.
+    """
+    with db() as con:
+        _assert_user_in_org(con, body.user_id, _caller_org(con, admin))
+        rows = con.run("select settings from kryex.profiles where user_id = cast(:u as uuid)",
+                       u=body.user_id)
+        if not rows:
+            raise HTTPException(404, "user not found")
+        settings = rows[0][0] or {}
+        if isinstance(settings, str):
+            import json as _json
+            settings = _json.loads(settings)
+        kc = dict((settings.get("kryex_code") or {}) if isinstance(settings, dict) else {})
+        if body.enabled:
+            kc.pop("local_models_enabled", None)   # true is the default -- don't clutter the row
+        else:
+            kc["local_models_enabled"] = False
+
+        n = con.run(
+            """update kryex.profiles
+                  set settings = jsonb_set(
+                        coalesce(settings, '{}'::jsonb), '{kryex_code}',
+                        cast(:kc as jsonb), true)
+                where user_id = cast(:u as uuid)
+            returning user_id""",
+            u=body.user_id, kc=__import__("json").dumps(kc))
+        if not n:
+            raise HTTPException(404, "user not found")
+        try:
+            from . import policy as _policy
+            _policy.audit_event(con, "admin", get_current_admin_email(admin), "local_models.updated",
+                                {"user_id": body.user_id, "enabled": body.enabled})
+            _policy.bump_manifest(con, body.user_id)
+        except Exception:
+            pass
+    return {"ok": True, "user_id": body.user_id, "enabled": body.enabled}
 
 
 # Tools a policy is actually allowed to deny. An explicit allowlist for the

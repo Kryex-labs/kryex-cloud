@@ -269,6 +269,13 @@ def issue_license(user_id: str, email: str, tier: str,
         # cutoff) takes effect with zero client-side changes -- only what
         # this line computes needs to change.
         "agentic_enabled": True,
+        # Same idea as agentic_enabled, narrower scope: blocks only a user's
+        # OWN configured model (own key/endpoint), not Kryex-managed models.
+        # This is a static issuance-time snapshot (offline fallback only) --
+        # gateway.license_user() re-reads the live value from
+        # profiles.settings->'kryex_code' on every call, so an admin toggle
+        # in the console takes effect immediately, not just on next reissue.
+        "local_models_enabled": True,
         "jti": uuid.uuid4().hex,
         "iat": now,
         "exp": now + timedelta(hours=LICENSE_TTL_HOURS),
@@ -557,6 +564,7 @@ def license_status(request: Request):
     return {
         "ok": True,
         "agentic_enabled": bool(user.get("agentic_enabled", True)),
+        "local_models_enabled": bool(user.get("local_models_enabled", True)),
         "tier": user.get("tier", DEFAULT_TIER),
     }
 

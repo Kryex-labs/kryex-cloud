@@ -56,7 +56,8 @@ def license_user(authorization: str = Header(...)) -> dict:
     with db() as con:
         if device_id:
             rows = con.run(
-                """select p.status, d.revoked_at
+                """select p.status, d.revoked_at,
+                          p.settings->'kryex_code'->>'local_models_enabled'
                      from kryex.profiles p
                      left join kryex.devices d
                             on d.user_id = p.user_id and d.device_id = :did
@@ -64,7 +65,8 @@ def license_user(authorization: str = Header(...)) -> dict:
                 uid=claims["sub"], did=device_id)
         else:
             rows = con.run(
-                """select status, null::timestamptz
+                """select status, null::timestamptz,
+                          settings->'kryex_code'->>'local_models_enabled'
                      from kryex.profiles where user_id = :uid""",
                 uid=claims["sub"])
     if not rows or rows[0][0] != "active":
@@ -72,7 +74,13 @@ def license_user(authorization: str = Header(...)) -> dict:
     if rows[0][1] is not None:
         raise HTTPException(401, "This device's access has been revoked. "
                                  "Sign in again on an approved device.")
-    return claims   # sub, email, tier, quota_class, jti, device_id?, org_id?
+    # Read live rather than trusting the JWT's own claim -- an admin toggling
+    # this in the console must take effect on this call, not up to
+    # LICENSE_TTL_HOURS later when the token happens to be re-exchanged.
+    # Column absent/NULL means never restricted -> default true, same as
+    # /users/local-models only ever writing the key when disabling.
+    claims["local_models_enabled"] = (rows[0][2] != "false")
+    return claims   # sub, email, tier, quota_class, jti, device_id?, org_id?, local_models_enabled
 
 
 def _allowed_models(con, user_id: str) -> list:
