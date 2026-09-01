@@ -250,15 +250,19 @@ _SSO_ICONS = {
 
 
 def _sso_buttons_html() -> str:
+    """Icon-only, side by side — official brand marks (real Google/GitHub/
+    Microsoft SVGs, not letters or generic shapes), rendered after the
+    email step rather than before it, matching the reference layout."""
     enabled = [(k, v) for k, v in _PROVIDERS.items() if _provider_enabled(k)]
     if not enabled:
         return ""
     btns = "".join(
-        f'<button type="button" class="sso-btn" data-provider="{k}">'
-        f'{_SSO_ICONS.get(k, "")}<span>Continue with {html.escape(v["label"])}</span></button>'
+        f'<button type="button" class="sso-btn" data-provider="{k}" '
+        f'aria-label="Continue with {html.escape(v["label"])}" title="Continue with {html.escape(v["label"])}">'
+        f'{_SSO_ICONS.get(k, "")}</button>'
         for k, v in enabled
     )
-    return f'<div class="sso-row">{btns}</div><div class="divider"><span>or</span></div>'
+    return f'<div class="divider"><span>OR</span></div><div class="sso-row">{btns}</div>'
 
 
 _EYE_ICON = ('<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" '
@@ -296,6 +300,31 @@ def auth_login(state: str = Query(default="")):
             f'<p>Go back to Kryex and click Sign in again to get a fresh one.</p>',
             accent="#ff7b72"))
 
+    _FEATURES = [
+        (
+            '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" '
+            'stroke-linecap="round" stroke-linejoin="round"><path d="M12 2 4 5.5V11c0 5.25 3.4 9.9 8 11 4.6-1.1 8-5.75 8-11V5.5L12 2Z"/>'
+            '<path d="M9 12l2 2 4-4"/></svg>',
+            "Execution-Level Governance",
+        ),
+        (
+            '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" '
+            'stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="10" width="16" height="10" rx="2"/>'
+            '<path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg>',
+            "Local-First &amp; Private",
+        ),
+        (
+            '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" '
+            'stroke-linecap="round" stroke-linejoin="round"><path d="M9 3h6l1 3H8l1-3Z"/>'
+            '<rect x="5" y="6" width="14" height="15" rx="2"/><path d="M9 12h6M9 16h6"/></svg>',
+            "Full Audit Trail",
+        ),
+    ]
+    _features_html = "".join(
+        f'<div class="feature"><span class="feature-ico">{ico}</span><span>{label}</span></div>'
+        for ico, label in _FEATURES
+    )
+
     return HTMLResponse(f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -303,23 +332,47 @@ def auth_login(state: str = Query(default="")):
 <title>Sign in — Kryex</title>
 <style>
   * {{ box-sizing:border-box; margin:0; padding:0; }}
+  html, body {{ height:100%; }}
   body {{
-    min-height:100vh; display:flex; align-items:center; justify-content:center;
-    background:radial-gradient(130% 100% at 50% -10%, #191924 0%, #0A0A0C 55%);
-    font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Arial,sans-serif;
-    padding:24px; color:#F5F5F7; position:relative;
+    min-height:100vh; display:flex; flex-direction:column;
+    background:#08080B; font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Arial,sans-serif;
+    color:#F5F5F7; position:relative; overflow-x:hidden;
   }}
-  /* Page-level brand mark, top-left — deliberately OUTSIDE the card, same
-     placement convention as Cursor's own hosted login page. */
-  .brand {{
-    position:fixed; top:28px; left:32px; display:flex; align-items:center; gap:9px;
+  /* Decorative diagonal light beams -- CSS only, no image assets. */
+  .bg-glow {{ position:fixed; inset:0; overflow:hidden; z-index:0; pointer-events:none; }}
+  .beam {{
+    position:absolute; height:2px; width:160%; left:-30%;
+    background:linear-gradient(90deg, transparent, rgba(58,131,255,0.55) 45%, rgba(58,131,255,0.15) 60%, transparent);
+    filter:blur(0.5px);
   }}
-  .brand img {{ width:22px; height:22px; object-fit:contain; border-radius:6px; }}
-  .brand span {{ font-size:14px; font-weight:700; letter-spacing:0.02em; color:#EDEDf2; }}
-  /* Glassy premium card: translucent + blur instead of a flat fill, a hairline
-     gradient border instead of a solid one, soft ambient shadow. */
+  .beam-1 {{ top:22%; transform:rotate(-11deg); opacity:.55; }}
+  .beam-2 {{ top:60%; transform:rotate(-7deg); opacity:.3; height:1px; }}
+  .beam-3 {{ top:78%; transform:rotate(-14deg); opacity:.22; height:1px; }}
+  .glow-orb {{
+    position:absolute; width:640px; height:640px; border-radius:50%; top:-8%; right:-14%;
+    background:radial-gradient(circle, rgba(26,111,255,0.22), transparent 70%); filter:blur(10px);
+  }}
+  .page {{
+    flex:1; display:flex; align-items:center; justify-content:center; gap:80px;
+    padding:48px 56px; position:relative; z-index:1; max-width:1180px; margin:0 auto; width:100%;
+  }}
+  .left {{ flex:1 1 420px; max-width:480px; }}
+  .left-brand {{ display:flex; align-items:center; gap:10px; margin-bottom:56px; }}
+  .left-brand img {{ width:24px; height:24px; object-fit:contain; border-radius:6px; }}
+  .left-brand span {{ font-size:15px; font-weight:700; letter-spacing:0.04em; color:#EDEDF2; }}
+  .hero {{ font-size:40px; font-weight:700; line-height:1.15; letter-spacing:-0.02em; margin-bottom:18px; }}
+  .hero .accent {{ color:#3A83FF; }}
+  .hero-sub {{ font-size:15px; color:#9A9AA5; line-height:1.65; max-width:400px; margin-bottom:36px; }}
+  .feature-list {{ display:flex; flex-direction:column; gap:16px; }}
+  .feature {{ display:flex; align-items:center; gap:12px; font-size:14px; color:#C7C7CE; }}
+  .feature-ico {{
+    flex:none; width:32px; height:32px; border-radius:9px; display:flex; align-items:center; justify-content:center;
+    background:rgba(58,131,255,0.1); border:1px solid rgba(58,131,255,0.22); color:#5B9BFF;
+  }}
+  .right {{ flex:none; width:100%; max-width:392px; }}
+  /* Glassy premium card: translucent + blur, hairline gradient border, soft ambient shadow. */
   .card {{
-    width:100%; max-width:392px; position:relative; border-radius:20px;
+    width:100%; position:relative; border-radius:20px;
     background:rgba(20,20,25,0.72); backdrop-filter:blur(22px) saturate(140%);
     -webkit-backdrop-filter:blur(22px) saturate(140%);
     box-shadow:0 30px 80px rgba(0,0,0,0.5), inset 0 1px 0 rgba(255,255,255,0.06);
@@ -332,28 +385,38 @@ def auth_login(state: str = Query(default="")):
     -webkit-mask-composite:xor; mask-composite:exclude; pointer-events:none;
   }}
   .body {{ padding:38px 32px 32px; position:relative; }}
-  h1 {{ font-size:19px; font-weight:700; text-align:center; margin-bottom:6px; letter-spacing:-0.01em; }}
+  .card-logo {{
+    width:52px; height:52px; border-radius:14px; margin:0 auto 20px; overflow:hidden;
+    box-shadow:0 0 0 1px rgba(255,255,255,0.08), 0 10px 26px rgba(26,111,255,0.22);
+  }}
+  .card-logo img {{ width:100%; height:100%; object-fit:cover; display:block; }}
+  h1 {{ font-size:20px; font-weight:700; text-align:center; margin-bottom:6px; letter-spacing:-0.01em; }}
   .sub {{ font-size:13px; color:#9A9AA5; text-align:center; margin-bottom:24px; line-height:1.5; }}
-  .sso-row {{ display:flex; flex-direction:column; gap:8px; margin-bottom:18px; }}
+  .sso-row {{ display:flex; gap:10px; margin-top:14px; }}
   .sso-btn {{
-    height:40px; border-radius:10px; border:1px solid rgba(255,255,255,0.09);
-    background:rgba(255,255,255,0.03); color:#F5F5F7; font:600 13px/1 inherit; cursor:pointer;
-    display:flex; align-items:center; justify-content:center; gap:8px;
+    flex:1; height:44px; border-radius:10px; border:1px solid rgba(255,255,255,0.09);
+    background:rgba(255,255,255,0.03); color:#F5F5F7; cursor:pointer;
+    display:flex; align-items:center; justify-content:center;
     transition:background .15s ease-out, border-color .15s ease-out;
   }}
   .sso-btn:hover {{ background:rgba(255,255,255,0.07); border-color:rgba(255,255,255,0.16); }}
-  .divider {{ display:flex; align-items:center; gap:10px; margin:0 0 18px; }}
+  .divider {{ display:flex; align-items:center; gap:10px; margin:20px 0 0; }}
   .divider::before, .divider::after {{ content:''; flex:1; height:1px; background:rgba(255,255,255,0.08); }}
-  .divider span {{ font-size:11px; color:#5A5A66; }}
+  .divider span {{ font-size:10.5px; letter-spacing:0.06em; color:#5A5A66; }}
   label {{ display:block; font-size:12px; color:#9A9AA5; margin-bottom:6px; }}
   .field {{ margin-bottom:14px; }}
   input {{
-    width:100%; height:40px; padding:0 13px; border-radius:10px; border:none;
+    width:100%; height:42px; padding:0 13px; border-radius:10px; border:none;
     background:rgba(255,255,255,0.04); color:#F5F5F7; font:400 14px/1 inherit;
     box-shadow:inset 0 0 0 1px rgba(255,255,255,0.09);
   }}
   input:focus {{ outline:none; box-shadow:inset 0 0 0 1.5px #1A6FFF; }}
   input::placeholder {{ color:#5A5A66; }}
+  .icon-wrap {{ position:relative; }}
+  .icon-wrap input {{ padding-left:40px; }}
+  .icon-wrap .field-ico {{
+    position:absolute; left:13px; top:50%; transform:translateY(-50%); color:#6A6A76; display:flex;
+  }}
   .pass-wrap {{ position:relative; }}
   .pass-wrap input {{ padding-right:40px; }}
   .eye-btn {{
@@ -363,12 +426,15 @@ def auth_login(state: str = Query(default="")):
   }}
   .eye-btn:hover {{ color:#C5C5CC; background:rgba(255,255,255,0.06); }}
   .primary {{
-    width:100%; height:41px; border:none; border-radius:10px; margin-top:4px;
-    background:#1A6FFF; color:#fff; font:600 14px/1 inherit; cursor:pointer;
-    box-shadow:0 1px 0 rgba(255,255,255,0.14) inset, 0 8px 20px rgba(26,111,255,0.25);
-    transition:background .15s ease-out, transform .1s ease-out;
+    width:100%; height:43px; border:none; border-radius:10px; margin-top:4px;
+    background:linear-gradient(135deg,#3A83FF,#1A6FFF); color:#fff; font:600 14px/1 inherit; cursor:pointer;
+    box-shadow:0 1px 0 rgba(255,255,255,0.16) inset, 0 10px 26px rgba(26,111,255,0.3);
+    transition:filter .15s ease-out, transform .1s ease-out;
+    display:flex; align-items:center; justify-content:center; gap:8px;
   }}
-  .primary:hover {{ background:#3A83FF; }}
+  .primary .arrow {{ transition:transform .15s ease-out; }}
+  .primary:hover {{ filter:brightness(1.08); }}
+  .primary:hover .arrow {{ transform:translateX(3px); }}
   .primary:active {{ transform:translateY(1px); }}
   .primary:disabled {{ opacity:0.5; cursor:default; transform:none; box-shadow:none; }}
   .linklike {{ background:none; border:none; color:#6FA3FF; font:600 12.5px/1 inherit;
@@ -394,62 +460,92 @@ def auth_login(state: str = Query(default="")):
     border-top-color:#fff; animation:spin 0.8s linear infinite; display:inline-block; vertical-align:-2px;
   }}
   @keyframes spin {{ to {{ transform:rotate(360deg); }} }}
+  .trust-footer {{
+    position:relative; z-index:1; display:flex; align-items:center; justify-content:center; gap:22px;
+    flex-wrap:wrap; padding:20px 24px 26px; font-size:12px; color:#6A6A76;
+  }}
+  .trust-footer .lock {{ display:inline-flex; vertical-align:-2px; margin-right:6px; color:#5A5A66; }}
+  .trust-footer a {{ color:#7A7A85; text-decoration:none; }}
+  .trust-footer a:hover {{ color:#B5B5BC; text-decoration:underline; }}
+  @media (max-width: 900px) {{
+    .left {{ display:none; }}
+    .page {{ padding:32px 20px; }}
+  }}
 </style>
 </head>
 <body>
-  <div class="brand"><img src="{_LOGO_URL}" alt="Kryex" /><span>KRYEX</span></div>
-  <div class="card"><div class="body">
-
-    <div id="view-email" class="view active">
-      <h1 id="hello-title">Welcome to Kryex</h1>
-      <p class="sub" id="hello-sub">Sign in to continue to Kryex Code.</p>
-      {_sso_buttons_html()}
-      <div class="field"><label>Email</label><input type="text" id="f-email" placeholder="you@example.com" autocomplete="off"></div>
-      <button type="button" class="primary" id="btn-continue">Continue with email</button>
-      <div class="msg" id="msg-email"></div>
-      <div class="switch-mode">
-        <span id="switch-copy">Don't have an account?</span>
-        <button type="button" class="linklike" id="btn-switch-mode">Sign up</button>
-      </div>
+  <div class="bg-glow"><div class="glow-orb"></div><div class="beam beam-1"></div><div class="beam beam-2"></div><div class="beam beam-3"></div></div>
+  <div class="page">
+    <div class="left">
+      <div class="left-brand"><img src="{_LOGO_URL}" alt="Kryex" /><span>KRYEX</span></div>
+      <h1 class="hero">Build. Govern.<br><span class="accent">Ship</span> with confidence.</h1>
+      <p class="hero-sub">Kryex Code pairs an autonomous coding agent with execution-level governance — every tool call is policy-checked before it ever runs.</p>
+      <div class="feature-list">{_features_html}</div>
     </div>
+    <div class="right">
+      <div class="card"><div class="body">
+        <div class="card-logo"><img src="{_LOGO_URL}" alt="Kryex" /></div>
 
-    <div id="view-signin-pass" class="view">
-      <div class="back-row"><button type="button" data-back="view-email">&larr; Back</button></div>
-      <h1>Enter your password</h1>
-      <p class="as-email">Signing in as <strong id="signin-email-label"></strong></p>
-      {_password_field_html("f-pass", "Password")}
-      <button type="button" class="primary" id="btn-signin">Sign in</button>
-      <div class="msg" id="msg-signin"></div>
+        <div id="view-email" class="view active">
+          <h1 id="hello-title">Welcome back</h1>
+          <p class="sub" id="hello-sub">Sign in to continue to Kryex Code.</p>
+          <div class="field icon-wrap"><label>Email</label>
+            <span class="field-ico"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="4.5" width="19" height="15" rx="2.5"/><path d="m3 6 9 6.5L21 6"/></svg></span>
+            <input type="text" id="f-email" placeholder="you@example.com" autocomplete="off">
+          </div>
+          <button type="button" class="primary" id="btn-continue"><span>Continue with email</span><span class="arrow">&rarr;</span></button>
+          <div class="msg" id="msg-email"></div>
+          {_sso_buttons_html()}
+          <div class="switch-mode">
+            <span id="switch-copy">Don't have an account?</span>
+            <button type="button" class="linklike" id="btn-switch-mode">Sign up</button>
+          </div>
+        </div>
+
+        <div id="view-signin-pass" class="view">
+          <div class="back-row"><button type="button" data-back="view-email">&larr; Back</button></div>
+          <h1>Enter your password</h1>
+          <p class="as-email">Signing in as <strong id="signin-email-label"></strong></p>
+          {_password_field_html("f-pass", "Password")}
+          <button type="button" class="primary" id="btn-signin">Sign in</button>
+          <div class="msg" id="msg-signin"></div>
+        </div>
+
+        <div id="view-otp" class="view">
+          <div class="back-row"><button type="button" data-back="view-email">&larr; Back</button></div>
+          <h1>Check your email</h1>
+          <p class="sub">We sent a verification code to<br><strong id="otp-email"></strong></p>
+          <div class="field"><label>Verification code</label>
+            <input type="text" id="f-otp" class="otp-code" inputmode="numeric" autocomplete="one-time-code"></div>
+          <button type="button" class="primary" id="btn-verify"><span>Verify &amp; continue</span></button>
+          <div style="text-align:center;margin-top:12px;">
+            <button type="button" class="linklike" id="btn-resend">Resend code</button>
+          </div>
+          <div class="msg" id="msg-otp"></div>
+        </div>
+
+        <div id="view-signup-pass" class="view">
+          <h1>Create a password</h1>
+          <p class="sub">Last step — this is what you'll sign in with next time.</p>
+          {_password_field_html("f-newpass", "Password")}
+          {_password_field_html("f-newpass2", "Confirm password")}
+          <button type="button" class="primary" id="btn-register">Create account</button>
+          <div class="msg" id="msg-signup-pass"></div>
+        </div>
+
+        <div id="view-wait" class="view">
+          <h1>Finishing up&hellip;</h1>
+          <p class="sub"><span class="spinner"></span>&nbsp; Signing you in</p>
+        </div>
+
+      </div></div>
     </div>
-
-    <div id="view-otp" class="view">
-      <div class="back-row"><button type="button" data-back="view-email">&larr; Back</button></div>
-      <h1>Check your email</h1>
-      <p class="sub">We sent a verification code to<br><strong id="otp-email"></strong></p>
-      <div class="field"><label>Verification code</label>
-        <input type="text" id="f-otp" class="otp-code" inputmode="numeric" autocomplete="one-time-code"></div>
-      <button type="button" class="primary" id="btn-verify">Verify &amp; continue</button>
-      <div style="text-align:center;margin-top:12px;">
-        <button type="button" class="linklike" id="btn-resend">Resend code</button>
-      </div>
-      <div class="msg" id="msg-otp"></div>
-    </div>
-
-    <div id="view-signup-pass" class="view">
-      <h1>Create a password</h1>
-      <p class="sub">Last step — this is what you'll sign in with next time.</p>
-      {_password_field_html("f-newpass", "Password")}
-      {_password_field_html("f-newpass2", "Confirm password")}
-      <button type="button" class="primary" id="btn-register">Create account</button>
-      <div class="msg" id="msg-signup-pass"></div>
-    </div>
-
-    <div id="view-wait" class="view">
-      <h1>Finishing up&hellip;</h1>
-      <p class="sub"><span class="spinner"></span>&nbsp; Signing you in</p>
-    </div>
-
-  </div></div>
+  </div>
+  <div class="trust-footer">
+    <span><span class="lock">&#128274;</span>Governed execution — nothing runs without a policy check.</span>
+    <a href="https://www.kryexlabs.com/privacy" target="_blank" rel="noopener">Privacy Policy</a>
+    <a href="https://www.kryexlabs.com/terms" target="_blank" rel="noopener">Terms of Service</a>
+  </div>
 <script>
 (function() {{
   var SUPABASE_URL = {json.dumps(SUPABASE_URL)};
