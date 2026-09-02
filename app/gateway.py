@@ -1029,8 +1029,23 @@ def _web_research_tool_call(con, user: dict, cid: str, cname: str, tool: str,
     url = str(args.get("url") or "")
     required = _policy.classify_web_research_action(tool)
     d = _policy.resolve(con, user["sub"], cid, required, tool_row_id=tool_row_id)
+    # Real gap caught on review, not shipped: GOVERNED-WEB-RESEARCH.md §7
+    # documents `query` and `search_backend` as part of every audit
+    # payload, but the query text was never actually included here (only
+    # `url` was) — a compliance reviewer asking "what did the agent
+    # search for" would have found nothing. Fixed: `query` for search
+    # calls, `search_backend` read from the connection's own creds (the
+    # one field about the actual fetch outcome — response size/hash —
+    # is NOT included here, and can't correctly be: this decision fires
+    # BEFORE the real HTTP fetch happens, which runs on the user's own
+    # desktop machine, never on this server, so there is no response to
+    # hash yet. That was over-specified in the original doc relative to
+    # what browser_mcp's own identical audit pattern actually does —
+    # corrected there, not pretended here.)
+    query = str(args.get("query") or "")
     base = {"connection": cname, "tool": tool, "op_class": required,
-            "capability": d["capability"], "reason": d["reason"]}
+            "capability": d["capability"], "reason": d["reason"],
+            "query": query, "search_backend": (creds or {}).get("search_backend", "ddgs")}
 
     if d["decision"] == "deny":
         _policy.audit_event(
