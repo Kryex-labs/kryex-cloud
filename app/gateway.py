@@ -1003,6 +1003,118 @@ def _browser_tool_call(con, user: dict, cid: str, cname: str, tool: str,
     return dict(base, decision="allowed", grant_id=d.get("grant_id"))
 
 
+def _web_research_tool_call(con, user: dict, cid: str, cname: str, tool: str,
+                            args: dict, tool_row_id, creds: dict,
+                            session_id: str | None) -> dict:
+    """The web_research counterpart of _browser_tool_call just above — same
+    decision shapes, same approval-dance, same audit_event calls, classified
+    by _policy.classify_web_research_action instead of classify_browser_
+    action. Two real differences from the browser path, both load-bearing:
+
+    1. EVERY 'fetch' call carries a url and gets domain-checked — unlike
+       browser's navigate-only special case, there's no "acts on whatever
+       page is already loaded" concept here; every fetch is an independent
+       outbound request naming its own destination, so it's checked fresh
+       every time, per GOVERNED-WEB-RESEARCH.md §5 (a policy change between
+       page 2 and page 3 of one multi-page call must only affect page 3
+       onward — this per-call, per-URL check IS that mechanism; the caller
+       — code_agent.py's url_gate callback — invokes this once per URL,
+       never once for a whole multi-page turn).
+    2. A 'fetch' call also gets the SSRF guard (_policy.ssrf_check) — a
+       domain being on the allowlist says nothing about whether it resolves
+       to a private/loopback/metadata address; these are two independent
+       checks, not one implying the other. 'search' calls skip this (they
+       hit the configured search backend, not an arbitrary result URL —
+       nothing here resolves user-influenced input to an IP)."""
+    url = str(args.get("url") or "")
+    required = _policy.classify_web_research_action(tool)
+    d = _policy.resolve(con, user["sub"], cid, required, tool_row_id=tool_row_id)
+    base = {"connection": cname, "tool": tool, "op_class": required,
+            "capability": d["capability"], "reason": d["reason"]}
+
+    if d["decision"] == "deny":
+        _policy.audit_event(
+            con, "agent", user.get("email", user["sub"]), "tool.decision",
+            dict(base, decision="deny", url=url,
+                 grant_id=d.get("grant_id")), session_id=session_id)
+        return dict(base, decision="denied", request_access=True,
+                    hint="ask your admin, or send /v1/tools/access-request")
+
+    if d["decision"] == "approve":
+        existing = con.run(
+            """select id, status, subject from kryex.approvals
+                where kind = 'action_approval'
+                  and requested_by = cast(:uid as uuid)
+                  and subject->>'session_id' = :sid
+                  and subject->>'connection_id' = :cid
+                  and subject->>'tool' = :tool
+                  and subject->>'url' = :url
+                order by id desc limit 1""",
+            uid=user["sub"], sid=session_id or "", cid=cid, tool=tool, url=url)
+        if existing:
+            eid, estatus, _esubject = existing[0]
+            if estatus == "approved":
+                _policy.audit_event(
+                    con, "agent", user.get("email", user["sub"]),
+                    "tool.decision",
+                    dict(base, decision="allow", via="approval",
+                         approval_id=eid, url=url), session_id=session_id)
+                return dict(base, decision="allowed", approval_id=eid)
+            if estatus == "denied":
+                return dict(base, decision="denied",
+                            reason="the held call was denied by an admin",
+                            approval_id=eid)
+            return dict(base, decision="pending_approval", approval_id=eid,
+                        hint="still waiting on admin approval — retry "
+                             "after it's decided or continue with "
+                             "something else")
+
+        ap = con.run(
+            """insert into kryex.approvals
+                   (org_id, kind, subject, requested_by)
+               values (cast(:org as uuid), 'action_approval',
+                       cast(:subj as jsonb), cast(:uid as uuid))
+               returning id""",
+            org=_policy.DEFAULT_ORG, uid=user["sub"],
+            subj=json.dumps({"connection_id": cid, "connection": cname,
+                             "tool": tool, "op_class": required, "url": url,
+                             "session_id": session_id}))
+        _policy.audit_event(
+            con, "agent", user.get("email", user["sub"]), "tool.decision",
+            dict(base, decision="approve", approval_id=ap[0][0], url=url),
+            session_id=session_id)
+        return dict(base, decision="pending_approval", approval_id=ap[0][0],
+                    hint="an approver has been notified — retry after "
+                         "approval or continue with something else")
+
+    # ALLOW on capability — 'fetch' still needs BOTH the domain policy and
+    # the independent SSRF guard before it's actually clear to go; 'search'
+    # has no target URL of its own to check.
+    if tool == "fetch" and url:
+        domain = _policy.browser_domain_check(creds, url)
+        if not domain["allowed"]:
+            _policy.audit_event(
+                con, "agent", user.get("email", user["sub"]), "tool.decision",
+                dict(base, decision="deny", url=url,
+                     domain_reason=domain["reason"],
+                     grant_id=d.get("grant_id")), session_id=session_id)
+            return dict(base, decision="denied", reason=domain["reason"])
+        ssrf = _policy.ssrf_check(url)
+        if not ssrf["allowed"]:
+            _policy.audit_event(
+                con, "agent", user.get("email", user["sub"]), "tool.decision",
+                dict(base, decision="deny", url=url,
+                     ssrf_reason=ssrf["reason"],
+                     grant_id=d.get("grant_id")), session_id=session_id)
+            return dict(base, decision="denied", reason=ssrf["reason"])
+
+    _policy.audit_event(
+        con, "agent", user.get("email", user["sub"]), "tool.decision",
+        dict(base, decision="allow", url=url, grant_id=d.get("grant_id")),
+        session_id=session_id)
+    return dict(base, decision="allowed", grant_id=d.get("grant_id"))
+
+
 @router.post("/v1/tools/call")
 def tool_call(body: dict, user: dict = Depends(license_user)):
     ref = str(body.get("connection") or "")
@@ -1028,6 +1140,10 @@ def tool_call(body: dict, user: dict = Depends(license_user)):
         if ctype == "browser_mcp":
             return _browser_tool_call(con, user, cid, cname, tool, args,
                                       tool_id, creds, session_id)
+
+        if ctype == "web_research":
+            return _web_research_tool_call(con, user, cid, cname, tool, args,
+                                           tool_id, creds, session_id)
 
         sql = str(args.get("sql") or "")
         required = _policy.classify_sql(sql) if tool == "query" else "admin"

@@ -325,7 +325,71 @@ def browser_domain_check(credentials: dict, url: str) -> dict:
     return {"allowed": False, "reason": f"unrecognized domain_mode '{mode}'"}
 
 
-# â”€â”€ Grant resolution â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# See for_ur_refrence/GOVERNED-WEB-RESEARCH.md §2 — web_research is a
+# second instantiation of the SAME connection/grant/domain-policy system
+# browser_mcp already uses. Both tools are read-only by nature (no
+# click/type equivalent exists for a search-and-fetch tool), so both
+# classify to 'read' — an unrecognized tool name still fails closed to
+# 'admin', same invariant as classify_browser_action.
+WEB_RESEARCH_ACTIONS = {"search", "fetch"}
+
+
+def classify_web_research_action(tool: str) -> str:
+    t = (tool or "").strip().lower()
+    if t in WEB_RESEARCH_ACTIONS:
+        return "read"
+    return "admin"
+
+
+# See for_ur_refrence/GOVERNED-WEB-RESEARCH.md §4 — the AUTHORITATIVE SSRF
+# guard (the desktop's own web_research.py carries an independent second
+# copy of this same check as defense in depth, never as a substitute for
+# this one). Resolves the hostname and checks the RESOLVED address, not
+# the hostname string, so a DNS-rebind attack (a public-looking domain
+# that resolves to a private/loopback/metadata address) is still caught —
+# checking the string alone would miss exactly that case.
+_SSRF_METADATA_IP = "169.254.169.254"
+
+
+def ssrf_check(url: str) -> dict:
+    """Returns {"allowed": bool, "reason": str}. Fails CLOSED on any
+    resolution error or unparseable input — same default-deny invariant
+    every other check in this file follows."""
+    import ipaddress
+    import socket
+    from urllib.parse import urlparse
+
+    raw = (url or "").strip()
+    if raw and "://" not in raw:
+        raw = "https://" + raw
+    try:
+        hostname = urlparse(raw).hostname or ""
+    except Exception:
+        hostname = ""
+    if not hostname:
+        return {"allowed": False, "reason": "no resolvable host in URL"}
+
+    try:
+        infos = socket.getaddrinfo(hostname, None)
+    except Exception as e:
+        return {"allowed": False, "reason": f"DNS resolution failed: {e}"}
+    if not infos:
+        return {"allowed": False, "reason": "DNS resolution returned no addresses"}
+
+    for info in infos:
+        ip_str = info[4][0]
+        try:
+            ip = ipaddress.ip_address(ip_str)
+        except ValueError:
+            return {"allowed": False, "reason": f"unparseable resolved address ({ip_str})"}
+        if (str(ip) == _SSRF_METADATA_IP or ip.is_private or ip.is_loopback
+                or ip.is_link_local or ip.is_reserved or ip.is_multicast):
+            return {"allowed": False,
+                    "reason": f"'{hostname}' resolves to a blocked address ({ip_str})"}
+    return {"allowed": True, "reason": "resolves to a public address"}
+
+
+# ── Grant resolution ─────────────────────────────────────────────────────
 def _principal_ids(con, user_id: str):
     """user_id plus every group the user belongs to."""
     gids = con.run(

@@ -92,6 +92,52 @@ def _validate_browser_conn_input(credentials: dict):
     credentials.setdefault("allow_localhost", True)
 
 
+_WEB_RESEARCH_SEARCH_BACKENDS = ("ddgs", "searxng", "custom")
+_WEB_RESEARCH_ENGINES = ("duckduckgo", "google", "bing")
+
+
+def _validate_web_research_conn_input(credentials: dict):
+    """Same domain-policy shape as _validate_browser_conn_input (reused,
+    not reinvented — see GOVERNED-WEB-RESEARCH.md §2), PLUS a search-backend
+    config: which SearchProvider the desktop app should build for this
+    connection. See web_research.py's provider_from_credentials() for the
+    exact shape this must match — kept in sync deliberately, not
+    independently designed on each side."""
+    mode = credentials.get("domain_mode", "full")
+    if mode not in policy.BROWSER_DOMAIN_MODES:
+        raise HTTPException(
+            400, f"domain_mode must be one of "
+                 f"{', '.join(policy.BROWSER_DOMAIN_MODES)}")
+    domains = credentials.get("domains") or []
+    if not isinstance(domains, list) or not all(isinstance(d, str) for d in domains):
+        raise HTTPException(400, "domains must be a list of strings")
+    if mode == "allowlist" and not domains:
+        raise HTTPException(400, "allowlist mode requires at least one domain")
+    credentials["domains"] = domains
+    credentials.setdefault("allow_localhost", True)
+
+    backend = credentials.get("search_backend", "ddgs")
+    if backend not in _WEB_RESEARCH_SEARCH_BACKENDS:
+        raise HTTPException(
+            400, f"search_backend must be one of "
+                 f"{', '.join(_WEB_RESEARCH_SEARCH_BACKENDS)}")
+    credentials["search_backend"] = backend
+    if backend == "ddgs":
+        engines = credentials.get("engines") or ["duckduckgo"]
+        if not isinstance(engines, list) or not all(e in _WEB_RESEARCH_ENGINES for e in engines):
+            raise HTTPException(
+                400, f"engines must be a list drawn from "
+                     f"{', '.join(_WEB_RESEARCH_ENGINES)}")
+        credentials["engines"] = engines
+    elif backend == "searxng":
+        if not credentials.get("searxng_url"):
+            raise HTTPException(400, "searxng_url is required for search_backend=searxng")
+    elif backend == "custom":
+        if not credentials.get("endpoint_url"):
+            raise HTTPException(400, "endpoint_url is required for search_backend=custom")
+        # auth_header is optional — an internal endpoint may not need one
+
+
 class TestBody(BaseModel):
     type: str
     credentials: dict = {}
@@ -118,6 +164,20 @@ BROWSER_TOOL_DEFS = [
     ("close_tab", "Close an open browser tab. Window/tab management, not page interaction.", "read"),
 ]
 
+WEB_RESEARCH_CONN_TYPE = "web_research"
+
+# See for_ur_refrence/GOVERNED-WEB-RESEARCH.md for the full design. Reuses
+# the exact same connection/grant/audit architecture as BROWSER_CONN_TYPE
+# above — this is a second instantiation of that system, not a new one.
+# Unlike the browser tool, web_research is read-only by nature (no
+# click/type equivalent — see the doc's §2 reasoning for why an
+# INTERACT-shaped capability is deliberately NOT invented here), so both
+# rows are 'read'.
+WEB_RESEARCH_TOOL_DEFS = [
+    ("search", "Search the web for a query, subject to this connection's domain policy (applies to which result domains may then be fetched).", "read"),
+    ("fetch", "Fetch and extract clean text from one specific URL, subject to this connection's domain policy and SSRF guard.", "read"),
+]
+
 
 @router.post("/connections/test")
 def test_connection(body: TestBody, admin: dict = Depends(admin_auth)):
@@ -140,6 +200,9 @@ def test_connection(body: TestBody, admin: dict = Depends(admin_auth)):
     if body.type == BROWSER_CONN_TYPE:
         _validate_browser_conn_input(creds)
         return {"ok": True}
+    if body.type == WEB_RESEARCH_CONN_TYPE:
+        _validate_web_research_conn_input(creds)
+        return {"ok": True}
     _validate_conn_input(body.type, creds)
     return policy.db_test(body.type, creds)
 
@@ -147,8 +210,11 @@ def test_connection(body: TestBody, admin: dict = Depends(admin_auth)):
 @router.post("/connections")
 def create_connection(body: ConnBody, admin: dict = Depends(admin_auth)):
     is_browser = body.type == BROWSER_CONN_TYPE
+    is_web_research = body.type == WEB_RESEARCH_CONN_TYPE
     if is_browser:
         _validate_browser_conn_input(body.credentials)
+    elif is_web_research:
+        _validate_web_research_conn_input(body.credentials)
     else:
         _validate_conn_input(body.type, body.credentials)
         # Prove the connection works BEFORE registering — a dead connection
@@ -168,8 +234,9 @@ def create_connection(body: ConnBody, admin: dict = Depends(admin_auth)):
             org=_caller_org(con, admin), type=body.type, name=body.name,
             descr=body.description, creds=json.dumps(body.credentials))
         cid = str(row[0][0])
-        if is_browser:
-            for tool_name, descr, op_class in BROWSER_TOOL_DEFS:
+        if is_browser or is_web_research:
+            tool_defs = BROWSER_TOOL_DEFS if is_browser else WEB_RESEARCH_TOOL_DEFS
+            for tool_name, descr, op_class in tool_defs:
                 con.run(
                     """insert into kryex.connection_tools
                            (connection_id, tool_name, description,
@@ -206,6 +273,12 @@ def create_connection(body: ConnBody, admin: dict = Depends(admin_auth)):
 
 _SAFE_CRED_FIELDS = ("host", "port", "database", "user")  # never 'password'
 _SAFE_BROWSER_CRED_FIELDS = ("domain_mode", "domains", "allow_localhost")
+# 'auth_header' deliberately excluded — for search_backend=custom this can
+# carry a bearer token/API key for an internal endpoint, the same
+# write-only-secret treatment 'password' gets above. Everything else about
+# a web_research connection's config is safe to round-trip to the admin UI.
+_SAFE_WEB_RESEARCH_CRED_FIELDS = ("domain_mode", "domains", "allow_localhost",
+                                   "search_backend", "engines", "searxng_url", "endpoint_url")
 
 
 def _safe_creds(ctype: str, creds: dict) -> dict:
@@ -215,8 +288,14 @@ def _safe_creds(ctype: str, creds: dict) -> dict:
     answering 'what is this actually pointed at'. password stays write-only
     forever: never selected, never returned, by any endpoint. A browser
     connection's domain policy has no secret at all — every field is safe
-    to round-trip to the admin UI."""
-    fields = _SAFE_BROWSER_CRED_FIELDS if ctype == BROWSER_CONN_TYPE else _SAFE_CRED_FIELDS
+    to round-trip to the admin UI. A web_research connection's domain
+    policy is the same, plus its search-backend config minus auth_header."""
+    if ctype == BROWSER_CONN_TYPE:
+        fields = _SAFE_BROWSER_CRED_FIELDS
+    elif ctype == WEB_RESEARCH_CONN_TYPE:
+        fields = _SAFE_WEB_RESEARCH_CRED_FIELDS
+    else:
+        fields = _SAFE_CRED_FIELDS
     return {k: creds.get(k) for k in fields}
 
 
@@ -294,6 +373,15 @@ def update_connection(body: ConnUpdateBody, admin: dict = Depends(admin_auth)):
                 merged = {**existing_creds,
                          **{k: v for k, v in body.credentials.items() if v is not None}}
                 _validate_browser_conn_input(merged)
+            elif ctype == WEB_RESEARCH_CONN_TYPE:
+                # Same "is not None" merge reasoning as the browser branch
+                # above — a web_research connection's config has no secret
+                # worth "leave blank to keep" either (auth_header being the
+                # one exception a future iteration might special-case, same
+                # as password, if that becomes a real editing pain point).
+                merged = {**existing_creds,
+                         **{k: v for k, v in body.credentials.items() if v is not None}}
+                _validate_web_research_conn_input(merged)
             else:
                 merged = {**existing_creds, **{k: v for k, v in body.credentials.items() if v}}
                 _validate_conn_input(ctype, merged)
