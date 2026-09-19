@@ -1457,6 +1457,31 @@ class ToggleBody(BaseModel):
     open_to_all: bool | None = None
 
 
+class ModelLimitsBody(BaseModel):
+    key: str
+    context_window: int | None = None       # tokens; null = unknown (clients guess)
+    max_output_tokens: int | None = None    # tokens; null = unknown
+
+
+@router.post("/models/limits")
+def set_model_limits(body: ModelLimitsBody, admin: dict = Depends(admin_auth)):
+    """Declare a model's real context window / max output so clients stop
+    guessing (they used to assume 32k for every Kryex-served model). Needs
+    migration 017; a separate endpoint so model create/update is untouched."""
+    if body.context_window is not None and not (1000 <= body.context_window <= 10_000_000):
+        raise HTTPException(422, "context_window must be between 1,000 and 10,000,000 tokens")
+    if body.max_output_tokens is not None and not (256 <= body.max_output_tokens <= 1_000_000):
+        raise HTTPException(422, "max_output_tokens must be between 256 and 1,000,000 tokens")
+    with db() as con:
+        if not con.run("select 1 from kryex.gateway_models where key=:k", k=body.key):
+            raise HTTPException(404, "model not found")
+        con.run("""update kryex.gateway_models
+                      set context_window=:cw, max_output_tokens=:mo where key=:k""",
+                cw=body.context_window, mo=body.max_output_tokens, k=body.key)
+    return {"ok": True, "key": body.key, "context_window": body.context_window,
+            "max_output_tokens": body.max_output_tokens}
+
+
 @router.post("/models/toggle")
 def toggle_model(body: ToggleBody, admin: dict = Depends(admin_auth)):
     with db() as con:

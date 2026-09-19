@@ -96,14 +96,54 @@ def _allowed_models(con, user_id: str) -> list:
         uid=user_id)
 
 
+def _model_limits(keys) -> dict:
+    """context_window / max_output_tokens declared per model (migration 017).
+    Read on its own connection and defensively: a database that has not run the
+    migration yet, or any failure here, must never affect the model list itself
+    -- the clients just fall back to treating the window as unknown, exactly as
+    before."""
+    try:
+        with db() as con:
+            rows = con.run(
+                "select key, context_window, max_output_tokens "
+                "from kryex.gateway_models where key = any(:ks)", ks=list(keys))
+    except Exception:
+        return {}
+    out = {}
+    for k, cw, mo in rows:
+        d = {}
+        if cw:
+            d["context_window"] = int(cw)
+        if mo:
+            d["max_output_tokens"] = int(mo)
+        if d:
+            out[k] = d
+    return out
+
+
+def _usage_chunk(rid, created, model_key, tin, tout) -> bytes:
+    """The final OpenAI-style streaming chunk that carries token usage
+    (`choices: []` + `usage`). Clients only get it when they ask for it with
+    stream_options.include_usage -- the desktop app does, and without it every
+    Anthropic/Gemini-translated model reported 0 tokens in and out, so the
+    app could neither show the context meter nor calibrate the model's window."""
+    return ("data: " + json.dumps(
+        {"id": rid, "object": "chat.completion.chunk", "created": created,
+         "model": model_key, "choices": [],
+         "usage": {"prompt_tokens": tin, "completion_tokens": tout,
+                   "total_tokens": tin + tout}}
+    ) + "\n\n").encode()
+
+
 # ── Endpoints ────────────────────────────────────────────────────────────────
 @router.get("/v1/models")
 def list_models(user: dict = Depends(license_user)):
     with db() as con:
         rows = _allowed_models(con, user["sub"])
+    limits = _model_limits([r[0] for r in rows])
     return {"object": "list",
             "data": [{"id": r[0], "object": "model", "owned_by": "kryex",
-                      "display_name": r[1]} for r in rows]}
+                      "display_name": r[1], **limits.get(r[0], {})} for r in rows]}
 
 
 @router.get("/v1/usage/summary")
@@ -265,6 +305,33 @@ def _est(txt) -> int:
     return max(1, len(str(txt)) // 4)
 
 
+# Phrases providers use when a prompt is bigger than the model's context window
+# (Anthropic, OpenAI/Azure, Gemini, Mistral, vLLM). Same list the desktop app uses.
+_TOKEN_LIMIT_PHRASES = (
+    "prompt is too long", "context_length_exceeded", "maximum context length",
+    "too many tokens", "input is too long", "request body is too large",
+    "exceeds the model's", "exceeds the maximum", "reduce the length",
+    "too many input tokens", "token limit", "tokens, however",
+)
+
+
+def _upstream_error(r) -> HTTPException:
+    """The error to raise for a non-200 upstream reply.
+
+    A prompt that is too big for the model is the CLIENT's to fix (compress and
+    retry, and learn the model's real window), so it goes back as a 400 that keeps
+    the provider's wording -- exactly what a directly-configured model would give
+    the app. Everything else stays a 502: to the client a 502 means "the server
+    side had a problem, wait and retry", which is wrong for a size rejection (the
+    app retried it ten times and never compressed)."""
+    text = r.text or ""
+    low = text.lower()
+    if r.status_code in (400, 413) and (any(p in low for p in _TOKEN_LIMIT_PHRASES)
+                                        or ("context" in low and "exceed" in low)):
+        return HTTPException(400, f"Upstream error {r.status_code}: {text[:600]}")
+    return HTTPException(502, f"Upstream error {r.status_code}: {text[:300]}")
+
+
 # ── OpenAI-compatible upstream: pure passthrough ─────────────────────────────
 def _proxy_openai(body, base_url, upstream_model, api_key, user_id, model_key, t0,
                   quota_info=None):
@@ -281,7 +348,7 @@ def _proxy_openai(body, base_url, upstream_model, api_key, user_id, model_key, t
         raise HTTPException(502, f"Upstream unreachable: {e.__class__.__name__}")
     if r.status_code != 200:
         _record(user_id, model_key, 0, 0, t0, "upstream_error")
-        raise HTTPException(502, f"Upstream error {r.status_code}: {r.text[:300]}")
+        raise _upstream_error(r)
 
     if not stream:
         data = r.json()
@@ -459,7 +526,7 @@ def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
         raise HTTPException(502, f"Upstream unreachable: {e.__class__.__name__}")
     if r.status_code != 200:
         _record(user_id, model_key, 0, 0, t0, "upstream_error")
-        raise HTTPException(502, f"Upstream error {r.status_code}: {r.text[:300]}")
+        raise _upstream_error(r)
 
     created = int(datetime.now(timezone.utc).timestamp())
     rid = f"chatcmpl-kryex-{created}"
@@ -557,6 +624,8 @@ def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
                     if sr:
                         stop_reason = sr
             yield chunk({}, finish=_FINISH_MAP.get(stop_reason, "stop"))
+            if (body.get("stream_options") or {}).get("include_usage"):
+                yield _usage_chunk(rid, created, model_key, tin, tout)
             if quota_info:
                 yield ("data: " + json.dumps({"kryex_quota": quota_info}) + "\n\n").encode()
             yield b"data: [DONE]\n\n"
@@ -738,7 +807,7 @@ def _proxy_gemini(body, base_url, upstream_model, api_key, user_id, model_key, t
         raise HTTPException(502, f"Upstream unreachable: {e.__class__.__name__}")
     if r.status_code != 200:
         _record(user_id, model_key, 0, 0, t0, "upstream_error")
-        raise HTTPException(502, f"Upstream error {r.status_code}: {r.text[:300]}")
+        raise _upstream_error(r)
 
     created = int(datetime.now(timezone.utc).timestamp())
     rid = f"chatcmpl-kryex-{created}"
@@ -839,6 +908,8 @@ def _proxy_gemini(body, base_url, upstream_model, api_key, user_id, model_key, t
             finish = "tool_calls" if saw_tool_call else \
                      ("length" if finish_reason_seen == "MAX_TOKENS" else "stop")
             yield chunk({}, finish=finish)
+            if (body.get("stream_options") or {}).get("include_usage"):
+                yield _usage_chunk(rid, created, model_key, tin, tout)
             if quota_info:
                 yield ("data: " + json.dumps({"kryex_quota": quota_info}) + "\n\n").encode()
             yield b"data: [DONE]\n\n"
