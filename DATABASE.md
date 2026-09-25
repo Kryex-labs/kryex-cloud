@@ -152,3 +152,7 @@ to refetch.
 - `update`/`delete` on `kryex.audit_events` (append-only — the compliance story).
 - Hard-delete grant rows (use `revoked_at`; history is evidence).
 - Return `connections.credentials` or `gateway_models.api_key` from any API.
+
+## Migration 019 - usage prompt breakdown
+`kryex.gateway_usage` gains nullable `sys_prompt_tokens`, `sys_tools_tokens`, `mcp_tools_tokens` (estimates, chars/4; NULL = not measured)
+and index `gateway_usage_model_ts_idx (model, ts)`.
