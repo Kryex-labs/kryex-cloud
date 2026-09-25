@@ -46,6 +46,7 @@ _OPENAI_COMPAT = {
     "cerebras":   "https://api.cerebras.ai/v1",
     "deepinfra":  "https://api.deepinfra.com/v1/openai",
     "nvidia":     "https://integrate.api.nvidia.com/v1",
+    "bedrock-key": "https://bedrock-mantle.us-east-1.api.aws/v1",
     "custom":     "",
 }
 PROVIDERS: dict[str, dict] = {
@@ -99,6 +100,8 @@ def infer_provider(kind: str, base_url: str) -> str:
                "generativelanguage.googleapis.com": "gemini", "api.anthropic.com": "anthropic"}
     if host in by_host:
         return by_host[host]
+    if host.startswith("bedrock-mantle.") and host.endswith(".api.aws"):
+        return "bedrock-key"
     if kind == "anthropic":
         return "anthropic"
     if kind == "gemini":
@@ -225,6 +228,32 @@ def _redact(text: str, secrets) -> str:
     return text
 
 
+_BEDROCK_QWEN_CTX = {
+    "qwen.qwen3-coder-next": 262144, "qwen.qwen3-coder-30b-a3b-instruct": 262144,
+    "qwen.qwen3-coder-480b-a35b-instruct": 262144, "qwen.qwen3-next-80b-a3b-instruct": 262144,
+    "qwen.qwen3-vl-235b-a22b-instruct": 262144, "qwen.qwen3-235b-a22b-2507": 65536, "qwen.qwen3-32b": 32768,
+}
+
+
+def _bedrock_error(url: str, status: int, text: str) -> str:
+    """Plain wording for the three failures people actually hit on Bedrock's OpenAI-compatible endpoint."""
+    host = (urlparse(url or "").hostname or "").lower()
+    if not (host.startswith("bedrock-mantle.") and host.endswith(".api.aws")):
+        return ""
+    t = (text or "").lower()
+    if "invalid_api_key" in t or "invalid api key" in t:
+        return "AWS rejected this Bedrock API key. Check it was copied in full and hasn't expired or been revoked."
+    if "access_denied" in t or "not authorized" in t:
+        return ("This key can't use that model. Enable the model for your AWS account in this region "
+                "(Bedrock console, model access) and check the region in the endpoint URL.")
+    if status == 404 and "does not exist" in t:
+        return "Bedrock has no model with that ID in this region. Use Search to pick a valid one."
+    if "does not support" in t and "chat/completions" in t:
+        return ("This model isn't available on Bedrock's OpenAI-compatible API (Claude models, for example, "
+                "aren't). Pick a Qwen, gpt-oss, DeepSeek or similar model.")
+    return ""
+
+
 def _call(method, url, *, headers=None, body=None, secrets=(), timeout=(5, 25)):
     """(status, parsed-json-or-{}, elapsed_ms). Raises _Fail with a plain message."""
     why = guard_url(url)
@@ -244,6 +273,9 @@ def _call(method, url, *, headers=None, body=None, secrets=(), timeout=(5, 25)):
         raise _Fail(f"The endpoint redirected (HTTP {r.status_code}). Use the final URL.")
     text = (r.text or "")[:2_000_000]
     if r.status_code >= 400:
+        nice = _bedrock_error(url, r.status_code, text)
+        if nice:
+            raise _Fail(nice)
         raise _Fail(_redact(f"HTTP {r.status_code}: {text[:300]}", secrets))
     try:
         return r.status_code, (json.loads(text) if text else {}), ms
@@ -419,6 +451,12 @@ def discover_models(cfg: dict) -> dict:
             out.append({"id": m.get("id", ""), "label": m.get("name") or m.get("id", ""),
                         "context_window": ctx, "free": is_free, "vision": vision,
                         "extra": " · ".join(bits)})
+        if provider == "bedrock-key":
+            # Claude is listed but can't be called on this endpoint; sizes aren't reported.
+            out = [o for o in out if not str(o["id"]).startswith("anthropic.")]
+            for o in out:
+                if not o.get("context_window"):
+                    o["context_window"] = _BEDROCK_QWEN_CTX.get(o["id"])
         return {"ok": True, "models": _dedup(out)}
     except _Fail as e:
         return {"ok": False, "error": str(e)}
