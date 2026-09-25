@@ -22,6 +22,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from .main import PUB_KEY_PEM, db
 from . import quota as _quota
+from . import notify as _notify
 
 router = APIRouter()
 
@@ -268,6 +269,13 @@ def request_access(body: dict, user: dict = Depends(license_user)):
                returning id""",
             u=user["sub"], m=model_key)
         if row:
+            try:
+                org = con.run("select coalesce(org_id, cast(:d as uuid))::text, email from kryex.profiles where user_id = cast(:u as uuid)",
+                              u=user["sub"], d=_DEFAULT_ORG)
+                _notify.new_model_request(con, user["sub"], (org[0][1] if org else "") or user.get("email", ""),
+                                          org[0][0] if org else _DEFAULT_ORG, model_key, row[0][0])
+            except Exception:
+                pass
             return {"ok": True, "created": True}
         existing = con.run(
             """select status from kryex.access_requests
@@ -1149,6 +1157,7 @@ def _browser_tool_call(con, user: dict, cid: str, cname: str, tool: str,
             subj=json.dumps({"connection_id": cid, "connection": cname,
                              "tool": tool, "op_class": required, "url": url,
                              "session_id": session_id}))
+        _notify.new_approval(con, ap[0][0], user)
         _policy.audit_event(
             con, "agent", user.get("email", user["sub"]), "tool.decision",
             dict(base, decision="approve", approval_id=ap[0][0], url=url),
@@ -1271,6 +1280,7 @@ def _web_research_tool_call(con, user: dict, cid: str, cname: str, tool: str,
             subj=json.dumps({"connection_id": cid, "connection": cname,
                              "tool": tool, "op_class": required, "url": url,
                              "session_id": session_id}))
+        _notify.new_approval(con, ap[0][0], user)
         _policy.audit_event(
             con, "agent", user.get("email", user["sub"]), "tool.decision",
             dict(base, decision="approve", approval_id=ap[0][0], url=url),
@@ -1403,6 +1413,7 @@ def tool_call(body: dict, user: dict = Depends(license_user)):
                                  "tool": tool, "op_class": required,
                                  "sql": sql[:2000],
                                  "session_id": session_id}))
+            _notify.new_approval(con, ap[0][0], user)
             _policy.audit_event(
                 con, "agent", user.get("email", user["sub"]), "tool.decision",
                 dict(base, decision="approve", approval_id=ap[0][0],
@@ -1463,6 +1474,7 @@ def tool_access_request(body: dict, user: dict = Depends(license_user)):
                returning id""",
             org=_policy.DEFAULT_ORG, uid=user["sub"],
             subj=json.dumps(subj))
+        _notify.new_approval(con, ap[0][0], user)
         _policy.audit_event(
             con, "user", user.get("email", user["sub"]),
             "access_request.created",

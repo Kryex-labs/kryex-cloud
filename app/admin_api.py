@@ -36,6 +36,7 @@ from pydantic import BaseModel
 from .main import db, current_tier, QUOTA_CLASSES, SUPABASE_URL, ANON_KEY, verify_supabase_bearer
 from . import model_config as mc
 from . import quota as quota_mod
+from . import notify
 from . import policy as _model_policy
 
 router = APIRouter(prefix="/admin")
@@ -1051,8 +1052,11 @@ def set_status(body: StatusBody, admin: dict = Depends(admin_auth)):
         raise HTTPException(422, "status must be active|suspended")
     with db() as con:
         _assert_user_in_org(con, body.user_id, _caller_org(con, admin))
+        before = con.run("select status, email from kryex.profiles where user_id=:u", u=body.user_id)
         n = con.run("update kryex.profiles set status=:s where user_id=:u returning user_id",
                     s=body.status, u=body.user_id)
+        if n and before and before[0][0] != body.status:
+            notify.account_status(before[0][1], body.status)
     if not n:
         raise HTTPException(404, "user not found")
     return {"ok": True}
@@ -1388,6 +1392,12 @@ def revoke_device(body: DeviceRevokeBody, admin: dict = Depends(admin_auth)):
                 returning id""", u=body.user_id, d=body.device_id)
         if not n:
             raise HTTPException(404, "device not found")
+        if body.revoked:
+            try:
+                lab = con.run("select label from kryex.devices where user_id = :u and device_id = :d", u=body.user_id, d=body.device_id)
+                notify.device_revoked(notify.user_email(con, body.user_id), (lab[0][0] if lab else "") or "a device")
+            except Exception:
+                pass
         try:
             from . import policy as _policy
             _policy.audit_event(
@@ -1878,14 +1888,17 @@ class GrantBody(BaseModel):
     model_key: str
 
 
-def _auto_resolve_requests(con, user_id: str, model_key: str):
+def _auto_resolve_requests(con, user_id: str, model_key: str, detail: str = "You now have access to it."):
     """Granting access or extending a quota for (user, model) implicitly
     answers any pending access request for that same pair — the admin
-    shouldn't have to separately dismiss it too."""
-    con.run("""update kryex.access_requests set status='granted', resolved_at=now(),
+    shouldn't have to separately dismiss it too. The user is told by email,
+    but only if there really was a request waiting (a plain grant sends nothing)."""
+    answered = con.run("""update kryex.access_requests set status='granted', resolved_at=now(),
                  resolved_by='admin'
-               where user_id=:u and model_key=:m and status='pending'""",
+               where user_id=:u and model_key=:m and status='pending' returning id""",
             u=user_id, m=model_key)
+    for r in answered or []:
+        notify.request_answered(con, user_id, model_key, r[0], True, detail)
 
 
 @router.post("/access/grant")
@@ -1962,6 +1975,12 @@ def set_entitlement(body: EntitlementBody, admin: dict = Depends(admin_auth)):
                        values (:u, :t, 'manual', null)""",
                     u=body.user_id, t=body.tier)
         tier = current_tier(con, body.user_id)
+        try:
+            from datetime import timezone as _tz
+            until = (datetime.now(_tz.utc) + timedelta(days=body.days)).strftime("%Y-%m-%d") if body.days else ""
+            notify.plan_changed(notify.user_email(con, body.user_id), tier, until, "admin")
+        except Exception:
+            pass
     return {"ok": True, "tier": tier}
 
 
@@ -2044,7 +2063,7 @@ def set_quota_override(body: QuotaOverrideBody, admin: dict = Depends(admin_auth
                      limit_tokens=:lt, reset_hours=:rh, window_start=now(),
                      tokens_used=0, updated_at=now(), updated_by='admin'""",
                 u=body.user_id, m=body.model_key, lt=body.limit_tokens, rh=body.reset_hours)
-        _auto_resolve_requests(con, body.user_id, body.model_key)
+        _auto_resolve_requests(con, body.user_id, body.model_key, "Your usage limit was updated.")
     return {"ok": True}
 
 
@@ -2219,8 +2238,10 @@ def dismiss_access_request(body: RequestIdBody, admin: dict = Depends(admin_auth
                  and exists (select 1 from kryex.profiles p
                               where p.user_id = kryex.access_requests.user_id
                                 and {_ORG_SCOPE})
-               returning id""",
+               returning id, user_id::text, model_key""",
             i=body.id, **_org_args(oid))
+        if n:
+            notify.request_answered(con, n[0][1], n[0][2], n[0][0], False)
     if not n:
         raise HTTPException(404, "No pending request with that id")
     return {"ok": True}

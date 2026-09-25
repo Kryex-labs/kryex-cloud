@@ -20,7 +20,7 @@ from pydantic import BaseModel
 from .admin_api import (admin_auth, get_current_admin_email, _caller_org,
                         _issue_invite_link, _send_invite_email)
 from .main import db
-from . import policy, tenancy
+from . import policy, tenancy, notify
 
 router = APIRouter(prefix="/admin")
 
@@ -642,6 +642,8 @@ def decide_approval(body: DecideBody, admin: dict = Depends(admin_auth)):
         policy.audit_event(con, "admin", get_current_admin_email(admin), "approval.decided",
                            {"approval_id": body.id, "approved": body.approve,
                             "kind": kind})
+        # Tell the person who asked (approved or declined). Background, never raises, never affects this answer.
+        notify.approval_answered(con, body.id, uid, kind, subject, body.approve, body.capability)
     return {"ok": True}
 
 

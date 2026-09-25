@@ -296,11 +296,12 @@ def _register_device(con, user_id: str, device_id: str, meta: dict, ip: str) -> 
     resolution.
 
     Never raises: a bookkeeping failure must not stop someone signing in.
+    Returns True when the device was new to this account (the row was inserted), else False.
     """
     if not device_id:
-        return
+        return False
     try:
-        con.run(
+        rows = con.run(
             """insert into kryex.devices
                    (user_id, device_id, label, platform, app_version, last_ip)
                values (:uid, :did, :label, :plat, :ver, :ip)
@@ -312,14 +313,16 @@ def _register_device(con, user_id: str, device_id: str, meta: dict, ip: str) -> 
                                            else kryex.devices.label end,
                        app_version  = case when excluded.app_version <> ''
                                            then excluded.app_version
-                                           else kryex.devices.app_version end""",
+                                           else kryex.devices.app_version end
+               returning (xmax = 0)""",
             uid=user_id, did=device_id,
             label=str(meta.get("label") or "")[:120],
             plat=str(meta.get("platform") or "")[:60],
             ver=str(meta.get("app_version") or "")[:40],
             ip=(ip or "")[:64])
+        return bool(rows and rows[0][0])       # True only when this call created the row: a device new to this account
     except Exception:
-        pass
+        return False
 
 
 # ── Endpoints ────────────────────────────────────────────────────────────────
@@ -492,7 +495,7 @@ def license_exchange(body: ExchangeBody | None = None,
             org_id = str(r[0][0]) if r and r[0][0] else ""
         except Exception:
             pass
-        _register_device(con, user["user_id"], device_id, b.model_dump(), ip)
+        is_new_device = _register_device(con, user["user_id"], device_id, b.model_dump(), ip)
         # A device that was revoked must not simply re-arm itself by signing in
         # again -- otherwise "revoke" means "log out once", which is not a
         # security control. Clearing it is an explicit admin action.
@@ -532,6 +535,13 @@ def license_exchange(body: ExchangeBody | None = None,
                 con, "user", user["email"], "auth.token_issued",
                 {"device_id": device_id, "ip": ip, "label": b.label},
                 org_id=org_id or _policy.DEFAULT_ORG)
+        except Exception:
+            pass
+        # Welcome (first ever sign-in) and new-device alert. Scheduled on a background thread and wrapped so that
+        # nothing here can change what this sign-in returns. See app/notify.py.
+        try:
+            from . import notify as _notify
+            _notify.on_sign_in(con, user["user_id"], user["email"], device_id, b.model_dump(), ip, is_new_device)
         except Exception:
             pass
     return {
@@ -618,6 +628,13 @@ def redeem(body: RedeemBody, user: dict = Depends(verify_supabase_user)):
                values (:uid, :tier, 'coupon', now() + make_interval(days => :days))""",
             uid=user["user_id"], tier=template["tier"], days=template["days"])
         tier = current_tier(con, user["user_id"])
+    try:
+        from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+        from . import notify as _notify
+        _notify.plan_changed(user["email"], template["tier"],
+                             (_dt.now(_tz.utc) + _td(days=template["days"])).strftime("%Y-%m-%d"), "coupon")
+    except Exception:
+        pass
     return {
         "redeemed": code,
         "tier": tier,

@@ -1,0 +1,253 @@
+"""Notification emails: welcome, new-device sign-in, request decisions, plan / account changes, admin alerts.
+
+How mail leaves: kryex-cloud runs where outbound SMTP is blocked, so it makes one HTTPS call to kryex-admin's
+/api/admin/send-notification (which sends through the same Hostinger account as invites and sign-up codes). The words live
+in kryex-admin's lib/notify-mail.js; this module decides WHO gets WHAT and WHEN, and it is built so that it can never get
+in the way of the thing that triggered it:
+
+  * never raises, and never blocks a request: sends run on a background thread;
+  * never sends the same thing twice: a (recipient, kind, ref) row in kryex.email_log is claimed first, and a failed send
+    releases the claim so the next natural moment can retry;
+  * never floods: every kind has a hard per-recipient cap per 24 hours;
+  * never mails test / reserved addresses (`.invalid`, `.test`, `example.*` ...), so fixtures and demos stay silent;
+  * one switch turns it all off: NOTIFICATIONS_DISABLED=1.
+
+Emails carry model NAMES and facts, never token counts.
+"""
+import logging
+import os
+import threading
+from datetime import datetime, timezone
+
+import requests
+
+from .main import db
+
+log = logging.getLogger("kryex.notify")
+
+INTERNAL_EMAIL_SECRET = os.environ.get("INTERNAL_EMAIL_SECRET", "")
+KRYEX_ADMIN_URL = os.environ.get("KRYEX_ADMIN_URL", "https://kryex-admin.vercel.app")
+DISABLED = os.environ.get("NOTIFICATIONS_DISABLED", "") == "1"
+INLINE = False                # tests run sends synchronously so they can assert on them
+ALLOW_TEST_DOMAINS = False    # tests deliver to `.invalid` addresses through a fake transport
+
+_TEST_SUFFIXES = (".invalid", ".test", ".example", ".localhost", ".local")
+_TEST_DOMAINS = {"example.com", "example.org", "example.net", "localhost"}
+
+# Hard cap per recipient per 24 hours, by kind. Dedupe by `ref` handles "the same event twice"; this handles floods.
+CAPS = {"welcome": 1, "new_device": 5, "request_approved": 30, "request_declined": 30, "plan_changed": 10,
+        "account_status": 10, "device_revoked": 10, "admin_request": 60}
+
+SENT, SKIPPED, FAILED = "sent", "skipped", "failed"
+
+
+def suppressed(addr: str) -> bool:
+    a = (addr or "").strip().lower()
+    if "@" not in a:
+        return True
+    dom = a.rsplit("@", 1)[1]
+    if ALLOW_TEST_DOMAINS:
+        return False
+    return dom in _TEST_DOMAINS or dom.endswith(_TEST_SUFFIXES)
+
+
+def _post(kind: str, to: str, data: dict) -> bool:
+    """The one network call. Kept tiny so tests can replace it."""
+    r = requests.post(f"{KRYEX_ADMIN_URL}/api/admin/send-notification",
+                      headers={"X-Internal-Secret": INTERNAL_EMAIL_SECRET},
+                      json={"to": to, "kind": kind, "data": data}, timeout=12)
+    if r.status_code != 200:
+        log.warning("notification %s -> mail route answered %s: %s", kind, r.status_code, r.text[:200])
+    return r.status_code == 200
+
+
+def send(kind: str, to: str, data: dict, ref: str = "") -> str:
+    """Send one notification now. Returns 'sent', 'skipped' (suppressed, capped, duplicate, disabled) or 'failed'.
+    Never raises."""
+    try:
+        to = (to or "").strip().lower()
+        if DISABLED or not INTERNAL_EMAIL_SECRET and not INLINE:
+            return SKIPPED
+        if suppressed(to):
+            return SKIPPED
+        cap = CAPS.get(kind, 20)
+        with db() as con:
+            n = con.run("""select count(*) from kryex.email_log
+                            where to_email = :e and kind = :k and created_at > now() - interval '24 hours'""",
+                        e=to, k=kind)[0][0]
+            if n >= cap:
+                log.info("notification %s to %s skipped: daily cap %s reached", kind, to, cap)
+                return SKIPPED
+            row = con.run("""insert into kryex.email_log (to_email, kind, ref) values (:e, :k, :r)
+                             on conflict (to_email, kind, ref) where ref <> '' do nothing returning id""",
+                          e=to, k=kind, r=ref or "")
+            if not row:
+                return SKIPPED                       # this exact event was already sent (or is being sent)
+            claim = row[0][0]
+        try:
+            ok = bool(_post(kind, to, data))
+        except Exception as e:                       # network down, admin app unreachable, ...
+            log.warning("notification %s to %s failed: %s", kind, to, e)
+            ok = False
+        with db() as con:
+            if ok:
+                con.run("update kryex.email_log set status = 'sent' where id = :i", i=claim)
+            else:
+                con.run("delete from kryex.email_log where id = :i", i=claim)   # release: the next moment can retry
+        return SENT if ok else FAILED
+    except Exception as e:
+        log.warning("notification %s could not be attempted: %s", kind, e)
+        return FAILED
+
+
+def _run(fn, *a, **kw):
+    if INLINE:
+        return fn(*a, **kw)
+    threading.Thread(target=lambda: _safe(fn, *a, **kw), daemon=True, name="kryex-notify").start()
+    return None
+
+
+def _safe(fn, *a, **kw):
+    try:
+        return fn(*a, **kw)
+    except Exception as e:
+        log.warning("notification worker failed: %s", e)
+        return None
+
+
+def send_async(kind: str, to: str, data: dict, ref: str = ""):
+    """Fire and forget: the caller is never slowed down by mail."""
+    return _run(send, kind, to, data, ref)
+
+
+# ── Who, and what to tell them ────────────────────────────────────────────────
+def _welcome_worker(user_id: str, email: str):
+    """The first-ever sign-in of a new account. profiles.welcome_sent_at was already set by the caller (the claim);
+    if the send really fails it is cleared again so the next sign-in tries once more."""
+    from . import quota as _quota
+    try:
+        with db() as con:
+            snap = _quota.limits_snapshot(con, user_id)
+        names = [m["display_name"] for m in (snap or {}).get("models", [])]
+    except Exception as e:
+        log.warning("welcome: could not read the user's models: %s", e)
+        names = []
+    res = send("welcome", email, {"models": [{"name": n} for n in names]}, ref="welcome")
+    if res == FAILED:
+        try:
+            with db() as con:
+                con.run("update kryex.profiles set welcome_sent_at = null where user_id = cast(:u as uuid)", u=user_id)
+        except Exception:
+            pass
+
+
+def on_sign_in(con, user_id: str, email: str, device_id: str, meta: dict, ip: str, is_new_device: bool):
+    """Called from /license/exchange after the licence is decided. Schedules at most a welcome and a new-device alert.
+    Never raises; nothing here can change what the sign-in returns."""
+    try:
+        if DISABLED:
+            return
+        claimed = con.run("""update kryex.profiles set welcome_sent_at = now()
+                              where user_id = cast(:u as uuid) and welcome_sent_at is null returning user_id""", u=user_id)
+        if claimed:
+            _run(_welcome_worker, user_id, email)
+            return          # their first device is covered by the welcome; no "new device" email on top of it
+        if is_new_device and device_id:
+            prior = con.run("select count(*) from kryex.devices where user_id = cast(:u as uuid) and device_id <> :d",
+                            u=user_id, d=device_id)[0][0]
+            if prior >= 1:
+                send_async("new_device", email, {
+                    "device_label": meta.get("label") or "", "platform": meta.get("platform") or "",
+                    "app_version": meta.get("app_version") or "", "ip": ip or "",
+                    "time_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")}, ref=device_id)
+    except Exception as e:
+        log.warning("on_sign_in notifications skipped: %s", e)
+
+
+def user_email(con, user_id: str) -> str:
+    r = con.run("select email from kryex.profiles where user_id = cast(:u as uuid)", u=user_id)
+    return (r[0][0] if r else "") or ""
+
+
+def model_name(con, key: str) -> str:
+    r = con.run("select display_name from kryex.gateway_models where key = :k", k=key)
+    return (r[0][0] if r else "") or key
+
+
+def request_answered(con, user_id: str, model_key: str, request_id, approved: bool, detail: str = ""):
+    """A model request (access or a raised limit) was answered by an admin."""
+    try:
+        email = user_email(con, user_id)
+        name = model_name(con, model_key)
+        if approved:
+            send_async("request_approved", email, {"subject_kind": "model", "name": name, "detail": detail}, ref=f"modelreq-{request_id}")
+        else:
+            send_async("request_declined", email, {"subject_kind": "model", "name": name}, ref=f"modelreq-{request_id}")
+    except Exception as e:
+        log.warning("request_answered skipped: %s", e)
+
+
+def approval_answered(con, approval_id: int, requested_by: str, kind: str, subject: dict, approved: bool, capability: str = ""):
+    """An MCP / database / browser access request, or a held agent action, was decided."""
+    try:
+        email = user_email(con, requested_by)
+        name = (subject or {}).get("connection") or (subject or {}).get("tool") or "the requested access"
+        sk = "action" if kind == "action_approval" else "access"
+        if approved:
+            detail = "" if sk == "action" else (f"You now have {capability} access." if capability else "")
+            send_async("request_approved", email, {"subject_kind": sk, "name": name, "detail": detail}, ref=f"approval-{approval_id}")
+        else:
+            send_async("request_declined", email, {"subject_kind": sk, "name": name}, ref=f"approval-{approval_id}")
+    except Exception as e:
+        log.warning("approval_answered skipped: %s", e)
+
+
+def admins_of(con, org_id: str) -> list:
+    rows = con.run("select distinct lower(email) from kryex.admins where org_id = cast(:o as uuid) and status = 'active'", o=org_id)
+    return [r[0] for r in rows if r[0]]
+
+
+def tell_admins(con, org_id: str, data: dict, ref: str):
+    """A user asked for something. Every active admin of the org that can decide it gets one email."""
+    try:
+        for addr in admins_of(con, org_id):
+            send_async("admin_request", addr, data, ref=ref)
+    except Exception as e:
+        log.warning("tell_admins skipped: %s", e)
+
+
+def new_model_request(con, user_id: str, email: str, org_id: str, model_key: str, request_id):
+    tell_admins(con, org_id, {"request_type": "model", "user_email": email, "name": model_name(con, model_key)},
+                ref=f"modelreq-{request_id}")
+
+
+def new_approval(con, approval_id, user):
+    """Called right after an approvals row is inserted (a held agent action, or a request for connection access)."""
+    try:
+        row = con.run("select kind, subject, org_id::text, requested_by::text from kryex.approvals where id = :i", i=approval_id)
+        if not row:
+            return
+        kind, subject, org_id, uid = row[0]
+        subject = subject if isinstance(subject, dict) else {}
+        email = (user or {}).get("email") or user_email(con, uid)
+        if kind == "action_approval":
+            data = {"request_type": "action", "user_email": email, "name": subject.get("tool") or "an agent action",
+                    "detail": f"On {subject.get('connection') or 'a connection'} ({subject.get('op_class') or 'write'})."}
+        else:
+            data = {"request_type": "access", "user_email": email, "name": subject.get("connection") or "a connection",
+                    "detail": subject.get("capability") or "read", "reason": subject.get("reason") or ""}
+        tell_admins(con, org_id, data, ref=f"approval-{approval_id}")
+    except Exception as e:
+        log.warning("new_approval skipped: %s", e)
+
+
+def plan_changed(email: str, plan: str, until: str = "", source: str = "admin"):
+    send_async("plan_changed", email, {"plan": plan, "until": until, "source": source})
+
+
+def account_status(email: str, status: str, ref: str = ""):
+    send_async("account_status", email, {"status": status})
+
+
+def device_revoked(email: str, label: str):
+    send_async("device_revoked", email, {"device_label": label})      # no ref: a device can be revoked, restored and revoked again
