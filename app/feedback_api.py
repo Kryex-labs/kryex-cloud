@@ -47,6 +47,17 @@ _IMAGE_MAGIC = (
 )
 
 
+def _wf(v):
+    """Text safe for the database: a lone surrogate cannot be stored (or encoded as UTF-8), so it is replaced."""
+    if isinstance(v, str):
+        return v.encode("utf-8", "replace").decode("utf-8")
+    if isinstance(v, dict):
+        return {_wf(k): _wf(x) for k, x in v.items()}
+    if isinstance(v, list):
+        return [_wf(x) for x in v]
+    return v
+
+
 def _decode(b64: str, what: str) -> bytes:
     try:
         return base64.b64decode(b64 or "", validate=True)
@@ -77,6 +88,7 @@ def _clean_context(ctx) -> dict:
 
 @user_router.post("/v1/feedback")
 def submit_feedback(body: dict, user: dict = Depends(license_user)):
+    body = _wf(body)
     message = str(body.get("message") or "").strip()
     if len(message) < MIN_MESSAGE:
         raise HTTPException(422, "Tell us a little about what happened")
