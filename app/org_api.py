@@ -794,7 +794,8 @@ def org_tree(admin: dict = Depends(admin_auth)):
                     group by user_id"""))
         open_models = con.run(
             """select count(*) from kryex.gateway_models
-                where enabled and open_to_all""")[0][0]
+                where enabled and open_to_all
+                  and (org_id is null or org_id = cast(:org as uuid))""", org=oid)[0][0]
         tool_grants = con.run(
             """select g.principal_id, c.name, g.capability, g.approve_first
                  from kryex.grants g

@@ -26,6 +26,10 @@ router = APIRouter()
 
 _UPSTREAM_TIMEOUT = (5, 300)   # connect, read
 
+# A profile with no org counts as belonging to the default org (same convention as admin_api's
+# _ORG_SCOPE). Mirrors policy.DEFAULT_ORG; a test asserts the two stay equal.
+_DEFAULT_ORG = "00000000-0000-0000-0000-000000000001"
+
 
 # ── License auth ─────────────────────────────────────────────────────────────
 def license_user(authorization: str = Header(...)) -> dict:
@@ -84,16 +88,27 @@ def license_user(authorization: str = Header(...)) -> dict:
 
 
 def _allowed_models(con, user_id: str) -> list:
+    """The models this user may call. Models belong to a tenant (org):
+        usable = enabled AND ( an explicit grant to this user
+                               OR (open_to_all AND the model is in the user's own org) )
+    open_to_all therefore means "everyone in the OWNING org", not everyone everywhere. A model
+    with no owner (org_id null) keeps the old behaviour: shared across all orgs. An explicit
+    per-user grant is always honoured, so access an admin already gave never silently vanishes.
+    Row: key, display_name, kind, base_url, upstream_model, api_key, api_version,
+         extra_headers, inputs."""
     return con.run(
         """select m.key, m.display_name, m.kind, m.base_url, m.upstream_model,
-                  m.api_key, m.api_version
+                  m.api_key, m.api_version, m.extra_headers, m.inputs
              from kryex.gateway_models m
+             join kryex.profiles p on p.user_id = cast(:uid as uuid)
             where m.enabled
-              and (m.open_to_all
-                   or exists (select 1 from kryex.user_model_access a
-                               where a.model_key = m.key and a.user_id = :uid))
+              and (exists (select 1 from kryex.user_model_access a
+                            where a.model_key = m.key and a.user_id = cast(:uid as uuid))
+                   or (m.open_to_all
+                       and (m.org_id is null
+                            or m.org_id = coalesce(p.org_id, cast(:dorg as uuid)))))
             order by m.key""",
-        uid=user_id)
+        uid=user_id, dorg=_DEFAULT_ORG)
 
 
 def _model_limits(keys) -> dict:
@@ -143,7 +158,8 @@ def list_models(user: dict = Depends(license_user)):
     limits = _model_limits([r[0] for r in rows])
     return {"object": "list",
             "data": [{"id": r[0], "object": "model", "owned_by": "kryex",
-                      "display_name": r[1], **limits.get(r[0], {})} for r in rows]}
+                      "display_name": r[1], **limits.get(r[0], {}),
+                      **({"inputs": r[8]} if r[8] else {})} for r in rows]}
 
 
 @router.get("/v1/usage/summary")
@@ -191,7 +207,13 @@ def request_access(body: dict, user: dict = Depends(license_user)):
     if not model_key:
         raise HTTPException(422, "model_key required")
     with db() as con:
-        if not con.run("select 1 from kryex.gateway_models where key=:k", k=model_key):
+        if not con.run(
+                """select 1 from kryex.gateway_models m
+                    join kryex.profiles p on p.user_id = cast(:u as uuid)
+                   where m.key = :k
+                     and (m.org_id is null
+                          or m.org_id = coalesce(p.org_id, cast(:dorg as uuid)))""",
+                k=model_key, u=user["sub"], dorg=_DEFAULT_ORG):
             raise HTTPException(404, f"Unknown model '{model_key}'")
         row = con.run(
             """insert into kryex.access_requests(user_id, model_key)
@@ -230,7 +252,7 @@ async def chat_completions(request: Request, user: dict = Depends(license_user))
                            "Request access from your admin, or pick another model.",
                 "model": model_key,
             })
-        _, _, kind, base_url, upstream_model, api_key, api_version = rows[0]
+        _, _, kind, base_url, upstream_model, api_key, api_version, extra_headers, _inputs = rows[0]
 
         # Admin-set per-user-per-model override takes precedence over the
         # tier-based global daily quota for this model when present. Checked
@@ -264,12 +286,13 @@ async def chat_completions(request: Request, user: dict = Depends(license_user))
     t0 = time.time()
     if kind == "anthropic":
         return _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
-                                user_id, model_key, t0, quota_info)
+                                user_id, model_key, t0, quota_info, extra_headers=extra_headers)
     if kind == "gemini":
         return _proxy_gemini(body, base_url, upstream_model, api_key,
-                             user_id, model_key, t0, quota_info)
+                             user_id, model_key, t0, quota_info, extra_headers=extra_headers)
     return _proxy_openai(body, base_url, upstream_model, api_key,
-                         user_id, model_key, t0, quota_info)
+                         user_id, model_key, t0, quota_info, extra_headers=extra_headers,
+                         azure=(kind == "azure-openai"), api_version=api_version)
 
 
 # ── Accounting ───────────────────────────────────────────────────────────────
@@ -334,14 +357,25 @@ def _upstream_error(r) -> HTTPException:
 
 # ── OpenAI-compatible upstream: pure passthrough ─────────────────────────────
 def _proxy_openai(body, base_url, upstream_model, api_key, user_id, model_key, t0,
-                  quota_info=None):
+                  quota_info=None, extra_headers=None, azure=False, api_version=""):
     up_body = dict(body)
     up_body["model"] = upstream_model
     stream = bool(up_body.get("stream"))
+    base = base_url.rstrip("/")
+    if azure:
+        # Azure OpenAI: the model is a DEPLOYMENT in the URL, the key goes in `api-key`, and an
+        # api-version is required. base_url may be the bare resource endpoint or a full
+        # ".../deployments/<name>" path (same two shapes the desktop app accepts).
+        ver = api_version or "2024-06-01"
+        url = (f"{base}?api-version={ver}" if "/deployments/" in base
+               else f"{base}/openai/deployments/{upstream_model}/chat/completions?api-version={ver}")
+        headers = {"api-key": api_key, "Content-Type": "application/json"}
+    else:
+        url = f"{base}/chat/completions"
+        headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+    headers.update(extra_headers or {})      # custom headers (APIM, corporate gateways)
     try:
-        r = requests.post(f"{base_url.rstrip('/')}/chat/completions",
-                          headers={"Authorization": f"Bearer {api_key}",
-                                   "Content-Type": "application/json"},
+        r = requests.post(url, headers=headers,
                           json=up_body, stream=stream, timeout=_UPSTREAM_TIMEOUT)
     except requests.RequestException as e:
         _record(user_id, model_key, 0, 0, t0, "upstream_error")
@@ -487,7 +521,7 @@ def _openai_messages_to_anthropic(messages):
 
 # ── Anthropic-style upstream: OpenAI <-> Messages translation ────────────────
 def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
-                     user_id, model_key, t0, quota_info=None):
+                     user_id, model_key, t0, quota_info=None, extra_headers=None):
     msgs, system = _openai_messages_to_anthropic(body.get("messages"))
     up = {"model": upstream_model,
           "max_tokens": int(body.get("max_tokens") or 4096),
@@ -517,6 +551,7 @@ def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
         headers["Authorization"] = f"Bearer {api_key}"
         if api_version:
             url = f"{url}?api-version={api_version}"
+    headers.update(extra_headers or {})      # custom headers (APIM, corporate gateways)
 
     try:
         r = requests.post(url, headers=headers, json=up,
@@ -768,7 +803,7 @@ def _gemini_native_base(base_url):
 
 
 def _proxy_gemini(body, base_url, upstream_model, api_key, user_id, model_key, t0,
-                  quota_info=None):
+                  quota_info=None, extra_headers=None):
     contents, system_parts = _openai_messages_to_gemini(body.get("messages"))
     up = {"contents": contents}
     if system_parts:
@@ -800,7 +835,7 @@ def _proxy_gemini(body, base_url, upstream_model, api_key, user_id, model_key, t
         url = f"{base}/v1beta/models/{upstream_model}:generateContent?key={api_key}"
 
     try:
-        r = requests.post(url, headers={"Content-Type": "application/json"}, json=up,
+        r = requests.post(url, headers={"Content-Type": "application/json", **(extra_headers or {})}, json=up,
                           stream=stream, timeout=_UPSTREAM_TIMEOUT)
     except requests.RequestException as e:
         _record(user_id, model_key, 0, 0, t0, "upstream_error")

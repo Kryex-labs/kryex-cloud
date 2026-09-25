@@ -25,6 +25,7 @@ exactly what this file used before and is why it's gone now).
 
 Upstream api_key material is NEVER returned — masked to last 4 chars.
 """
+import json
 import os
 from datetime import date, timedelta
 
@@ -33,6 +34,8 @@ from fastapi import APIRouter, Depends, HTTPException, Header
 from pydantic import BaseModel
 
 from .main import db, current_tier, QUOTA_CLASSES, SUPABASE_URL, ANON_KEY, verify_supabase_bearer
+from . import model_config as mc
+from . import policy as _model_policy
 
 router = APIRouter(prefix="/admin")
 
@@ -1395,60 +1398,221 @@ def revoke_device(body: DeviceRevokeBody, admin: dict = Depends(admin_auth)):
     return {"ok": True, "revoked": body.revoked}
 
 
-# ── Model catalog ────────────────────────────────────────────────────────────
+# ── Model catalog (tenant-scoped) ────────────────────────────────────────────
+# Every model belongs to ONE org (gateway_models.org_id). An admin only sees and changes their
+# own org's models; another org's model answers with the same 404 as a model that does not
+# exist, so its existence is not disclosed. Models with no owner (org_id null) are the old shared
+# ones: visible read-only to every admin, changeable by no tenant admin.
+#
+# Configuring a model does not expose it. A new model is created DISABLED; turning it on
+# ("enabled") gives it to everyone in the org (open_to_all), or, if the admin restricts it, only
+# to the users granted it on the access page. API keys are never returned and never logged.
 def _mask(k: str) -> str:
     return ("•" * 8 + k[-4:]) if k and len(k) > 4 else "••••"
+
+
+def _hint(k: str) -> str:
+    return ("…" + k[-4:]) if k and len(k) >= 4 else ("…" if k else "")
+
+
+_MODEL_SELECT = """m.key, m.display_name, m.provider, m.kind, m.base_url, m.upstream_model,
+        m.api_key, m.api_version, m.extra_headers, m.inputs, m.enabled, m.open_to_all,
+        m.context_window, m.max_output_tokens, m.created_at::text, m.org_id"""
+
+
+def _dict_of(v) -> dict:
+    if isinstance(v, dict):
+        return v
+    if isinstance(v, str):
+        try:
+            d = json.loads(v)
+            return d if isinstance(d, dict) else {}
+        except ValueError:
+            return {}
+    return {}
+
+
+def _public_model(r, usage: dict, grants: dict) -> dict:
+    (key, name, provider, kind, base, up, api_key, ver, hdrs, inputs, enabled, open_all,
+     cw, mo, created, org_id) = r
+    hdrs = _dict_of(hdrs)
+    return {
+        "key": key, "label": name, "display_name": name,
+        "provider": provider or mc.infer_provider(kind, base),
+        "kind": kind, "base_url": base, "model_id": up, "upstream_model": up,
+        "api_key": mc.MASK if api_key else "", "api_key_hint": _hint(api_key),
+        "api_key_masked": _mask(api_key),
+        "api_version": ver, "extra_headers": {k: mc.MASK for k in hdrs},
+        "inputs": inputs or "", "enabled": bool(enabled), "open_to_all": bool(open_all),
+        "access": "org" if open_all else "selected",
+        "context_window": cw, "max_output_tokens": mo, "created_at": created,
+        "shared": org_id is None, "editable": org_id is not None,
+        "usage": usage.get(key, {"tin": 0, "tout": 0, "users": 0}),
+        "granted_users": grants.get(key, 0),
+    }
+
+
+def _list_models(con, oid: str) -> dict:
+    rows = con.run(
+        f"""select {_MODEL_SELECT} from kryex.gateway_models m
+             where m.org_id = cast(:o as uuid) or m.org_id is null
+             order by lower(m.display_name), m.key""", o=oid)
+    keys = [r[0] for r in rows]
+    usage, grants = {}, {}
+    if keys:
+        usage = {r[0]: {"tin": int(r[1] or 0), "tout": int(r[2] or 0), "users": int(r[3] or 0)}
+                 for r in con.run(
+            f"""select u.model, sum(u.tokens_in), sum(u.tokens_out), count(distinct u.user_id)
+                  from kryex.gateway_usage u join kryex.profiles p on p.user_id = u.user_id
+                 where u.model = any(:ks) and {_ORG_SCOPE} group by u.model""",
+            ks=keys, **_org_args(oid))}
+        grants = {r[0]: int(r[1]) for r in con.run(
+            f"""select a.model_key, count(*) from kryex.user_model_access a
+                  join kryex.profiles p on p.user_id = a.user_id
+                 where a.model_key = any(:ks) and {_ORG_SCOPE} group by a.model_key""",
+            ks=keys, **_org_args(oid))}
+    return {"models": [_public_model(r, usage, grants) for r in rows],
+            "supported_providers": sorted(mc.PROVIDERS),
+            "unsupported_providers": mc.NOT_SUPPORTED}
 
 
 @router.get("/models")
 def models(admin: dict = Depends(admin_auth)):
     with db() as con:
-        rows = con.run("""select key, display_name, kind, base_url, upstream_model,
-                                 api_key, api_version, enabled, open_to_all, created_at::text
-                            from kryex.gateway_models order by key""")
-        usage = {r[0]: {"tin": r[1], "tout": r[2], "users": r[3]} for r in con.run(
-            """select model, sum(tokens_in), sum(tokens_out), count(distinct user_id)
-                 from kryex.gateway_usage group by model""")}
-    return {"models": [{
-        "key": r[0], "display_name": r[1], "kind": r[2], "base_url": r[3],
-        "upstream_model": r[4], "api_key_masked": _mask(r[5]), "api_version": r[6],
-        "enabled": r[7], "open_to_all": r[8], "created_at": r[9],
-        "usage": usage.get(r[0], {"tin": 0, "tout": 0, "users": 0}),
-    } for r in rows]}
+        return _list_models(con, _caller_org(con, admin))
+
+
+def _own_model(con, oid: str, key: str):
+    """The row for one of THIS org's models. 404 for anything else that is not visible to the
+    caller, 403 for a shared (ownerless) model that only Kryex can change."""
+    rows = con.run(
+        f"""select {_MODEL_SELECT} from kryex.gateway_models m
+             where m.key = :k and (m.org_id = cast(:o as uuid) or m.org_id is null)""", k=key, o=oid)
+    if not rows:
+        raise HTTPException(404, "model not found")
+    if rows[0][15] is None:
+        raise HTTPException(403, "This is a shared Kryex model. Only Kryex can change it.")
+    return rows[0]
+
+
+def _assert_model_visible(con, oid: str, key: str, message: str = "model not found") -> None:
+    """The model exists AND belongs to the caller's org (or is shared). Used before granting
+    access or setting a quota, so one tenant can never wire its users to another tenant's model."""
+    if not con.run(
+            """select 1 from kryex.gateway_models
+                where key = :k and (org_id = cast(:o as uuid) or org_id is null)""", k=key, o=oid):
+        raise HTTPException(404, message)
+
+
+def _model_prefix(con, oid: str) -> str:
+    row = con.run("select name, settings from kryex.orgs where id = cast(:o as uuid)", o=oid)
+    if not row:
+        return "org"
+    return str(_dict_of(row[0][1]).get("model_prefix") or row[0][0] or "org")
 
 
 class ModelBody(BaseModel):
-    key: str
-    display_name: str
-    kind: str = "openai"
-    base_url: str
-    upstream_model: str
-    api_key: str = ""            # empty on update = keep existing
-    api_version: str = ""
-    enabled: bool = True
-    open_to_all: bool = False
+    """None = "not sent": on an update the stored value is kept. An explicit empty string means
+    "cleared" (for the endpoint that means the provider's default)."""
+    key: str = ""                       # empty = create a new model
+    label: str | None = None
+    display_name: str | None = None     # the old console's name for label
+    provider: str = ""
+    kind: str = ""                      # old console only: used to infer a provider when none is given
+    model_id: str | None = None
+    upstream_model: str | None = None   # the old console's name for model_id
+    api_key: str = ""                   # empty or masked on update = keep the stored key
+    base_url: str | None = None
+    api_version: str | None = None
+    extra_headers: dict | None = None   # a masked value keeps that header's stored value
+    inputs: str | None = None           # text | image | image+pdf ('' = unknown)
+    enabled: bool | None = None
+    open_to_all: bool | None = None
+    clone_from: str = ""                # add another model that shares this model's saved key
+
+
+def _merge_headers(sent: dict, stored: dict) -> tuple[dict, str]:
+    out = {}
+    for name, val in (sent or {}).items():
+        if val == mc.MASK:
+            if name not in stored:
+                return {}, f"Re-enter the value for the '{name}' header."
+            out[name] = stored[name]
+        else:
+            out[name] = val
+    return out, ""
+
+
+def _save_model(con, oid: str, body: ModelBody, admin: dict) -> dict:
+    existing = _own_model(con, oid, body.key) if body.key else None
+    source = _own_model(con, oid, body.clone_from) if body.clone_from else None
+    base_row = existing or source
+
+    def sent(*vals, kept=""):
+        for v in vals:
+            if v is not None:
+                return str(v).strip()
+        return kept
+    label = sent(body.label, body.display_name, kept=existing[1] if existing else "")
+    model_id = sent(body.model_id, body.upstream_model, kept=existing[5] if existing else "")
+    base_in = sent(body.base_url, kept=existing[4] if existing else "")
+    ver_in = sent(body.api_version, kept=existing[7] if existing else "")
+    was_provider = ((existing[2] or mc.infer_provider(existing[3], existing[4])) if existing else "")
+    provider = (body.provider or was_provider
+                or (mc.infer_provider(body.kind, body.base_url or "") if body.kind else "")).strip()
+    if existing and body.provider and body.provider != was_provider:
+        raise HTTPException(422, "Provider is fixed after creation. Add a new model instead.")
+    stored_key = base_row[6] if base_row else ""
+    stored_hdrs = _dict_of(base_row[8]) if base_row else {}
+    typed = "" if body.api_key in ("", mc.MASK) else body.api_key.strip()
+    api_key = typed or stored_key
+    sent_hdrs = body.extra_headers if body.extra_headers is not None else {k: mc.MASK for k in stored_hdrs}
+    headers, herr = _merge_headers(sent_hdrs, stored_hdrs)
+    if herr:
+        raise HTTPException(422, herr)
+    inputs = body.inputs if body.inputs is not None else (existing[9] if existing else "")
+    cfg = {"label": label, "provider": provider, "model_id": model_id, "api_key": api_key,
+           "base_url": base_in, "api_version": ver_in, "extra_headers": headers,
+           "inputs": inputs}
+    err = mc.validate(cfg)
+    if err:
+        raise HTTPException(422, err)
+    kind = mc.provider_kind(provider)
+    base_url = mc.effective_base_url(provider, base_in)
+    version = ver_in or (mc.PROVIDERS[provider].get("api_version", "") if provider == "azure-openai" else "")
+    hdr_json = json.dumps(headers)
+    if existing:
+        con.run("""update kryex.gateway_models set
+                      display_name=:d, kind=:kd, provider=:pv, base_url=:b, upstream_model=:um,
+                      api_key=:ak, api_version=:av, extra_headers=cast(:h as jsonb), inputs=:inp,
+                      enabled=coalesce(:en, enabled), open_to_all=coalesce(:oa, open_to_all)
+                    where key=:k and org_id = cast(:o as uuid)""",
+                d=label, kd=kind, pv=provider, b=base_url, um=model_id, ak=api_key, av=version,
+                h=hdr_json, inp=inputs, en=body.enabled, oa=body.open_to_all, k=body.key, o=oid)
+        key, created = body.key, False
+    else:
+        taken = {r[0] for r in con.run("select key from kryex.gateway_models")}
+        key = mc.new_model_key(_model_prefix(con, oid), label or model_id, taken)
+        con.run("""insert into kryex.gateway_models
+                     (key, display_name, kind, provider, base_url, upstream_model, api_key,
+                      api_version, extra_headers, inputs, enabled, open_to_all, org_id)
+                   values (:k,:d,:kd,:pv,:b,:um,:ak,:av,cast(:h as jsonb),:inp,:en,:oa,cast(:o as uuid))""",
+                k=key, d=label, kd=kind, pv=provider, b=base_url, um=model_id, ak=api_key, av=version,
+                h=hdr_json, inp=inputs or "",
+                en=bool(body.enabled) if body.enabled is not None else False,
+                oa=bool(body.open_to_all) if body.open_to_all is not None else True, o=oid)
+        created = True
+    _model_policy.audit_event(
+        con, "admin", get_current_admin_email(admin),
+        "model.created" if created else "model.updated",
+        {"key": key, "provider": provider, "model_id": model_id}, org_id=oid)
+    return {"ok": True, "key": key, "created": created}
 
 
 @router.post("/models")
 def upsert_model(body: ModelBody, admin: dict = Depends(admin_auth)):
-    if body.kind not in ("openai", "anthropic"):
-        raise HTTPException(422, "kind must be openai|anthropic")
     with db() as con:
-        exists = con.run("select api_key from kryex.gateway_models where key=:k", k=body.key)
-        api_key = body.api_key or (exists[0][0] if exists else "")
-        if not api_key:
-            raise HTTPException(422, "api_key required for a new model")
-        con.run("""insert into kryex.gateway_models
-                     (key, display_name, kind, base_url, upstream_model,
-                      api_key, api_version, enabled, open_to_all)
-                   values (:k,:d,:kd,:b,:um,:ak,:av,:en,:oa)
-                   on conflict (key) do update set
-                     display_name=:d, kind=:kd, base_url=:b, upstream_model=:um,
-                     api_key=:ak, api_version=:av, enabled=:en, open_to_all=:oa""",
-                k=body.key, d=body.display_name, kd=body.kind, b=body.base_url,
-                um=body.upstream_model, ak=api_key, av=body.api_version,
-                en=body.enabled, oa=body.open_to_all)
-    return {"ok": True, "key": body.key}
+        return _save_model(con, _caller_org(con, admin), body, admin)
 
 
 class ToggleBody(BaseModel):
@@ -1457,45 +1621,127 @@ class ToggleBody(BaseModel):
     open_to_all: bool | None = None
 
 
+@router.post("/models/toggle")
+def toggle_model(body: ToggleBody, admin: dict = Depends(admin_auth)):
+    """Enable / disable a model, and choose who gets it while enabled: everyone in the org
+    (open_to_all) or only the users granted it."""
+    with db() as con:
+        oid = _caller_org(con, admin)
+        _own_model(con, oid, body.key)
+        if body.enabled is not None:
+            con.run("update kryex.gateway_models set enabled=:v where key=:k and org_id = cast(:o as uuid)",
+                    v=body.enabled, k=body.key, o=oid)
+        if body.open_to_all is not None:
+            con.run("update kryex.gateway_models set open_to_all=:v where key=:k and org_id = cast(:o as uuid)",
+                    v=body.open_to_all, k=body.key, o=oid)
+        row = con.run("select enabled, open_to_all from kryex.gateway_models where key=:k", k=body.key)
+        _model_policy.audit_event(
+            con, "admin", get_current_admin_email(admin), "model.access_changed",
+            {"key": body.key, "enabled": row[0][0], "open_to_all": row[0][1]}, org_id=oid)
+    return {"ok": True, "enabled": row[0][0], "open_to_all": row[0][1],
+            "access": "org" if row[0][1] else "selected"}
+
+
+class KeyBody(BaseModel):
+    key: str
+
+
+@router.post("/models/delete")
+def delete_model(body: KeyBody, admin: dict = Depends(admin_auth)):
+    """Remove one of this org's models. Per-user grants, quota overrides and pending access
+    requests for it go with it (foreign keys). Past usage rows are kept as history."""
+    with db() as con:
+        oid = _caller_org(con, admin)
+        row = _own_model(con, oid, body.key)
+        n = con.run("select count(*) from kryex.user_model_access where model_key=:k", k=body.key)[0][0]
+        con.run("delete from kryex.gateway_models where key=:k and org_id = cast(:o as uuid)", k=body.key, o=oid)
+        _model_policy.audit_event(
+            con, "admin", get_current_admin_email(admin), "model.deleted",
+            {"key": body.key, "provider": row[2], "model_id": row[5], "grants_removed": int(n)}, org_id=oid)
+    return {"ok": True, "grants_removed": int(n)}
+
+
 class ModelLimitsBody(BaseModel):
     key: str
-    context_window: int | None = None       # tokens; null = unknown (clients guess)
+    context_window: int | None = None       # tokens; null = unknown (clients learn it)
     max_output_tokens: int | None = None    # tokens; null = unknown
 
 
 @router.post("/models/limits")
 def set_model_limits(body: ModelLimitsBody, admin: dict = Depends(admin_auth)):
-    """Declare a model's real context window / max output so clients stop
-    guessing (they used to assume 32k for every Kryex-served model). Needs
-    migration 017; a separate endpoint so model create/update is untouched."""
+    """Declare a model's real context window / max output when it is known for certain (an
+    override: clients normally learn it). A separate endpoint so create/update stays simple."""
     if body.context_window is not None and not (1000 <= body.context_window <= 10_000_000):
         raise HTTPException(422, "context_window must be between 1,000 and 10,000,000 tokens")
     if body.max_output_tokens is not None and not (256 <= body.max_output_tokens <= 1_000_000):
         raise HTTPException(422, "max_output_tokens must be between 256 and 1,000,000 tokens")
     with db() as con:
-        if not con.run("select 1 from kryex.gateway_models where key=:k", k=body.key):
-            raise HTTPException(404, "model not found")
+        oid = _caller_org(con, admin)
+        _own_model(con, oid, body.key)
         con.run("""update kryex.gateway_models
-                      set context_window=:cw, max_output_tokens=:mo where key=:k""",
-                cw=body.context_window, mo=body.max_output_tokens, k=body.key)
+                      set context_window=:cw, max_output_tokens=:mo
+                    where key=:k and org_id = cast(:o as uuid)""",
+                cw=body.context_window, mo=body.max_output_tokens, k=body.key, o=oid)
     return {"ok": True, "key": body.key, "context_window": body.context_window,
             "max_output_tokens": body.max_output_tokens}
 
 
-@router.post("/models/toggle")
-def toggle_model(body: ToggleBody, admin: dict = Depends(admin_auth)):
+def _resolve_cfg(con, oid: str, key: str, m: dict) -> dict:
+    """The config to test or search with: what is typed on the page, with anything left blank
+    or masked filled in from the saved model (so 'Test' works on a model whose key you never
+    re-typed). The secret itself never leaves the server."""
+    m = m or {}
+    base = _own_model(con, oid, key) if key else None
+    stored_hdrs = _dict_of(base[8]) if base else {}
+    cfg = {"provider": (base[2] or mc.infer_provider(base[3], base[4])) if base else "",
+           "model_id": base[5] if base else "", "api_key": base[6] if base else "",
+           "base_url": base[4] if base else "", "api_version": base[7] if base else "",
+           "extra_headers": dict(stored_hdrs), "inputs": base[9] if base else ""}
+    for k in ("provider", "model_id", "base_url", "api_version"):
+        if str(m.get(k) or "").strip():
+            cfg[k] = str(m[k]).strip()
+    if not cfg["model_id"] and str(m.get("upstream_model") or "").strip():
+        cfg["model_id"] = str(m["upstream_model"]).strip()
+    if m.get("api_key") not in (None, "", mc.MASK):
+        cfg["api_key"] = str(m["api_key"]).strip()
+    if isinstance(m.get("extra_headers"), dict):
+        merged, herr = _merge_headers(m["extra_headers"], stored_hdrs)
+        if herr:
+            raise HTTPException(422, herr)
+        cfg["extra_headers"] = merged
+    return cfg
+
+
+class ModelTestBody(BaseModel):
+    key: str = ""                # a saved model to fill blanks and masked values from
+    model: dict = {}
+
+
+@router.post("/models/test")
+def test_model(body: ModelTestBody, admin: dict = Depends(admin_auth)):
+    """Send a tiny 'Hi' to the provider exactly as the gateway would. Runs from the server
+    (never the browser), and only to public endpoints."""
     with db() as con:
-        if body.enabled is not None:
-            con.run("update kryex.gateway_models set enabled=:v where key=:k",
-                    v=body.enabled, k=body.key)
-        if body.open_to_all is not None:
-            con.run("update kryex.gateway_models set open_to_all=:v where key=:k",
-                    v=body.open_to_all, k=body.key)
-        row = con.run("select enabled, open_to_all from kryex.gateway_models where key=:k",
-                      k=body.key)
-    if not row:
-        raise HTTPException(404, "model not found")
-    return {"ok": True, "enabled": row[0][0], "open_to_all": row[0][1]}
+        cfg = _resolve_cfg(con, _caller_org(con, admin), body.key or str((body.model or {}).get("key") or ""), body.model)
+    return mc.test_connection(cfg)      # the network call happens after the database is released
+
+
+class ModelDiscoverBody(BaseModel):
+    key: str = ""
+    provider: str = ""
+    api_key: str = ""
+    base_url: str = ""
+    extra_headers: dict | None = None
+
+
+@router.post("/models/discover")
+def discover_models(body: ModelDiscoverBody, admin: dict = Depends(admin_auth)):
+    """'Search models': ask the provider for its own list (no chat call, no tokens spent)."""
+    with db() as con:
+        cfg = _resolve_cfg(con, _caller_org(con, admin), body.key,
+                           {"provider": body.provider, "api_key": body.api_key, "base_url": body.base_url,
+                            **({"extra_headers": body.extra_headers} if body.extra_headers is not None else {})})
+    return mc.discover_models(cfg)
 
 
 # ── Per-user access grants ───────────────────────────────────────────────────
@@ -1517,7 +1763,9 @@ def _auto_resolve_requests(con, user_id: str, model_key: str):
 @router.post("/access/grant")
 def grant(body: GrantBody, admin: dict = Depends(admin_auth)):
     with db() as con:
-        _assert_user_in_org(con, body.user_id, _caller_org(con, admin))
+        oid = _caller_org(con, admin)
+        _assert_user_in_org(con, body.user_id, oid)
+        _assert_model_visible(con, oid, body.model_key)
         con.run("""insert into kryex.user_model_access(user_id, model_key)
                    values (:u,:m) on conflict do nothing""",
                 u=body.user_id, m=body.model_key)
@@ -1645,9 +1893,9 @@ def set_quota_override(body: QuotaOverrideBody, admin: dict = Depends(admin_auth
     if body.reset_hours < 1:
         raise HTTPException(422, "reset_hours must be >= 1")
     with db() as con:
-        _assert_user_in_org(con, body.user_id, _caller_org(con, admin))
-        if not con.run("select 1 from kryex.gateway_models where key=:k", k=body.model_key):
-            raise HTTPException(404, f"Unknown model '{body.model_key}'")
+        oid = _caller_org(con, admin)
+        _assert_user_in_org(con, body.user_id, oid)
+        _assert_model_visible(con, oid, body.model_key, f"Unknown model '{body.model_key}'")
         # Setting/extending a limit is meant to unblock the user right away —
         # start a fresh window rather than carrying over old usage.
         con.run("""insert into kryex.user_model_quota

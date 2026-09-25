@@ -27,12 +27,36 @@ are idempotent (`if not exists` + guarded seeds) — re-running is safe.
 | Table | What it holds | Notes |
 |---|---|---|
 | `gateway_models` | Admin-managed model catalog: `key` (public id like `kryex/opus-4.5`), upstream `base_url`/`upstream_model`/`api_key`, `kind` (openai/anthropic), `enabled`, `open_to_all` | Upstream keys deliberately live here (runtime rotation without redeploy); service-role-only + masked in the admin API. |
-| `user_model_access` | Per-user model grants | Access rule: `enabled AND (open_to_all OR grant row)`. |
+| `user_model_access` | Per-user model grants | Access rule (018): `enabled AND (a grant row OR (open_to_all AND the model is in the user's own org))`. |
 | `user_model_quota` | **Per-user per-model override**: `limit_tokens` (0 = unlimited), `reset_hours`, rolling `window_start`/`tokens_used` | When a row exists it REPLACES the tier default for that model. Window resets lazily on next check — no cron. |
 | `quota_counters` | Tier-default daily counter: `(user_id, day) → tokens_used` | Midnight-UTC calendar day; only used when no override row exists. |
 | `gateway_usage` | Per-call usage log: model, tokens in/out, duration, status | Feeds `/admin/usage/summary`. |
 | `access_requests` | Model access requests from the extension (429 card) | One pending per (user, model) via partial unique index. Auto-resolved when the admin grants. |
 | `telemetry_events` | Extension telemetry (opt-in) | Not governance data. |
+
+### Tenant-scoped models (018)
+
+Models belong to a tenant. `gateway_models` gained (all additive):
+
+| Column | Meaning |
+|---|---|
+| `org_id` | The owning org (`orgs.id`). `open_to_all` now means "everyone in the OWNING org". `null` = an old shared model, visible under the old rule to all orgs (read-only for tenant admins). |
+| `provider` | What the admin picked on the LLM config page (`openrouter`, `azure-openai`, ...). `kind` stays the wire protocol the gateway uses: `openai`, `anthropic`, `gemini`, `azure-openai`. |
+| `extra_headers` | jsonb: custom request headers sent upstream on every call (APIM, corporate gateways). Values are secrets: never returned by any API. |
+| `inputs` | `text`, `image`, `image+pdf`, or empty (unknown: clients keep their own guess). |
+
+- **Configure is not expose.** A model created in the console is `enabled = false`. Turning it on gives it to the whole
+  org (`open_to_all`), or only to users granted it (`user_model_access`).
+- An explicit grant is always honoured, even across orgs, so access an admin already gave never silently disappears.
+  New grants are only allowed for a model of the caller's own org (or a shared one) and a user of the caller's org.
+- Every admin endpoint resolves the org from the admin's identity (`_caller_org`), never from the client. Another org's
+  model answers 404, exactly like a model that does not exist.
+- Server-side calls to an admin-typed endpoint (Test connection, Search models) refuse private/internal addresses and
+  never follow redirects (`app/model_config.py: guard_url`).
+- Public ids are unique across all tenants: `<org model_prefix or slugged org name>/<slug>` (`orgs.settings.model_prefix`;
+  `kryex` for the `kryex-free-users` org).
+- `scripts/convert_models_to_orgs.py` (one-time, already run): gave the six original models an owner and added explicit
+  grants so no existing user gained or lost access (it compares every user's access before and after, and rolls back on any difference).
 
 ## 3. Org structure & RBAC (006)
 
