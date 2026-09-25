@@ -206,63 +206,74 @@ ALLOWED_SQL = """m.enabled
                             or m.org_id = coalesce(p.org_id, cast(:dorg as uuid)))))"""
 
 
+def _ts(v):
+    """A timestamptz that came back inside a JSON document (ISO text) -> an aware datetime."""
+    if v is None or isinstance(v, datetime):
+        return v
+    return datetime.fromisoformat(v)
+
+
 def limits_snapshot(con, user_id, now=None):
-    """Everything the desktop's live Usage page shows, in TWO queries (the page polls every few seconds):
-    each model this user may call with the limit that governs it and how much of it is used, the overall
-    pool, the plan, today's total and which models have a pending request for more. Same rules as
-    states()/pool_state() (a test compares them)."""
+    """Everything the desktop's live Usage page shows, in ONE round trip (the page polls every few seconds and
+    each trip to the database costs real time): each model this user may call with the limit that governs it
+    and how much of it is used, the shared pool, the plan, today's total and which models have a pending
+    request for more. Same rules as states()/pool_state() (a test compares them)."""
     now = now or _now()
-    rows = con.run(f"""
-        select m.key, m.display_name,
-               q.limit_tokens, q.reset_hours, q.window_start, q.tokens_used,
-               m.default_limit_tokens, m.default_reset_hours, w.window_start, w.tokens_used
-          from kryex.gateway_models m
-          join kryex.profiles p on p.user_id = cast(:uid as uuid)
-          left join kryex.user_model_quota q on q.user_id = p.user_id and q.model_key = m.key
-          left join kryex.user_model_window w on w.user_id = p.user_id and w.model_key = m.key
-         where {ALLOWED_SQL}
-         order by lower(m.display_name), m.key""", uid=user_id, dorg=_DEFAULT_ORG)
-    meta = con.run("""
-        select upq.limit_tokens, upq.reset_mode, upq.reset_hours,
-               opd.limit_tokens, opd.reset_mode, opd.reset_hours,
-               t.tier, pu.window_start, pu.tokens_used,
-               (select coalesce(sum(tokens_used), 0) from kryex.quota_counters c
-                 where c.user_id = p.user_id and c.day = current_date),
-               (select coalesce(array_agg(r.model_key), '{}') from kryex.access_requests r
-                 where r.user_id = p.user_id and r.status = 'pending')
-          from kryex.profiles p
-          cross join lateral (select coalesce((select e.tier from kryex.entitlements e
-                                                where e.user_id = p.user_id and e.starts_at <= now()
-                                                  and (e.ends_at is null or e.ends_at > now())
-                                                order by case e.tier when 'enterprise' then 3 when 'pro' then 2 else 1 end desc
-                                                limit 1), 'free') as tier) t
-          left join kryex.user_pool_quota upq on upq.user_id = p.user_id
-          left join kryex.org_pool_default opd on opd.org_id = coalesce(p.org_id, cast(:dorg as uuid)) and opd.tier = t.tier
-          left join kryex.user_pool_usage pu on pu.user_id = p.user_id
-         where p.user_id = cast(:uid as uuid)""", uid=user_id, dorg=_DEFAULT_ORG)
+    row = con.run(f"""
+        select
+          (select to_jsonb(x) from (
+             select upq.limit_tokens as ul, upq.reset_mode as um, upq.reset_hours as uh,
+                    opd.limit_tokens as ol, opd.reset_mode as om, opd.reset_hours as oh,
+                    t.tier as tier, pu.window_start as pws, pu.tokens_used as ptu,
+                    (select coalesce(sum(tokens_used), 0) from kryex.quota_counters c
+                      where c.user_id = p.user_id and c.day = current_date) as today,
+                    (select coalesce(array_agg(r.model_key), '{{}}') from kryex.access_requests r
+                      where r.user_id = p.user_id and r.status = 'pending') as pending
+               from kryex.profiles p
+               cross join lateral (select coalesce((select e.tier from kryex.entitlements e
+                                                     where e.user_id = p.user_id and e.starts_at <= now()
+                                                       and (e.ends_at is null or e.ends_at > now())
+                                                     order by case e.tier when 'enterprise' then 3 when 'pro' then 2 else 1 end desc
+                                                     limit 1), 'free') as tier) t
+               left join kryex.user_pool_quota upq on upq.user_id = p.user_id
+               left join kryex.org_pool_default opd on opd.org_id = coalesce(p.org_id, cast(:dorg as uuid)) and opd.tier = t.tier
+               left join kryex.user_pool_usage pu on pu.user_id = p.user_id
+              where p.user_id = cast(:uid as uuid)) x) as meta,
+          (select coalesce(jsonb_agg(to_jsonb(y) order by lower(y.name), y.key), '[]'::jsonb) from (
+             select m.key as key, m.display_name as name,
+                    q.limit_tokens as qlim, q.reset_hours as qhrs, q.window_start as qws, q.tokens_used as qtu,
+                    m.default_limit_tokens as dl, m.default_reset_hours as dh, w.window_start as ws, w.tokens_used as tu
+               from kryex.gateway_models m
+               join kryex.profiles p on p.user_id = cast(:uid as uuid)
+               left join kryex.user_model_quota q on q.user_id = p.user_id and q.model_key = m.key
+               left join kryex.user_model_window w on w.user_id = p.user_id and w.model_key = m.key
+              where {ALLOWED_SQL}) y) as models""", uid=user_id, dorg=_DEFAULT_ORG)
+    meta, rows = row[0]
     if not meta:
         return None
-    (ul, um, uh, ol, om, oh, tier, pws, ptu, today, pending) = meta[0]
-    if ul is not None:
-        pool = {"limit": int(ul), "mode": um, "hours": int(uh), "source": "user"}
-    elif ol is not None:
-        pool = {"limit": int(ol), "mode": om, "hours": int(oh), "source": "org"}
+    tier = meta["tier"]
+    if meta["ul"] is not None:
+        pool = {"limit": int(meta["ul"]), "mode": meta["um"], "hours": int(meta["uh"]), "source": "user"}
+    elif meta["ol"] is not None:
+        pool = {"limit": int(meta["ol"]), "mode": meta["om"], "hours": int(meta["oh"]), "source": "org"}
     else:
         pool = {"limit": 0 if tier == "enterprise" else BASELINE_POOL, "mode": "daily", "hours": 24, "source": "baseline"}
-    pu_used, pu_reset = window_state((pws, ptu) if pws is not None else None, pool["mode"], pool["hours"], now)
+    pws = _ts(meta["pws"])
+    pu_used, pu_reset = window_state((pws, meta["ptu"]) if pws is not None else None, pool["mode"], pool["hours"], now)
     pool.update(used=pu_used, reset_at=pu_reset)
     models = []
-    for (key, name, ol_, oh_, ows, otu, dl, dh, ws, tu) in rows:
-        if ol_ is not None:
-            lim, hrs, scope = int(ol_), int(oh_), "override"
-            used, reset_at = window_state((ows, otu), "rolling", hrs, now)
-        elif dl:
-            lim, hrs, scope = int(dl), int(dh or 24), "model"
-            used, reset_at = window_state((ws, tu) if ws is not None else None, "rolling", hrs, now)
+    for r in rows:
+        if r["qlim"] is not None:
+            lim, hrs, scope = int(r["qlim"]), int(r["qhrs"]), "override"
+            used, reset_at = window_state((_ts(r["qws"]), r["qtu"]), "rolling", hrs, now)
+        elif r["dl"]:
+            lim, hrs, scope = int(r["dl"]), int(r["dh"] or 24), "model"
+            ws = _ts(r["ws"])
+            used, reset_at = window_state((ws, r["tu"]) if ws is not None else None, "rolling", hrs, now)
         else:
             lim, hrs, scope = pool["limit"], pool["hours"], "pool"
             used, reset_at = pool["used"], pool["reset_at"]
-        models.append({"key": key, "display_name": name, "scope": scope, "limit": lim, "used": used,
+        models.append({"key": r["key"], "display_name": r["name"], "scope": scope, "limit": lim, "used": used,
                        "hours": hrs, "reset_at": reset_at, "mode": pool["mode"] if scope == "pool" else "rolling"})
-    return {"tier": tier, "tokens_today": int(today or 0), "pool": pool, "models": models,
-            "pending": list(pending or [])}
+    return {"tier": tier, "tokens_today": int(meta["today"] or 0), "pool": pool, "models": models,
+            "pending": list(meta["pending"] or [])}
