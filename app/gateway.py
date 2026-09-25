@@ -335,23 +335,45 @@ async def chat_completions(request: Request, user: dict = Depends(license_user))
 
 
 # ── Accounting ───────────────────────────────────────────────────────────────
-def _record(user_id, model_key, tin, tout, t0, status="ok", bd=None):
+def _cached_tokens(u):
+    """Prompt tokens the provider says it served from cache (OpenAI-style usage.prompt_tokens_details), else None."""
+    try:
+        v = ((u or {}).get("prompt_tokens_details") or {}).get("cached_tokens")
+        return int(v) if v is not None else None
+    except Exception:
+        return None
+
+
+def _record(user_id, model_key, tin, tout, t0, status="ok", bd=None, cached=None):
     try:
         with db() as con:
             ms = int((time.time()-t0)*1000)
-            try:
-                con.run("""insert into kryex.gateway_usage
-                             (user_id, model, tokens_in, tokens_out, duration_ms, status,
-                              sys_prompt_tokens, sys_tools_tokens, mcp_tools_tokens)
-                           values (:u,:m,:i,:o,:ms,:s,:sp,:st,:mt)""",
-                        u=user_id, m=model_key, i=tin, o=tout, ms=ms, s=status,
-                        sp=(bd or {}).get("sys"), st=(bd or {}).get("tools"), mt=(bd or {}).get("mcp"))
-            except Exception:
-                # Migration 019 not applied yet: record the call exactly as before rather than lose it.
-                con.run("""insert into kryex.gateway_usage
-                             (user_id, model, tokens_in, tokens_out, duration_ms, status)
-                           values (:u,:m,:i,:o,:ms,:s)""",
-                        u=user_id, m=model_key, i=tin, o=tout, ms=ms, s=status)
+            done = False
+            if cached is not None:
+                try:
+                    con.run("""insert into kryex.gateway_usage
+                                 (user_id, model, tokens_in, tokens_out, duration_ms, status,
+                                  sys_prompt_tokens, sys_tools_tokens, mcp_tools_tokens, tokens_cached)
+                               values (:u,:m,:i,:o,:ms,:s,:sp,:st,:mt,:tc)""",
+                            u=user_id, m=model_key, i=tin, o=tout, ms=ms, s=status,
+                            sp=(bd or {}).get("sys"), st=(bd or {}).get("tools"), mt=(bd or {}).get("mcp"), tc=cached)
+                    done = True
+                except Exception:
+                    pass   # migration 022 not applied yet: record the call in the previous shape below
+            if not done:
+                try:
+                    con.run("""insert into kryex.gateway_usage
+                                 (user_id, model, tokens_in, tokens_out, duration_ms, status,
+                                  sys_prompt_tokens, sys_tools_tokens, mcp_tools_tokens)
+                               values (:u,:m,:i,:o,:ms,:s,:sp,:st,:mt)""",
+                            u=user_id, m=model_key, i=tin, o=tout, ms=ms, s=status,
+                            sp=(bd or {}).get("sys"), st=(bd or {}).get("tools"), mt=(bd or {}).get("mcp"))
+                except Exception:
+                    # Migration 019 not applied yet: record the call exactly as before rather than lose it.
+                    con.run("""insert into kryex.gateway_usage
+                                 (user_id, model, tokens_in, tokens_out, duration_ms, status)
+                               values (:u,:m,:i,:o,:ms,:s)""",
+                            u=user_id, m=model_key, i=tin, o=tout, ms=ms, s=status)
             con.run("""insert into kryex.quota_counters(user_id, day, tokens_used)
                        values (:u,:d,:t)
                        on conflict (user_id, day)
@@ -468,7 +490,7 @@ def _proxy_openai(body, base_url, upstream_model, api_key, user_id, model_key, t
         u = data.get("usage") or {}
         _record(user_id, model_key,
                 int(u.get("prompt_tokens") or _est(body.get("messages"))),
-                int(u.get("completion_tokens") or 0), t0, bd=breakdown)
+                int(u.get("completion_tokens") or 0), t0, bd=breakdown, cached=_cached_tokens(u))
         data["model"] = model_key         # clients see the Kryex id, not upstream
         if quota_info:
             data["kryex_quota"] = quota_info
@@ -476,6 +498,7 @@ def _proxy_openai(body, base_url, upstream_model, api_key, user_id, model_key, t
 
     def pump():
         tin = tout = 0
+        cached = None
         done_seen = False
         try:
             for line in r.iter_lines(decode_unicode=False):
@@ -489,6 +512,9 @@ def _proxy_openai(body, base_url, upstream_model, api_key, user_id, model_key, t
                         u = ev.get("usage") or {}
                         tin  = int(u.get("prompt_tokens") or tin)
                         tout = int(u.get("completion_tokens") or tout)
+                        _c = _cached_tokens(u)
+                        if _c is not None:
+                            cached = _c
                     except Exception:
                         pass
                 # Inject the pre-call quota snapshot right before [DONE] so
@@ -512,7 +538,7 @@ def _proxy_openai(body, base_url, upstream_model, api_key, user_id, model_key, t
         finally:
             if tin == 0:
                 tin = _est(body.get("messages"))
-            _record(user_id, model_key, tin, tout, t0, bd=breakdown)
+            _record(user_id, model_key, tin, tout, t0, bd=breakdown, cached=cached)
     return StreamingResponse(pump(), media_type="text/event-stream")
 
 

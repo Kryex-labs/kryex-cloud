@@ -235,6 +235,11 @@ _BEDROCK_QWEN_CTX = {
 }
 
 
+# Measured on Bedrock's OpenAI-compatible endpoint: tool calls work and the repeated prompt prefix is served from
+# cache on every call (a growing multi-turn conversation stayed ~96% cached). Listed first.
+_BEDROCK_RECOMMENDED = ["qwen.qwen3-coder-480b-a35b-instruct", "mistral.devstral-2-123b", "deepseek.v3.1"]
+
+
 def _bedrock_error(url: str, status: int, text: str) -> str:
     """Plain wording for the three failures people actually hit on Bedrock's OpenAI-compatible endpoint."""
     host = (urlparse(url or "").hostname or "").lower()
@@ -457,6 +462,9 @@ def discover_models(cfg: dict) -> dict:
             for o in out:
                 if not o.get("context_window"):
                     o["context_window"] = _BEDROCK_QWEN_CTX.get(o["id"])
+                if o["id"] in _BEDROCK_RECOMMENDED:
+                    o["extra"] = "Recommended for coding · prompt caching"
+            out.sort(key=lambda o: (_BEDROCK_RECOMMENDED.index(o["id"]) if o["id"] in _BEDROCK_RECOMMENDED else 99))
         return {"ok": True, "models": _dedup(out)}
     except _Fail as e:
         return {"ok": False, "error": str(e)}
