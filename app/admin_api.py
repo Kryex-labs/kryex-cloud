@@ -35,6 +35,7 @@ from pydantic import BaseModel
 
 from .main import db, current_tier, QUOTA_CLASSES, SUPABASE_URL, ANON_KEY, verify_supabase_bearer
 from . import model_config as mc
+from . import quota as quota_mod
 from . import policy as _model_policy
 
 router = APIRouter(prefix="/admin")
@@ -1471,7 +1472,16 @@ def _list_models(con, oid: str) -> dict:
                   join kryex.profiles p on p.user_id = a.user_id
                  where a.model_key = any(:ks) and {_ORG_SCOPE} group by a.model_key""",
             ks=keys, **_org_args(oid))}
-    return {"models": [_public_model(r, usage, grants) for r in rows],
+    models = [_public_model(r, usage, grants) for r in rows]
+    if keys:
+        dfl = {r[0]: r for r in con.run(
+            "select key, default_limit_tokens, default_reset_hours from kryex.gateway_models where key = any(:ks)",
+            ks=keys)}
+        for m in models:
+            d = dfl.get(m["key"])
+            m["default_limit_tokens"] = int(d[1]) if d and d[1] else None
+            m["default_reset_hours"] = int(d[2]) if d and d[1] else None
+    return {"models": models,
             "supported_providers": sorted(mc.PROVIDERS),
             "unsupported_providers": mc.NOT_SUPPORTED}
 
@@ -1684,6 +1694,34 @@ def set_model_limits(body: ModelLimitsBody, admin: dict = Depends(admin_auth)):
                 cw=body.context_window, mo=body.max_output_tokens, k=body.key, o=oid)
     return {"ok": True, "key": body.key, "context_window": body.context_window,
             "max_output_tokens": body.max_output_tokens}
+
+
+class ModelQuotaBody(BaseModel):
+    key: str
+    limit_tokens: int | None = None    # per user; null or 0 = no default limit for this model
+    reset_hours: int | None = None
+
+
+@router.post("/models/quota")
+def set_model_quota(body: ModelQuotaBody, admin: dict = Depends(admin_auth)):
+    """A default token limit for every user of the org on this model (each user counts separately).
+    A model with one is governed by it instead of the overall pool; a per-user override still wins."""
+    lim = body.limit_tokens or None
+    hrs = body.reset_hours if lim else None
+    if lim is not None and not (1 <= lim <= 10**12):
+        raise HTTPException(422, "limit_tokens must be a positive number")
+    if lim is not None:
+        hrs = 24 if hrs is None else hrs
+        if not (1 <= hrs <= 24 * 365):
+            raise HTTPException(422, "reset_hours must be between 1 and 8760")
+    with db() as con:
+        oid = _caller_org(con, admin)
+        _own_model(con, oid, body.key)
+        con.run("""update kryex.gateway_models set default_limit_tokens=:l, default_reset_hours=:h
+                    where key=:k and org_id = cast(:o as uuid)""", l=lim, h=hrs, k=body.key, o=oid)
+        _model_policy.audit_event(con, "admin", get_current_admin_email(admin), "model.quota.set",
+                                  {"key": body.key, "limit_tokens": lim, "reset_hours": hrs}, org_id=oid)
+    return {"ok": True, "key": body.key, "default_limit_tokens": lim, "default_reset_hours": hrs}
 
 
 def _resolve_cfg(con, oid: str, key: str, m: dict) -> dict:
@@ -1934,10 +1972,11 @@ class UserIdBody(BaseModel):
 
 @router.post("/quota/reset-today")
 def reset_today(body: UserIdBody, admin: dict = Depends(admin_auth)):
-    """Zero out today's global tier-quota counter — an immediate one-time
-    unblock, independent of any per-model override below."""
+    """Zero out today's global tier-quota counter and the overall pool's window -- an immediate
+    one-time unblock, independent of any per-model limit below."""
     with db() as con:
         _assert_user_in_org(con, body.user_id, _caller_org(con, admin))
+        con.run("delete from kryex.user_pool_usage where user_id=:u", u=body.user_id)
         con.run("""insert into kryex.quota_counters(user_id, day, tokens_used)
                    values (:u, current_date, 0)
                    on conflict (user_id, day) do update set tokens_used = 0""",
@@ -1949,7 +1988,8 @@ def reset_today(body: UserIdBody, admin: dict = Depends(admin_auth)):
 @router.get("/users/{user_id}/quota")
 def user_quota(user_id: str, admin: dict = Depends(admin_auth)):
     with db() as con:
-        _assert_user_in_org(con, user_id, _caller_org(con, admin))
+        oid = _caller_org(con, admin)
+        _assert_user_in_org(con, user_id, oid)
         tier = current_tier(con, user_id)
         global_used = con.run(
             "select coalesce(tokens_used,0) from kryex.quota_counters "
@@ -1959,10 +1999,18 @@ def user_quota(user_id: str, admin: dict = Depends(admin_auth)):
                       tokens_used, updated_at::text
                  from kryex.user_model_quota where user_id=:u order by model_key""",
             u=user_id)
+        pool = quota_mod.pool_state(con, user_id)
+        keys = [r[0] for r in con.run(
+            "select key from kryex.gateway_models where org_id = cast(:o as uuid) or org_id is null", o=oid)]
+        eff = quota_mod.states(con, user_id, keys)
     return {
         "tier": tier,
-        "tier_quota": QUOTA_CLASSES.get(tier, 0),
+        "tier_quota": pool["limit"],
         "tokens_today": global_used[0][0] if global_used else 0,
+        "pool": {"limit": pool["limit"], "used": pool["used"], "mode": pool["mode"],
+                 "hours": pool["hours"], "source": pool["source"], "reset_at": pool["reset_at"].isoformat()},
+        "effective": {k: {"scope": v["scope"], "limit": v["limit"], "used": v["used"], "hours": v["hours"],
+                          "reset_at": v["reset_at"].isoformat()} for k, v in eff.items()},
         "overrides": [{"model_key": r[0], "limit_tokens": r[1], "reset_hours": r[2],
                        "window_start": r[3], "tokens_used": r[4], "updated_at": r[5]}
                       for r in overrides],
@@ -2027,6 +2075,108 @@ def reset_quota_override(body: QuotaModelBody, admin: dict = Depends(admin_auth)
                     u=body.user_id, m=body.model_key)
     if not n:
         raise HTTPException(404, "No override exists for this user/model")
+    return {"ok": True}
+
+
+# ── Overall pool: per-user override and the org's defaults ───────────────────
+def _check_window(limit_tokens, reset_mode, reset_hours):
+    if not (0 <= limit_tokens <= 10**12):
+        raise HTTPException(422, "limit_tokens must be 0 (unlimited) or a positive number")
+    if reset_mode not in quota_mod.MODES:
+        raise HTTPException(422, "reset_mode must be 'daily' or 'rolling'")
+    if not (1 <= reset_hours <= 24 * 365):
+        raise HTTPException(422, "reset_hours must be between 1 and 8760")
+
+
+class PoolBody(BaseModel):
+    user_id: str
+    limit_tokens: int              # 0 = unlimited
+    reset_mode: str = "daily"      # daily = UTC midnight, rolling = N hours from first use
+    reset_hours: int = 24
+
+
+@router.post("/quota/pool")
+def set_user_pool(body: PoolBody, admin: dict = Depends(admin_auth)):
+    """This user's overall limit (covers every model with no limit of its own)."""
+    _check_window(body.limit_tokens, body.reset_mode, body.reset_hours)
+    with db() as con:
+        oid = _caller_org(con, admin)
+        _assert_user_in_org(con, body.user_id, oid)
+        con.run("""insert into kryex.user_pool_quota (user_id, limit_tokens, reset_mode, reset_hours)
+                   values (:u,:l,:m,:h)
+                   on conflict (user_id) do update set limit_tokens=:l, reset_mode=:m, reset_hours=:h,
+                                                       updated_at=now()""",
+                u=body.user_id, l=body.limit_tokens, m=body.reset_mode, h=body.reset_hours)
+        # raising a limit is meant to unblock the user now: start a fresh window
+        con.run("delete from kryex.user_pool_usage where user_id=:u", u=body.user_id)
+        _model_policy.audit_event(con, "admin", get_current_admin_email(admin), "quota.pool.set",
+                                  {"user_id": body.user_id, "limit_tokens": body.limit_tokens,
+                                   "reset_mode": body.reset_mode, "reset_hours": body.reset_hours}, org_id=oid)
+    return {"ok": True}
+
+
+class PoolClearBody(BaseModel):
+    user_id: str
+
+
+@router.post("/quota/pool/clear")
+def clear_user_pool(body: PoolClearBody, admin: dict = Depends(admin_auth)):
+    """Back to the org's default for this user's tier."""
+    with db() as con:
+        oid = _caller_org(con, admin)
+        _assert_user_in_org(con, body.user_id, oid)
+        con.run("delete from kryex.user_pool_quota where user_id=:u", u=body.user_id)
+        _model_policy.audit_event(con, "admin", get_current_admin_email(admin), "quota.pool.cleared",
+                                  {"user_id": body.user_id}, org_id=oid)
+    return {"ok": True}
+
+
+_TIERS = ("free", "pro", "enterprise")
+
+
+@router.get("/quota/defaults")
+def quota_defaults(admin: dict = Depends(admin_auth)):
+    """The org's overall limit per tier. A tier with no row uses the built-in default
+    (1,000,000 tokens per day; enterprise unlimited)."""
+    with db() as con:
+        oid = _caller_org(con, admin)
+        rows = {r[0]: r for r in con.run(
+            "select tier, limit_tokens, reset_mode, reset_hours from kryex.org_pool_default where org_id = cast(:o as uuid)",
+            o=oid)}
+    out = {}
+    for t in _TIERS:
+        r = rows.get(t)
+        base = 0 if t == "enterprise" else quota_mod.BASELINE_POOL
+        out[t] = ({"limit_tokens": int(r[1]), "reset_mode": r[2], "reset_hours": int(r[3]), "custom": True}
+                  if r else {"limit_tokens": base, "reset_mode": "daily", "reset_hours": 24, "custom": False})
+    return {"baseline": quota_mod.BASELINE_POOL, "tiers": out}
+
+
+class DefaultBody(BaseModel):
+    tier: str
+    limit_tokens: int | None = None    # null = back to the built-in default
+    reset_mode: str = "daily"
+    reset_hours: int = 24
+
+
+@router.post("/quota/defaults")
+def set_quota_default(body: DefaultBody, admin: dict = Depends(admin_auth)):
+    if body.tier not in _TIERS:
+        raise HTTPException(422, f"tier must be one of {list(_TIERS)}")
+    with db() as con:
+        oid = _caller_org(con, admin)
+        if body.limit_tokens is None:
+            con.run("delete from kryex.org_pool_default where org_id = cast(:o as uuid) and tier=:t", o=oid, t=body.tier)
+        else:
+            _check_window(body.limit_tokens, body.reset_mode, body.reset_hours)
+            con.run("""insert into kryex.org_pool_default (org_id, tier, limit_tokens, reset_mode, reset_hours)
+                       values (cast(:o as uuid),:t,:l,:m,:h)
+                       on conflict (org_id, tier) do update set limit_tokens=:l, reset_mode=:m, reset_hours=:h,
+                                                                updated_at=now()""",
+                    o=oid, t=body.tier, l=body.limit_tokens, m=body.reset_mode, h=body.reset_hours)
+        _model_policy.audit_event(con, "admin", get_current_admin_email(admin), "quota.default.set",
+                                  {"tier": body.tier, "limit_tokens": body.limit_tokens,
+                                   "reset_mode": body.reset_mode, "reset_hours": body.reset_hours}, org_id=oid)
     return {"ok": True}
 
 
