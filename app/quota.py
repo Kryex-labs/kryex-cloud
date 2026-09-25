@@ -67,9 +67,10 @@ def pool_state(con, user_id, now=None):
     return {**rule, "used": used, "reset_at": reset_at}
 
 
-def states(con, user_id, keys, now=None):
+def states(con, user_id, keys, now=None, pool=None):
     """{model_key: {scope, limit, used, reset_at, mode, hours}} for each key. scope is
-    'override' | 'model' | 'pool'. Queries are batched; the pool is read only when needed."""
+    'override' | 'model' | 'pool'. Queries are batched; the pool is read only when needed
+    (or passed in as `pool`, a pool_state() result already in hand)."""
     now = now or _now()
     keys = list(keys)
     if not keys:
@@ -86,7 +87,6 @@ def states(con, user_id, keys, now=None):
         win = {r[0]: r for r in con.run(
             """select model_key, window_start, tokens_used from kryex.user_model_window
                 where user_id=:u and model_key = any(:ks)""", u=user_id, ks=need_win)}
-    pool = None
     out = {}
     for k in keys:
         if k in ov:
@@ -194,3 +194,75 @@ def blocked_response(con, user_id, model_key, model_names, allowed_keys, st):
     return {"detail": head + tail, "code": code, "model": model_key,
             "used": st["used"], "limit": st["limit"], "scope": st["scope"],
             "reset_at": st["reset_at"].isoformat(), "alternatives": alts}
+
+
+# The models a user may call: enabled AND (an explicit grant OR (open to all AND owned by the user's org, or
+# shared)). One definition, used by the gateway's model list and by the limits view below, so they cannot drift.
+ALLOWED_SQL = """m.enabled
+              and (exists (select 1 from kryex.user_model_access a
+                            where a.model_key = m.key and a.user_id = cast(:uid as uuid))
+                   or (m.open_to_all
+                       and (m.org_id is null
+                            or m.org_id = coalesce(p.org_id, cast(:dorg as uuid)))))"""
+
+
+def limits_snapshot(con, user_id, now=None):
+    """Everything the desktop's live Usage page shows, in TWO queries (the page polls every few seconds):
+    each model this user may call with the limit that governs it and how much of it is used, the overall
+    pool, the plan, today's total and which models have a pending request for more. Same rules as
+    states()/pool_state() (a test compares them)."""
+    now = now or _now()
+    rows = con.run(f"""
+        select m.key, m.display_name,
+               q.limit_tokens, q.reset_hours, q.window_start, q.tokens_used,
+               m.default_limit_tokens, m.default_reset_hours, w.window_start, w.tokens_used
+          from kryex.gateway_models m
+          join kryex.profiles p on p.user_id = cast(:uid as uuid)
+          left join kryex.user_model_quota q on q.user_id = p.user_id and q.model_key = m.key
+          left join kryex.user_model_window w on w.user_id = p.user_id and w.model_key = m.key
+         where {ALLOWED_SQL}
+         order by lower(m.display_name), m.key""", uid=user_id, dorg=_DEFAULT_ORG)
+    meta = con.run("""
+        select upq.limit_tokens, upq.reset_mode, upq.reset_hours,
+               opd.limit_tokens, opd.reset_mode, opd.reset_hours,
+               t.tier, pu.window_start, pu.tokens_used,
+               (select coalesce(sum(tokens_used), 0) from kryex.quota_counters c
+                 where c.user_id = p.user_id and c.day = current_date),
+               (select coalesce(array_agg(r.model_key), '{}') from kryex.access_requests r
+                 where r.user_id = p.user_id and r.status = 'pending')
+          from kryex.profiles p
+          cross join lateral (select coalesce((select e.tier from kryex.entitlements e
+                                                where e.user_id = p.user_id and e.starts_at <= now()
+                                                  and (e.ends_at is null or e.ends_at > now())
+                                                order by case e.tier when 'enterprise' then 3 when 'pro' then 2 else 1 end desc
+                                                limit 1), 'free') as tier) t
+          left join kryex.user_pool_quota upq on upq.user_id = p.user_id
+          left join kryex.org_pool_default opd on opd.org_id = coalesce(p.org_id, cast(:dorg as uuid)) and opd.tier = t.tier
+          left join kryex.user_pool_usage pu on pu.user_id = p.user_id
+         where p.user_id = cast(:uid as uuid)""", uid=user_id, dorg=_DEFAULT_ORG)
+    if not meta:
+        return None
+    (ul, um, uh, ol, om, oh, tier, pws, ptu, today, pending) = meta[0]
+    if ul is not None:
+        pool = {"limit": int(ul), "mode": um, "hours": int(uh), "source": "user"}
+    elif ol is not None:
+        pool = {"limit": int(ol), "mode": om, "hours": int(oh), "source": "org"}
+    else:
+        pool = {"limit": 0 if tier == "enterprise" else BASELINE_POOL, "mode": "daily", "hours": 24, "source": "baseline"}
+    pu_used, pu_reset = window_state((pws, ptu) if pws is not None else None, pool["mode"], pool["hours"], now)
+    pool.update(used=pu_used, reset_at=pu_reset)
+    models = []
+    for (key, name, ol_, oh_, ows, otu, dl, dh, ws, tu) in rows:
+        if ol_ is not None:
+            lim, hrs, scope = int(ol_), int(oh_), "override"
+            used, reset_at = window_state((ows, otu), "rolling", hrs, now)
+        elif dl:
+            lim, hrs, scope = int(dl), int(dh or 24), "model"
+            used, reset_at = window_state((ws, tu) if ws is not None else None, "rolling", hrs, now)
+        else:
+            lim, hrs, scope = pool["limit"], pool["hours"], "pool"
+            used, reset_at = pool["used"], pool["reset_at"]
+        models.append({"key": key, "display_name": name, "scope": scope, "limit": lim, "used": used,
+                       "hours": hrs, "reset_at": reset_at, "mode": pool["mode"] if scope == "pool" else "rolling"})
+    return {"tier": tier, "tokens_today": int(today or 0), "pool": pool, "models": models,
+            "pending": list(pending or [])}

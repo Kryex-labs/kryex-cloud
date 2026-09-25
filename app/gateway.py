@@ -102,12 +102,7 @@ def _allowed_models(con, user_id: str) -> list:
                   m.api_key, m.api_version, m.extra_headers, m.inputs
              from kryex.gateway_models m
              join kryex.profiles p on p.user_id = cast(:uid as uuid)
-            where m.enabled
-              and (exists (select 1 from kryex.user_model_access a
-                            where a.model_key = m.key and a.user_id = cast(:uid as uuid))
-                   or (m.open_to_all
-                       and (m.org_id is null
-                            or m.org_id = coalesce(p.org_id, cast(:dorg as uuid)))))
+            where """ + _quota.ALLOWED_SQL + """
             order by m.key""",
         uid=user_id, dorg=_DEFAULT_ORG)
 
@@ -219,6 +214,32 @@ def usage_summary(days: int = 14, user: dict = Depends(license_user)):
     }
 
 
+@router.get("/v1/usage/limits")
+def usage_limits(user: dict = Depends(license_user)):
+    """The signed-in user's live limits: every model they may call with the limit that governs it and
+    how much of it is used, the overall pool, the plan, and which models have a pending request for
+    more. Read live on every call (the desktop's Usage page polls it), in two queries."""
+    with db() as con:
+        snap = _quota.limits_snapshot(con, user["sub"])
+    if snap is None:
+        raise HTTPException(404, "profile not found")
+
+    def iso(d):
+        return d.isoformat()
+
+    pool = snap["pool"]
+    return {
+        "ok": True, "tier": snap["tier"], "tokens_today": snap["tokens_today"],
+        "server_time": iso(datetime.now(timezone.utc)),
+        "pool": {"limit": pool["limit"], "used": pool["used"], "mode": pool["mode"], "hours": pool["hours"],
+                 "source": pool["source"], "reset_at": iso(pool["reset_at"])},
+        "models": [{"key": m["key"], "display_name": m["display_name"], "scope": m["scope"], "limit": m["limit"],
+                    "used": m["used"], "hours": m["hours"], "mode": m["mode"], "reset_at": iso(m["reset_at"]),
+                    "started": m["used"] > 0} for m in snap["models"]],
+        "pending": snap["pending"],
+    }
+
+
 @router.post("/v1/access-request")
 def request_access(body: dict, user: dict = Depends(license_user)):
     """Extension calls this when a chat call hits a quota 429 and the user
@@ -235,7 +256,9 @@ def request_access(body: dict, user: dict = Depends(license_user)):
                     join kryex.profiles p on p.user_id = cast(:u as uuid)
                    where m.key = :k
                      and (m.org_id is null
-                          or m.org_id = coalesce(p.org_id, cast(:dorg as uuid)))""",
+                          or m.org_id = coalesce(p.org_id, cast(:dorg as uuid))
+                          or exists (select 1 from kryex.user_model_access a
+                                      where a.model_key = m.key and a.user_id = p.user_id))""",
                 k=model_key, u=user["sub"], dorg=_DEFAULT_ORG):
             raise HTTPException(404, f"Unknown model '{model_key}'")
         row = con.run(
