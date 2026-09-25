@@ -1899,6 +1899,7 @@ def _auto_resolve_requests(con, user_id: str, model_key: str, detail: str = "You
             u=user_id, m=model_key)
     for r in answered or []:
         notify.request_answered(con, user_id, model_key, r[0], True, detail)
+    return len(answered or [])
 
 
 @router.post("/access/grant")
@@ -1907,10 +1908,13 @@ def grant(body: GrantBody, admin: dict = Depends(admin_auth)):
         oid = _caller_org(con, admin)
         _assert_user_in_org(con, body.user_id, oid)
         _assert_model_visible(con, oid, body.model_key)
-        con.run("""insert into kryex.user_model_access(user_id, model_key)
-                   values (:u,:m) on conflict do nothing""",
+        added = con.run("""insert into kryex.user_model_access(user_id, model_key)
+                   values (:u,:m) on conflict do nothing returning user_id""",
                 u=body.user_id, m=body.model_key)
-        _auto_resolve_requests(con, body.user_id, body.model_key)
+        answered = _auto_resolve_requests(con, body.user_id, body.model_key)
+        # A model added on the admin's own initiative: tell the user (a grant that answered a request already did).
+        if added and not answered:
+            notify.model_access(con, body.user_id, body.model_key)
     return {"ok": True}
 
 
@@ -2053,6 +2057,11 @@ def set_quota_override(body: QuotaOverrideBody, admin: dict = Depends(admin_auth
         oid = _caller_org(con, admin)
         _assert_user_in_org(con, body.user_id, oid)
         _assert_model_visible(con, oid, body.model_key, f"Unknown model '{body.model_key}'")
+        # What the limit was before, to tell "raised" (worth an email) from "lowered" (not).
+        try:
+            prev = quota_mod.states(con, body.user_id, [body.model_key])[body.model_key]["limit"]
+        except Exception:
+            prev = None
         # Setting/extending a limit is meant to unblock the user right away —
         # start a fresh window rather than carrying over old usage.
         con.run("""insert into kryex.user_model_quota
@@ -2063,7 +2072,10 @@ def set_quota_override(body: QuotaOverrideBody, admin: dict = Depends(admin_auth
                      limit_tokens=:lt, reset_hours=:rh, window_start=now(),
                      tokens_used=0, updated_at=now(), updated_by='admin'""",
                 u=body.user_id, m=body.model_key, lt=body.limit_tokens, rh=body.reset_hours)
-        _auto_resolve_requests(con, body.user_id, body.model_key, "Your usage limit was updated.")
+        answered = _auto_resolve_requests(con, body.user_id, body.model_key, "Your usage limit was updated.")
+        raised = prev is not None and prev != 0 and (body.limit_tokens == 0 or body.limit_tokens > prev)
+        if raised and not answered:
+            notify.limit_raised(con, body.user_id, body.model_key)
     return {"ok": True}
 
 

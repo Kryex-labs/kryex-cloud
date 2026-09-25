@@ -35,7 +35,7 @@ _TEST_SUFFIXES = (".invalid", ".test", ".example", ".localhost", ".local")
 _TEST_DOMAINS = {"example.com", "example.org", "example.net", "localhost"}
 
 # Hard cap per recipient per 24 hours, by kind. Dedupe by `ref` handles "the same event twice"; this handles floods.
-CAPS = {"welcome": 1, "new_device": 5, "request_approved": 30, "request_declined": 30, "plan_changed": 10,
+CAPS = {"welcome": 1, "new_device": 5, "request_approved": 30, "request_declined": 30, "model_access": 30, "limit_raised": 30, "plan_changed": 10,
         "account_status": 10, "device_revoked": 10, "admin_request": 60}
 
 SENT, SKIPPED, FAILED = "sent", "skipped", "failed"
@@ -185,6 +185,22 @@ def request_answered(con, user_id: str, model_key: str, request_id, approved: bo
             send_async("request_declined", email, {"subject_kind": "model", "name": name}, ref=f"modelreq-{request_id}")
     except Exception as e:
         log.warning("request_answered skipped: %s", e)
+
+
+def model_access(con, user_id: str, model_key: str):
+    """An admin added a model to this account and no request of theirs was waiting for it."""
+    try:
+        send_async("model_access", user_email(con, user_id), {"name": model_name(con, model_key)})
+    except Exception as e:
+        log.warning("model_access skipped: %s", e)
+
+
+def limit_raised(con, user_id: str, model_key: str):
+    """An admin raised this user's limit on a model, unasked (a raise that answers a request is 'request approved')."""
+    try:
+        send_async("limit_raised", user_email(con, user_id), {"name": model_name(con, model_key)})
+    except Exception as e:
+        log.warning("limit_raised skipped: %s", e)
 
 
 def approval_answered(con, approval_id: int, requested_by: str, kind: str, subject: dict, approved: bool, capability: str = ""):
