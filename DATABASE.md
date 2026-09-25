@@ -156,3 +156,8 @@ to refetch.
 ## Migration 019 - usage prompt breakdown
 `kryex.gateway_usage` gains nullable `sys_prompt_tokens`, `sys_tools_tokens`, `mcp_tools_tokens` (estimates, chars/4; NULL = not measured)
 and index `gateway_usage_model_ts_idx (model, ts)`.
+
+## Migration 020 - quota layers
+`gateway_models.default_limit_tokens/default_reset_hours` (per-model org default); tables `org_pool_default(org_id, tier)`,
+`user_pool_quota(user_id)` (overall pool settings), `user_pool_usage(user_id)` and `user_model_window(user_id, model_key)`
+(current windows). Logic in app/quota.py.
