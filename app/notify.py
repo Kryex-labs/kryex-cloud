@@ -36,7 +36,7 @@ _TEST_DOMAINS = {"example.com", "example.org", "example.net", "localhost"}
 
 # Hard cap per recipient per 24 hours, by kind. Dedupe by `ref` handles "the same event twice"; this handles floods.
 CAPS = {"welcome": 1, "new_device": 5, "request_approved": 30, "request_declined": 30, "model_access": 30, "limit_raised": 30, "plan_changed": 10,
-        "account_status": 10, "device_revoked": 10, "admin_request": 60}
+        "account_status": 10, "device_revoked": 10, "admin_request": 60, "feedback": 200}
 
 SENT, SKIPPED, FAILED = "sent", "skipped", "failed"
 

@@ -648,12 +648,15 @@ from . import admin_api as _admin          # noqa: E402
 from . import org_api as _org              # noqa: E402
 from . import platform_api as _platform    # noqa: E402
 from . import auth_pages as _auth_pages    # noqa: E402
+from . import feedback_api as _feedback    # noqa: E402
 from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
 
 app.include_router(_gateway.router)
 app.include_router(_admin.router)
 app.include_router(_org.router)
 app.include_router(_platform.router)
+app.include_router(_feedback.user_router)
+app.include_router(_feedback.platform_router)
 app.include_router(_auth_pages.router)
 
 # CORS: the admin panel (Vercel) calls /admin/* from the browser.
