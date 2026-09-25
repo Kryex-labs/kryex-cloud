@@ -27,7 +27,7 @@ Upstream api_key material is NEVER returned — masked to last 4 chars.
 """
 import json
 import os
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 import requests
 from fastapi import APIRouter, Depends, HTTPException, Header
@@ -1742,6 +1742,96 @@ def discover_models(body: ModelDiscoverBody, admin: dict = Depends(admin_auth)):
                            {"provider": body.provider, "api_key": body.api_key, "base_url": body.base_url,
                             **({"extra_headers": body.extra_headers} if body.extra_headers is not None else {})})
     return mc.discover_models(cfg)
+
+
+# ── Per-model usage (the LLM config page's usage view) ──────────────────────────────────────
+# One model's usage for the CALLER'S org, over a date range, optionally for one user. Only this org's
+# users are ever counted (the same profile scope every other admin query uses), a user id from another
+# org is a 404, and a model of another org is a 404. Days are UTC. A single day is shown by the hour.
+def _parse_day(v: str, name: str) -> date:
+    try:
+        return date.fromisoformat(v)
+    except Exception:
+        raise HTTPException(422, f"{name} must be a date like 2026-09-25")
+
+
+def _usage_payload(con, oid: str, key: str, d_start: date, d_end: date, bucket: str, user) -> dict:
+    args = dict(m=key, s=d_start.isoformat(), e=(d_end + timedelta(days=1)).isoformat(), **_org_args(oid))
+    who = ""
+    if user:
+        who = " and u.user_id = cast(:usr as uuid)"
+        args["usr"] = user["user_id"]
+    frm = f"""from kryex.gateway_usage u join kryex.profiles p on p.user_id = u.user_id
+               where u.model = :m and u.ts >= cast(:s as timestamp) at time zone 'utc'
+                 and u.ts < cast(:e as timestamp) at time zone 'utc' and {_ORG_SCOPE}{who}"""
+    fmt = "%Y-%m-%dT%H" if bucket == "hour" else "%Y-%m-%d"
+    got = {r[0].strftime(fmt): (int(r[1] or 0), int(r[2] or 0), int(r[3] or 0)) for r in con.run(
+        f"""select date_trunc('{bucket}', u.ts at time zone 'utc'), sum(u.tokens_in), sum(u.tokens_out), count(*)
+             {frm} group by 1 order by 1""", **args)}
+    series, t_in, t_out, t_req = [], 0, 0, 0
+    if bucket == "hour":
+        slots = [datetime(d_start.year, d_start.month, d_start.day, h) for h in range(24)]
+    else:
+        slots = [datetime(d_start.year, d_start.month, d_start.day) + timedelta(days=i)
+                 for i in range((d_end - d_start).days + 1)]
+    for t in slots:
+        i, o, n = got.get(t.strftime(fmt), (0, 0, 0))
+        series.append({"t": t.strftime(fmt), "input": i, "output": o, "requests": n})
+        t_in += i; t_out += o; t_req += n
+    meta = con.run(f"""select max(u.ts), count(*) filter (where u.status <> 'ok') {frm}""", **args)[0]
+    everyone = con.run(
+        f"""select u.user_id, p.email, sum(u.tokens_in + u.tokens_out), count(*)
+              from kryex.gateway_usage u join kryex.profiles p on p.user_id = u.user_id
+             where u.model = :m and u.ts >= cast(:s as timestamp) at time zone 'utc'
+               and u.ts < cast(:e as timestamp) at time zone 'utc' and {_ORG_SCOPE}
+             group by 1, 2 order by 3 desc limit 200""",
+        **{k: v for k, v in args.items() if k != "usr"})
+    # What prompts to this model were made of: averages over the measured calls in the window only. Separate
+    # and defensive, like the gateway's own write: a database without migration 019 has nothing to show.
+    overhead = None
+    try:
+        o = con.run(f"""select count(*), avg(u.sys_tools_tokens), avg(u.sys_prompt_tokens), avg(u.mcp_tools_tokens), avg(u.tokens_in)
+                          {frm} and u.status = 'ok' and u.sys_prompt_tokens is not null""", **args)[0]
+        if o[0]:
+            overhead = {"measured": int(o[0]), "system_tools": round(float(o[1] or 0)), "system_prompt": round(float(o[2] or 0)),
+                        "mcp_tools": round(float(o[3] or 0)), "avg_input": round(float(o[4] or 0))}
+    except Exception:
+        overhead = None
+    allt = con.run(f"""select sum(u.tokens_in), sum(u.tokens_out), count(*)
+                         from kryex.gateway_usage u join kryex.profiles p on p.user_id = u.user_id
+                        where u.model = :m and {_ORG_SCOPE}{who}""",
+                   **{k: v for k, v in args.items() if k not in ("s", "e")})[0]
+    return {
+        "model": key, "start": d_start.isoformat(), "end": d_end.isoformat(), "bucket": bucket, "tz": "UTC", "user": user,
+        "users": [{"user_id": str(r[0]), "email": r[1], "tokens": int(r[2] or 0), "requests": int(r[3])} for r in everyone],
+        "totals": {"input": t_in, "output": t_out, "tokens": t_in + t_out, "requests": t_req, "errors": int(meta[1] or 0),
+                   "last_used": meta[0].isoformat() if meta[0] else None},
+        "series": series, "overhead": overhead,
+        "all_time": {"input": int(allt[0] or 0), "output": int(allt[1] or 0), "tokens": int((allt[0] or 0) + (allt[1] or 0)),
+                     "requests": int(allt[2] or 0)},
+    }
+
+
+@router.get("/models/usage")
+def model_usage(key: str, start: str = "", end: str = "", user_id: str = "", admin: dict = Depends(admin_auth)):
+    today = datetime.utcnow().date()
+    d_end = _parse_day(end, "end") if end else today
+    d_start = _parse_day(start, "start") if start else d_end - timedelta(days=13)
+    if d_end > today:
+        d_end = today
+    if d_start > d_end:
+        raise HTTPException(422, "start must be on or before end")
+    if (d_end - d_start).days > 365:
+        raise HTTPException(422, "Pick a range of at most 366 days")
+    with db() as con:
+        oid = _caller_org(con, admin)
+        _assert_model_visible(con, oid, key)
+        user = None
+        if user_id:
+            _assert_user_in_org(con, user_id, oid)
+            row = con.run("select email from kryex.profiles where user_id = cast(:u as uuid)", u=user_id)
+            user = {"user_id": user_id, "email": row[0][0]}
+        return _usage_payload(con, oid, key, d_start, d_end, "hour" if d_start == d_end else "day", user)
 
 
 # ── Per-user access grants ───────────────────────────────────────────────────

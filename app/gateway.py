@@ -173,7 +173,8 @@ def usage_summary(days: int = 14, user: dict = Depends(license_user)):
     uid = user["sub"]
     with db() as con:
         daily = con.run(
-            """select ts::date::text, model, sum(tokens_in+tokens_out), count(*)
+            """select ts::date::text, model, sum(tokens_in+tokens_out), count(*),
+                      sum(tokens_in), sum(tokens_out)
                  from kryex.gateway_usage
                 where ts >= :s and user_id = cast(:uid as uuid)
                 group by 1,2 order by 1,2""", s=since, uid=uid)
@@ -185,12 +186,33 @@ def usage_summary(days: int = 14, user: dict = Depends(license_user)):
         today_row = con.run(
             "select coalesce(tokens_used,0) from kryex.quota_counters "
             "where user_id = cast(:uid as uuid) and day = :d", uid=uid, d=date.today())
+        all_time = con.run(
+            """select model, sum(tokens_in), sum(tokens_out), count(*)
+                 from kryex.gateway_usage where user_id = cast(:uid as uuid) group by model""", uid=uid)
+        # What this user's prompts are made of, per model (averages over the window, measured calls only).
+        # Separate and defensive: a database without migration 019 just has no overhead to show.
+        try:
+            overhead = con.run(
+                """select model, count(*), avg(sys_prompt_tokens), avg(sys_tools_tokens),
+                          avg(mcp_tools_tokens), avg(tokens_in)
+                     from kryex.gateway_usage
+                    where ts >= :s and user_id = cast(:uid as uuid) and status = 'ok'
+                      and sys_prompt_tokens is not null
+                    group by model""", s=since, uid=uid)
+        except Exception:
+            overhead = []
     return {
         "tier": user.get("tier", "free"),
         "quota_class": int(user.get("quota_class") or 0),
         "tokens_today": today_row[0][0] if today_row else 0,
-        "daily": [{"day": r[0], "model": r[1], "tokens": r[2], "requests": r[3]}
+        "daily": [{"day": r[0], "model": r[1], "tokens": r[2], "requests": r[3],
+                   "tokens_in": int(r[4] or 0), "tokens_out": int(r[5] or 0)}
                   for r in daily],
+        "all_time": {r[0]: {"tokens_in": int(r[1] or 0), "tokens_out": int(r[2] or 0), "requests": int(r[3] or 0)}
+                     for r in all_time},
+        "overhead": {r[0]: {"measured": int(r[1]), "system_prompt": round(float(r[2] or 0)),
+                            "system_tools": round(float(r[3] or 0)), "mcp_tools": round(float(r[4] or 0)),
+                            "avg_input": round(float(r[5] or 0))} for r in overhead},
         "recent": [{"ts": r[0], "model": r[1], "tokens_in": r[2], "tokens_out": r[3],
                     "duration_ms": r[4], "status": r[5]} for r in recent],
     }
@@ -284,26 +306,36 @@ async def chat_completions(request: Request, user: dict = Depends(license_user))
                 raise HTTPException(429, "Daily token quota exhausted. Resets at midnight UTC.")
 
     t0 = time.time()
+    bd = _prompt_breakdown(body)          # what the prompt is made of, for the console's usage view
     if kind == "anthropic":
         return _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
-                                user_id, model_key, t0, quota_info, extra_headers=extra_headers)
+                                user_id, model_key, t0, quota_info, extra_headers=extra_headers, breakdown=bd)
     if kind == "gemini":
         return _proxy_gemini(body, base_url, upstream_model, api_key,
-                             user_id, model_key, t0, quota_info, extra_headers=extra_headers)
+                             user_id, model_key, t0, quota_info, extra_headers=extra_headers, breakdown=bd)
     return _proxy_openai(body, base_url, upstream_model, api_key,
                          user_id, model_key, t0, quota_info, extra_headers=extra_headers,
-                         azure=(kind == "azure-openai"), api_version=api_version)
+                         azure=(kind == "azure-openai"), api_version=api_version, breakdown=bd)
 
 
 # ── Accounting ───────────────────────────────────────────────────────────────
-def _record(user_id, model_key, tin, tout, t0, status="ok"):
+def _record(user_id, model_key, tin, tout, t0, status="ok", bd=None):
     try:
         with db() as con:
-            con.run("""insert into kryex.gateway_usage
-                         (user_id, model, tokens_in, tokens_out, duration_ms, status)
-                       values (:u,:m,:i,:o,:ms,:s)""",
-                    u=user_id, m=model_key, i=tin, o=tout,
-                    ms=int((time.time()-t0)*1000), s=status)
+            ms = int((time.time()-t0)*1000)
+            try:
+                con.run("""insert into kryex.gateway_usage
+                             (user_id, model, tokens_in, tokens_out, duration_ms, status,
+                              sys_prompt_tokens, sys_tools_tokens, mcp_tools_tokens)
+                           values (:u,:m,:i,:o,:ms,:s,:sp,:st,:mt)""",
+                        u=user_id, m=model_key, i=tin, o=tout, ms=ms, s=status,
+                        sp=(bd or {}).get("sys"), st=(bd or {}).get("tools"), mt=(bd or {}).get("mcp"))
+            except Exception:
+                # Migration 019 not applied yet: record the call exactly as before rather than lose it.
+                con.run("""insert into kryex.gateway_usage
+                             (user_id, model, tokens_in, tokens_out, duration_ms, status)
+                           values (:u,:m,:i,:o,:ms,:s)""",
+                        u=user_id, m=model_key, i=tin, o=tout, ms=ms, s=status)
             con.run("""insert into kryex.quota_counters(user_id, day, tokens_used)
                        values (:u,:d,:t)
                        on conflict (user_id, day)
@@ -326,6 +358,45 @@ def _record(user_id, model_key, tin, tout, t0, status="ok"):
 
 def _est(txt) -> int:
     return max(1, len(str(txt)) // 4)
+
+
+# The desktop's governed ("MCP") tools: a small fixed set the org's admin controls. Everything else in the
+# tools array counts as "system tools". Mirrors kryex_mcp.py on the desktop.
+_GOVERNED_TOOL_NAMES = {"list_governed_connections", "query_database", "request_database_access", "request_browser_access"}
+
+
+def _text_len(content) -> int:
+    if isinstance(content, str):
+        return len(content)
+    if isinstance(content, list):
+        return sum(len(part.get("text") or "") for part in content
+                   if isinstance(part, dict) and part.get("type") in (None, "text"))
+    return 0
+
+
+def _prompt_breakdown(body):
+    """Estimate what this request's prompt is made of, in tokens (characters / 4, the same estimator the
+    desktop's own breakdown uses): {"sys": system prompt, "tools": system tools, "mcp": governed tools}.
+    Tool definitions are measured in the shape the desktop measures them (name, description, input_schema),
+    not the OpenAI wrapper. Never raises: a request must never fail because we could not measure it."""
+    try:
+        msgs = body.get("messages") or []
+        sys_chars = sum(_text_len(m.get("content")) for m in msgs
+                        if isinstance(m, dict) and m.get("role") in ("system", "developer"))
+        defs = []
+        for t in body.get("tools") or []:
+            if not isinstance(t, dict):
+                continue
+            f = t.get("function") if isinstance(t.get("function"), dict) else t
+            defs.append({"name": f.get("name") or "", "description": f.get("description") or "",
+                         "input_schema": f.get("parameters") or f.get("input_schema") or {}})
+        mcp = [d for d in defs if d["name"] in _GOVERNED_TOOL_NAMES]
+        core = [d for d in defs if d["name"] not in _GOVERNED_TOOL_NAMES]
+        return {"sys": sys_chars // 4,
+                "tools": len(json.dumps(core)) // 4 if core else 0,
+                "mcp": len(json.dumps(mcp)) // 4 if mcp else 0}
+    except Exception:
+        return None
 
 
 # Phrases providers use when a prompt is bigger than the model's context window
@@ -357,7 +428,7 @@ def _upstream_error(r) -> HTTPException:
 
 # ── OpenAI-compatible upstream: pure passthrough ─────────────────────────────
 def _proxy_openai(body, base_url, upstream_model, api_key, user_id, model_key, t0,
-                  quota_info=None, extra_headers=None, azure=False, api_version=""):
+                  quota_info=None, extra_headers=None, azure=False, api_version="", breakdown=None):
     up_body = dict(body)
     up_body["model"] = upstream_model
     stream = bool(up_body.get("stream"))
@@ -378,10 +449,10 @@ def _proxy_openai(body, base_url, upstream_model, api_key, user_id, model_key, t
         r = requests.post(url, headers=headers,
                           json=up_body, stream=stream, timeout=_UPSTREAM_TIMEOUT)
     except requests.RequestException as e:
-        _record(user_id, model_key, 0, 0, t0, "upstream_error")
+        _record(user_id, model_key, 0, 0, t0, "upstream_error", bd=breakdown)
         raise HTTPException(502, f"Upstream unreachable: {e.__class__.__name__}")
     if r.status_code != 200:
-        _record(user_id, model_key, 0, 0, t0, "upstream_error")
+        _record(user_id, model_key, 0, 0, t0, "upstream_error", bd=breakdown)
         raise _upstream_error(r)
 
     if not stream:
@@ -389,7 +460,7 @@ def _proxy_openai(body, base_url, upstream_model, api_key, user_id, model_key, t
         u = data.get("usage") or {}
         _record(user_id, model_key,
                 int(u.get("prompt_tokens") or _est(body.get("messages"))),
-                int(u.get("completion_tokens") or 0), t0)
+                int(u.get("completion_tokens") or 0), t0, bd=breakdown)
         data["model"] = model_key         # clients see the Kryex id, not upstream
         if quota_info:
             data["kryex_quota"] = quota_info
@@ -427,7 +498,7 @@ def _proxy_openai(body, base_url, upstream_model, api_key, user_id, model_key, t
         finally:
             if tin == 0:
                 tin = _est(body.get("messages"))
-            _record(user_id, model_key, tin, tout, t0)
+            _record(user_id, model_key, tin, tout, t0, bd=breakdown)
     return StreamingResponse(pump(), media_type="text/event-stream")
 
 
@@ -521,7 +592,7 @@ def _openai_messages_to_anthropic(messages):
 
 # ── Anthropic-style upstream: OpenAI <-> Messages translation ────────────────
 def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
-                     user_id, model_key, t0, quota_info=None, extra_headers=None):
+                     user_id, model_key, t0, quota_info=None, extra_headers=None, breakdown=None):
     msgs, system = _openai_messages_to_anthropic(body.get("messages"))
     up = {"model": upstream_model,
           "max_tokens": int(body.get("max_tokens") or 4096),
@@ -557,10 +628,10 @@ def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
         r = requests.post(url, headers=headers, json=up,
                           stream=up["stream"], timeout=_UPSTREAM_TIMEOUT)
     except requests.RequestException as e:
-        _record(user_id, model_key, 0, 0, t0, "upstream_error")
+        _record(user_id, model_key, 0, 0, t0, "upstream_error", bd=breakdown)
         raise HTTPException(502, f"Upstream unreachable: {e.__class__.__name__}")
     if r.status_code != 200:
-        _record(user_id, model_key, 0, 0, t0, "upstream_error")
+        _record(user_id, model_key, 0, 0, t0, "upstream_error", bd=breakdown)
         raise _upstream_error(r)
 
     created = int(datetime.now(timezone.utc).timestamp())
@@ -583,7 +654,7 @@ def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
         } for b in data.get("content", []) if b.get("type") == "tool_use"]
         u = data.get("usage") or {}
         tin, tout = int(u.get("input_tokens") or 0), int(u.get("output_tokens") or 0)
-        _record(user_id, model_key, tin, tout, t0)
+        _record(user_id, model_key, tin, tout, t0, bd=breakdown)
         message = {"role": "assistant", "content": text}
         if tool_calls:
             message["tool_calls"] = tool_calls
@@ -665,7 +736,7 @@ def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
                 yield ("data: " + json.dumps({"kryex_quota": quota_info}) + "\n\n").encode()
             yield b"data: [DONE]\n\n"
         finally:
-            _record(user_id, model_key, tin, tout, t0)
+            _record(user_id, model_key, tin, tout, t0, bd=breakdown)
     return StreamingResponse(pump(), media_type="text/event-stream")
 
 
@@ -803,7 +874,7 @@ def _gemini_native_base(base_url):
 
 
 def _proxy_gemini(body, base_url, upstream_model, api_key, user_id, model_key, t0,
-                  quota_info=None, extra_headers=None):
+                  quota_info=None, extra_headers=None, breakdown=None):
     contents, system_parts = _openai_messages_to_gemini(body.get("messages"))
     up = {"contents": contents}
     if system_parts:
@@ -838,10 +909,10 @@ def _proxy_gemini(body, base_url, upstream_model, api_key, user_id, model_key, t
         r = requests.post(url, headers={"Content-Type": "application/json", **(extra_headers or {})}, json=up,
                           stream=stream, timeout=_UPSTREAM_TIMEOUT)
     except requests.RequestException as e:
-        _record(user_id, model_key, 0, 0, t0, "upstream_error")
+        _record(user_id, model_key, 0, 0, t0, "upstream_error", bd=breakdown)
         raise HTTPException(502, f"Upstream unreachable: {e.__class__.__name__}")
     if r.status_code != 200:
-        _record(user_id, model_key, 0, 0, t0, "upstream_error")
+        _record(user_id, model_key, 0, 0, t0, "upstream_error", bd=breakdown)
         raise _upstream_error(r)
 
     created = int(datetime.now(timezone.utc).timestamp())
@@ -874,7 +945,7 @@ def _proxy_gemini(body, base_url, upstream_model, api_key, user_id, model_key, t
             tool_calls.append(entry)
         um = data.get("usageMetadata") or {}
         tin, tout = int(um.get("promptTokenCount") or 0), int(um.get("candidatesTokenCount") or 0)
-        _record(user_id, model_key, tin, tout, t0)
+        _record(user_id, model_key, tin, tout, t0, bd=breakdown)
         message = {"role": "assistant", "content": text}
         if tool_calls:
             message["tool_calls"] = tool_calls
@@ -949,7 +1020,7 @@ def _proxy_gemini(body, base_url, upstream_model, api_key, user_id, model_key, t
                 yield ("data: " + json.dumps({"kryex_quota": quota_info}) + "\n\n").encode()
             yield b"data: [DONE]\n\n"
         finally:
-            _record(user_id, model_key, tin, tout, t0)
+            _record(user_id, model_key, tin, tout, t0, bd=breakdown)
     return StreamingResponse(pump(), media_type="text/event-stream")
 
 
