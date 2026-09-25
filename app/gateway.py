@@ -497,12 +497,18 @@ def _proxy_openai(body, base_url, upstream_model, api_key, user_id, model_key, t
                 # "approaching your limit" warning without a second round
                 # trip. Must land BEFORE [DONE]: clients stop reading the
                 # instant they see it.
-                if quota_info and line.strip() == b"data: [DONE]":
+                if line.strip() == b"data: [DONE]":
                     done_seen = True
-                    yield ("data: " + json.dumps({"kryex_quota": quota_info}) + "\n\n").encode()
+                    if quota_info:
+                        yield ("data: " + json.dumps({"kryex_quota": quota_info}) + "\n\n").encode()
                 yield line + b"\n"
-            if quota_info and not done_seen:
-                yield ("data: " + json.dumps({"kryex_quota": quota_info}) + "\n\n").encode()
+            if not done_seen:
+                # Some providers (AWS Bedrock's OpenAI-compatible endpoint is one) simply stop after the usage chunk
+                # and never send the `data: [DONE]` terminator. A spec-compliant client waits for it, so the gateway
+                # supplies it: quota snapshot first, then the terminator.
+                if quota_info:
+                    yield ("data: " + json.dumps({"kryex_quota": quota_info}) + "\n\n").encode()
+                yield b"data: [DONE]\n\n"
         finally:
             if tin == 0:
                 tin = _est(body.get("messages"))
