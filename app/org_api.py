@@ -627,6 +627,15 @@ def decide_approval(body: DecideBody, admin: dict = Depends(admin_auth)):
                  "ok": result.get("ok")},
                 session_id=subject.get("session_id"))
 
+        # Approving a request for connection access creates the grant FIRST, and hands over the deciding admin's own
+        # identity (create_grant is an endpoint function: called bare it received FastAPI's Depends placeholder instead
+        # of an admin and crashed with a 500 -- and, because the approval used to be marked approved before this ran,
+        # left the request "approved" with no grant behind it). If the grant cannot be made the request stays pending.
+        if kind == "access_request" and body.approve:
+            create_grant(GrantToolBody(
+                user_id=uid, connection_id=subject["connection_id"],
+                capability=body.capability), admin)
+
         con.run(
             """update kryex.approvals
                   set status = :st, decided_by = 'admin', decided_at = now(),
@@ -634,11 +643,6 @@ def decide_approval(body: DecideBody, admin: dict = Depends(admin_auth)):
                 where id = :id""",
             st="approved" if body.approve else "denied", id=body.id,
             subj=json.dumps(subject))
-
-        if kind == "access_request" and body.approve:
-            create_grant(GrantToolBody(
-                user_id=uid, connection_id=subject["connection_id"],
-                capability=body.capability))
         policy.audit_event(con, "admin", get_current_admin_email(admin), "approval.decided",
                            {"approval_id": body.id, "approved": body.approve,
                             "kind": kind})

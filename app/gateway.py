@@ -1046,6 +1046,20 @@ from . import policy as _policy   # noqa: E402  (late import, mirrors main.py st
 _ROW_CAP = 200          # rows returned to the model — context, not a dump
 
 
+def _approval_org(con, cid) -> str:
+    """The org an approval belongs to: the org that OWNS the connection. That is the org whose admin can actually decide
+    it (decide_approval and create_grant both require the connection to be in the deciding admin's org), and so the org
+    whose admins should hear about it. It used to be hard-coded to the default org, which put a free user's request for
+    a kryex-free-users connection in the WRONG admins' queue, and now in their inbox. Falls back to the default org."""
+    try:
+        r = con.run("select org_id::text from kryex.connections where id = cast(:c as uuid)", c=str(cid))
+        if r and r[0][0]:
+            return r[0][0]
+    except Exception:
+        pass
+    return _policy.DEFAULT_ORG
+
+
 def _find_connection(con, ref: str):
     """Accept a connection by name or uuid; active only."""
     rows = con.run(
@@ -1153,7 +1167,7 @@ def _browser_tool_call(con, user: dict, cid: str, cname: str, tool: str,
                values (cast(:org as uuid), 'action_approval',
                        cast(:subj as jsonb), cast(:uid as uuid))
                returning id""",
-            org=_policy.DEFAULT_ORG, uid=user["sub"],
+            org=_approval_org(con, cid), uid=user["sub"],
             subj=json.dumps({"connection_id": cid, "connection": cname,
                              "tool": tool, "op_class": required, "url": url,
                              "session_id": session_id}))
@@ -1276,7 +1290,7 @@ def _web_research_tool_call(con, user: dict, cid: str, cname: str, tool: str,
                values (cast(:org as uuid), 'action_approval',
                        cast(:subj as jsonb), cast(:uid as uuid))
                returning id""",
-            org=_policy.DEFAULT_ORG, uid=user["sub"],
+            org=_approval_org(con, cid), uid=user["sub"],
             subj=json.dumps({"connection_id": cid, "connection": cname,
                              "tool": tool, "op_class": required, "url": url,
                              "session_id": session_id}))
@@ -1408,7 +1422,7 @@ def tool_call(body: dict, user: dict = Depends(license_user)):
                    values (cast(:org as uuid), 'action_approval',
                            cast(:subj as jsonb), cast(:uid as uuid))
                    returning id""",
-                org=_policy.DEFAULT_ORG, uid=user["sub"],
+                org=_approval_org(con, cid), uid=user["sub"],
                 subj=json.dumps({"connection_id": cid, "connection": cname,
                                  "tool": tool, "op_class": required,
                                  "sql": sql[:2000],
@@ -1472,7 +1486,7 @@ def tool_access_request(body: dict, user: dict = Depends(license_user)):
                values (cast(:org as uuid), 'access_request',
                        cast(:subj as jsonb), cast(:uid as uuid))
                returning id""",
-            org=_policy.DEFAULT_ORG, uid=user["sub"],
+            org=_approval_org(con, cid), uid=user["sub"],
             subj=json.dumps(subj))
         _notify.new_approval(con, ap[0][0], user)
         _policy.audit_event(
