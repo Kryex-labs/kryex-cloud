@@ -12,6 +12,7 @@ Anthropic-style upstreams) → record usage + bump quota counter.
 """
 import base64
 import json
+import os
 import time
 from datetime import date, datetime, timedelta, timezone
 
@@ -133,7 +134,7 @@ def _model_limits(keys) -> dict:
     return out
 
 
-def _usage_chunk(rid, created, model_key, tin, tout) -> bytes:
+def _usage_chunk(rid, created, model_key, tin, tout, cached=None) -> bytes:
     """The final OpenAI-style streaming chunk that carries token usage
     (`choices: []` + `usage`). Clients only get it when they ask for it with
     stream_options.include_usage -- the desktop app does, and without it every
@@ -142,8 +143,8 @@ def _usage_chunk(rid, created, model_key, tin, tout) -> bytes:
     return ("data: " + json.dumps(
         {"id": rid, "object": "chat.completion.chunk", "created": created,
          "model": model_key, "choices": [],
-         "usage": {"prompt_tokens": tin, "completion_tokens": tout,
-                   "total_tokens": tin + tout}}
+         "usage": dict({"prompt_tokens": tin, "completion_tokens": tout, "total_tokens": tin + tout},
+                       **({"prompt_tokens_details": {"cached_tokens": cached}} if cached is not None else {}))}
     ) + "\n\n").encode()
 
 
@@ -631,6 +632,72 @@ def _openai_messages_to_anthropic(messages):
 
 
 # ── Anthropic-style upstream: OpenAI <-> Messages translation ────────────────
+# ── Prompt caching for Anthropic-style upstreams (Claude on Azure AI Foundry, or Anthropic's own API) ──────────────
+# An agent re-sends its whole growing prompt (system, tools, every earlier turn) on every call. Without cache breakpoints
+# each call pays full price for all of it AND counts all of it against the provider's "uncached input tokens per minute"
+# limit (a real run was stopped by exactly that: 150,000 uncached tokens per minute, ~58k per call). Measured against the
+# production Opus 4.5 deployment: the same 16,012-token request twice without breakpoints = 16,012 fresh tokens each time;
+# with them = 15,697 written once, then 15,697 READ from cache and 327 fresh; over a 4-turn tool conversation only 1-3 fresh
+# input tokens per turn plus what the turn added. Cache reads cost a tenth of a fresh token.
+# Three breakpoints (the limit is four): end of the tools, end of the system prompt, end of the last message. The provider
+# looks back over the earlier blocks by itself, so each turn finds the previous turn's entry.
+# Safety: `KRYEX_ANTHROPIC_CACHE=0` turns it off; and if an upstream rejects the request BECAUSE of cache_control the call is
+# repeated once without it, so an upstream that does not support it degrades to exactly the old behaviour.
+ANTHROPIC_PROMPT_CACHE = os.environ.get("KRYEX_ANTHROPIC_CACHE", "1") != "0"
+_CACHE_MARK = {"type": "ephemeral"}
+
+
+def _with_prompt_cache(up: dict) -> dict:
+    """A copy of an Anthropic Messages request with cache breakpoints added. The input is never modified."""
+    out = dict(up)
+    tools = out.get("tools")
+    if isinstance(tools, list) and tools and isinstance(tools[-1], dict):
+        tools = list(tools)
+        tools[-1] = dict(tools[-1], cache_control=dict(_CACHE_MARK))
+        out["tools"] = tools
+    system = out.get("system")
+    if isinstance(system, str) and system.strip():
+        out["system"] = [{"type": "text", "text": system, "cache_control": dict(_CACHE_MARK)}]
+    elif isinstance(system, list) and system and isinstance(system[-1], dict) and system[-1].get("type") == "text" and system[-1].get("text"):
+        system = list(system)
+        system[-1] = dict(system[-1], cache_control=dict(_CACHE_MARK))
+        out["system"] = system
+    msgs = out.get("messages")
+    if isinstance(msgs, list) and msgs and isinstance(msgs[-1], dict):
+        last = dict(msgs[-1])
+        content = last.get("content")
+        if isinstance(content, str):
+            if content.strip():
+                last["content"] = [{"type": "text", "text": content, "cache_control": dict(_CACHE_MARK)}]
+        elif isinstance(content, list) and content:
+            blocks = list(content)
+            # the last block that may carry a breakpoint (not an empty text block, not a thinking block)
+            for i in range(len(blocks) - 1, -1, -1):
+                b = blocks[i]
+                if not isinstance(b, dict) or b.get("type") in ("thinking", "redacted_thinking"):
+                    continue
+                if b.get("type") == "text" and not (b.get("text") or "").strip():
+                    continue
+                blocks[i] = dict(b, cache_control=dict(_CACHE_MARK))
+                break
+            last["content"] = blocks
+        msgs = list(msgs)
+        msgs[-1] = last
+        out["messages"] = msgs
+    return out
+
+
+def _anthropic_usage(u: dict):
+    """(total prompt tokens, output tokens, cached prompt tokens) from an Anthropic usage block. `input_tokens` there is only
+    the FRESH part; the cached read and the cache write are reported separately, so all three are added to get the real
+    prompt size (what quotas, the context meter and the desktop's window calibration all need)."""
+    u = u or {}
+    fresh = int(u.get("input_tokens") or 0)
+    read = int(u.get("cache_read_input_tokens") or 0)
+    wrote = int(u.get("cache_creation_input_tokens") or 0)
+    return fresh + read + wrote, int(u.get("output_tokens") or 0), read
+
+
 def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
                      user_id, model_key, t0, quota_info=None, extra_headers=None, breakdown=None):
     msgs, system = _openai_messages_to_anthropic(body.get("messages"))
@@ -664,9 +731,14 @@ def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
             url = f"{url}?api-version={api_version}"
     headers.update(extra_headers or {})      # custom headers (APIM, corporate gateways)
 
+    payload = _with_prompt_cache(up) if ANTHROPIC_PROMPT_CACHE else up
     try:
-        r = requests.post(url, headers=headers, json=up,
+        r = requests.post(url, headers=headers, json=payload,
                           stream=up["stream"], timeout=_UPSTREAM_TIMEOUT)
+        if r.status_code == 400 and payload is not up and "cache" in (r.text or "").lower():
+            # This upstream refuses cache breakpoints: send the plain request, exactly as before caching existed.
+            r = requests.post(url, headers=headers, json=up,
+                              stream=up["stream"], timeout=_UPSTREAM_TIMEOUT)
     except requests.RequestException as e:
         _record(user_id, model_key, 0, 0, t0, "upstream_error", bd=breakdown)
         raise HTTPException(502, f"Upstream unreachable: {e.__class__.__name__}")
@@ -692,9 +764,8 @@ def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
             "id": b.get("id") or "", "type": "function",
             "function": {"name": b.get("name") or "", "arguments": json.dumps(b.get("input") or {})},
         } for b in data.get("content", []) if b.get("type") == "tool_use"]
-        u = data.get("usage") or {}
-        tin, tout = int(u.get("input_tokens") or 0), int(u.get("output_tokens") or 0)
-        _record(user_id, model_key, tin, tout, t0, bd=breakdown)
+        tin, tout, cached = _anthropic_usage(data.get("usage"))
+        _record(user_id, model_key, tin, tout, t0, bd=breakdown, cached=cached)
         message = {"role": "assistant", "content": text}
         if tool_calls:
             message["tool_calls"] = tool_calls
@@ -704,7 +775,8 @@ def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
                              "finish_reason": _FINISH_MAP.get(data.get("stop_reason"), "stop"),
                              "message": message}],
                 "usage": {"prompt_tokens": tin, "completion_tokens": tout,
-                          "total_tokens": tin + tout}}
+                          "total_tokens": tin + tout,
+                          "prompt_tokens_details": {"cached_tokens": cached}}}
         if quota_info:
             out["kryex_quota"] = quota_info
         return out
@@ -717,7 +789,7 @@ def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
         ) + "\n\n").encode()
 
     def pump():
-        tin = tout = 0
+        tin = tout = cached = 0
         stop_reason = "end_turn"
         # index (Anthropic's content-block index) -> {"tool_call_index": N}.
         # Anthropic emits potentially several content blocks (text and/or
@@ -762,21 +834,25 @@ def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
                         if txt:
                             yield chunk({"content": txt})
                 elif et == "message_start":
-                    tin = int(((ev.get("message") or {}).get("usage") or {})
-                              .get("input_tokens") or 0)
+                    tin, _o, cached = _anthropic_usage((ev.get("message") or {}).get("usage"))
                 elif et == "message_delta":
-                    tout = int((ev.get("usage") or {}).get("output_tokens") or tout)
+                    _du = ev.get("usage") or {}
+                    tout = int(_du.get("output_tokens") or tout)
+                    if _du.get("input_tokens") is not None or _du.get("cache_read_input_tokens") is not None:
+                        _t2, _o2, _c2 = _anthropic_usage(_du)        # the final, cumulative numbers, when the upstream sends them
+                        if _t2:
+                            tin, cached = _t2, _c2
                     sr = (ev.get("delta") or {}).get("stop_reason")
                     if sr:
                         stop_reason = sr
             yield chunk({}, finish=_FINISH_MAP.get(stop_reason, "stop"))
             if (body.get("stream_options") or {}).get("include_usage"):
-                yield _usage_chunk(rid, created, model_key, tin, tout)
+                yield _usage_chunk(rid, created, model_key, tin, tout, cached)
             if quota_info:
                 yield ("data: " + json.dumps({"kryex_quota": quota_info}) + "\n\n").encode()
             yield b"data: [DONE]\n\n"
         finally:
-            _record(user_id, model_key, tin, tout, t0, bd=breakdown)
+            _record(user_id, model_key, tin, tout, t0, bd=breakdown, cached=cached)
     return StreamingResponse(pump(), media_type="text/event-stream")
 
 
