@@ -127,17 +127,32 @@ def submit_feedback(body: dict, user: dict = Depends(license_user)):
         raise HTTPException(413, "Attachments are too large in total")
 
     uid = user["sub"]
+    # The app queues reports and retries until one gets through, so the same report can arrive twice (the first reply was
+    # lost on a slow link). A client-made id makes a repeat harmless: it is answered with the original, not stored again.
+    client_id = str(body.get("client_id") or "")[:64]
     with db() as con:
+        if client_id:
+            prior = con.run("select id from kryex.feedback where user_id = cast(:u as uuid) and client_id = :c", u=uid, c=client_id)
+            if prior:
+                return {"ok": True, "id": prior[0][0], "ref": f"KX-{prior[0][0]}", "duplicate": True}
         n = con.run("select count(*) from kryex.feedback where user_id = cast(:u as uuid) and created_at > now() - interval '24 hours'",
                     u=uid)[0][0]
         if n >= DAILY_LIMIT:
             raise HTTPException(429, "You've sent a lot of reports today. Thank you, we have them; please try again tomorrow")
         email = (user.get("email") or "")[:200]
-        fid = con.run(
-            """insert into kryex.feedback (user_id, email, kind, message, app_version, platform, context)
-               values (cast(:u as uuid), :e, :k, :m, :v, :p, cast(:c as jsonb)) returning id""",
-            u=uid, e=email, k=kind, m=message, v=str(body.get("app_version") or "")[:40],
-            p=str(body.get("platform") or "")[:80], c=json.dumps(_clean_context(body.get("context"))))[0][0]
+        try:
+            fid = con.run(
+                """insert into kryex.feedback (user_id, email, kind, message, app_version, platform, context, client_id)
+                   values (cast(:u as uuid), :e, :k, :m, :v, :p, cast(:c as jsonb), :cid) returning id""",
+                u=uid, e=email, k=kind, m=message, v=str(body.get("app_version") or "")[:40],
+                p=str(body.get("platform") or "")[:80], c=json.dumps(_clean_context(body.get("context"))),
+                cid=client_id or None)[0][0]
+        except Exception:
+            # Two copies of the same report racing each other: the unique index let one in. Answer with that one.
+            prior = con.run("select id from kryex.feedback where user_id = cast(:u as uuid) and client_id = :c", u=uid, c=client_id) if client_id else None
+            if prior:
+                return {"ok": True, "id": prior[0][0], "ref": f"KX-{prior[0][0]}", "duplicate": True}
+            raise
         for role, name, ctype, raw in files:
             con.run("""insert into kryex.feedback_files (feedback_id, role, name, content_type, size, data)
                        values (:f, :r, :n, :t, :s, :d)""", f=fid, r=role, n=name, t=ctype, s=len(raw), d=raw)
