@@ -49,6 +49,7 @@ documented defaults for this exact purpose, not invented here.
 """
 import base64
 import os
+import re
 
 import requests
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -69,18 +70,51 @@ _UPSTREAM_TIMEOUT = (5, 30)   # connect, read — one short chunk, never a long 
 _NO_SPEECH_THRESHOLD = 0.6
 _LOGPROB_THRESHOLD = -1.0
 _COMPRESSION_RATIO_THRESHOLD = 2.4
+_MIN_SEGMENT_DURATION_S = 0.25   # spurious noise blips rarely produce a genuine segment this short
+
+# Second line of defense, confirmed necessary live: a quiet-room test still
+# produced "Terima kasih.", "Obrigado.", "E aí", "Thank you. Bye." — short,
+# CONFIDENT hallucinations the confidence-score check above doesn't catch,
+# because the model isn't uncertain here, it's just wrong. This is a known,
+# documented Whisper failure mode (multiple real projects fighting the
+# identical bug land on the same fix): these exact phrases recur reliably
+# across unrelated silence/noise because Whisper memorized them from
+# training data, so an exact-match blocklist is a legitimate second signal
+# — gated on even a MODEST no_speech_prob (far below the main 0.6
+# threshold) specifically so a real "thank you" the user actually says
+# isn't wrongly dropped just for matching a common phrase.
+_PHRASE_NO_SPEECH_GATE = 0.3
+_HALLUCINATION_PHRASES = {
+    "thank you", "thank you so much", "thank you very much",
+    "thanks for watching", "thank you for watching", "please subscribe",
+    "bye", "bye bye", "you", "amen", "e ai",
+    "obrigado", "terima kasih",
+    "субтитры делал dimatorzok", "ترجمة نانسي قنقر",
+    "untertitelung des zdf für funk 2017",
+}
+
+
+def _normalize_phrase(text: str) -> str:
+    return re.sub(r"[^\w\s]", "", text.strip().lower()).strip()
 
 
 def _is_hallucinated_segment(seg: dict) -> bool:
     no_speech = seg.get("no_speech_prob")
     avg_logprob = seg.get("avg_logprob")
     compression_ratio = seg.get("compression_ratio")
+    start, end = seg.get("start"), seg.get("end")
+
+    if start is not None and end is not None and (end - start) < _MIN_SEGMENT_DURATION_S:
+        return True
     # High compression ratio = suspiciously repetitive output, Whisper's own
     # signal for a failed/degenerate decode (e.g. looping on one phrase).
     if compression_ratio is not None and compression_ratio > _COMPRESSION_RATIO_THRESHOLD:
         return True
     if (no_speech is not None and avg_logprob is not None
             and no_speech > _NO_SPEECH_THRESHOLD and avg_logprob < _LOGPROB_THRESHOLD):
+        return True
+    if (no_speech is not None and no_speech > _PHRASE_NO_SPEECH_GATE
+            and _normalize_phrase(seg.get("text", "")) in _HALLUCINATION_PHRASES):
         return True
     return False
 
