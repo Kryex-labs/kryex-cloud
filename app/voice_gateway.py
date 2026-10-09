@@ -72,15 +72,17 @@ _UPSTREAM_TIMEOUT = (5, 30)   # connect, read — one short chunk, never a long 
 # concurrent requests — Session's connection pool is thread-safe for this.
 _groq_session = requests.Session()
 
-# OpenAI Whisper's own reference decoder's defaults for exactly this check
-# (verified against their transcribe.py before using, not guessed) — the
-# no_speech signal only means anything combined with low confidence; a
-# model can be quite sure a LOUD segment has no speech and still be wrong,
-# so no_speech alone is not sufficient on its own.
-_NO_SPEECH_THRESHOLD = 0.6
-_LOGPROB_THRESHOLD = -1.0
-_COMPRESSION_RATIO_THRESHOLD = 2.4
-_MIN_SEGMENT_DURATION_S = 0.25   # spurious noise blips rarely produce a genuine segment this short
+# OpenAI Whisper's reference decoder's defaults are 0.6/-1.0/2.4 (verified
+# against their transcribe.py). Tightened deliberately below that default,
+# on explicit instruction: zero tolerance for hallucination even at the
+# cost of occasionally dropping a real quiet/short word — the user's own
+# stated priority, not a guess at what they'd want. A real dictated
+# sentence is rarely a single low-confidence segment on its own, so this
+# trade mostly costs isolated short utterances, not normal dictation.
+_NO_SPEECH_THRESHOLD = 0.5
+_LOGPROB_THRESHOLD = -0.8
+_COMPRESSION_RATIO_THRESHOLD = 2.0
+_MIN_SEGMENT_DURATION_S = 0.4   # raised from 0.25s — most observed hallucinated segments were brief fragments
 
 # Second line of defense, confirmed necessary live: a quiet-room test still
 # produced "Terima kasih.", "Obrigado.", "E aí", "Thank you. Bye." — short,
@@ -96,7 +98,16 @@ _HALLUCINATION_PHRASES = {
     "thank you", "thank you so much", "thank you very much",
     "thanks for watching", "thank you for watching", "please subscribe",
     "bye", "bye bye", "you", "amen", "e ai",
-    "obrigado", "terima kasih",
+    # Deliberately NOT included: bare "yes"/"no"/"okay"/"stop" and similar —
+    # genuinely plausible as a real user's entire intended utterance for a
+    # coding assistant ("Yes." "No." "Okay, do that."). Everything below is
+    # a foreign-language filler/interjection a user dictating prompts in
+    # English is in practice never intending as actual content — confirmed
+    # live, each one of these specific strings appeared as a hallucination
+    # on silence/ambient noise, not something anyone said.
+    "obrigado", "terima kasih", "gracias", "adios", "exacto", "de nada",
+    "danke", "bitte", "merci", "gracias por ver", "muchas gracias",
+    "시청해주셔서 감사합니다",   # Korean: "thanks for watching" — the same documented family, different language
     "субтитры делал dimatorzok", "ترجمة نانسي قنقر",
     "untertitelung des zdf für funk 2017",
 }
