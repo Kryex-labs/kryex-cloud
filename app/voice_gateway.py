@@ -31,6 +31,21 @@ free-tier limit, and a 429/rate-limit from them is relayed to the client
 as a clear, specific error (see _groq_error_code) rather than silently
 retried or duplicated server-side — same "surface the real reason, don't
 invent our own" principle gateway.py's quota blocks already follow.
+
+Hallucination filtering (_is_hallucinated_segment): Whisper (Groq's
+whisper-large-v3-turbo included) invents plausible-sounding text on
+silence/background noise/music rather than returning nothing — confirmed
+live, a TV running in the background produced fabricated sentences
+including "Субтитры делал DimaTorzok", a well-documented, language-
+specific "subtitle credit" phantom Whisper memorized from its training
+data (the same family as the documented Arabic/German equivalents) and
+reliably reproduces on low-signal audio. Groq's docs confirm they apply no
+server-side suppression and say to filter client-side using the same
+segment-level confidence signals OpenAI's own reference Whisper
+implementation uses for exactly this (no_speech_prob, avg_logprob,
+compression_ratio) — requires response_format=verbose_json, which
+_GROQ_MODEL calls now use. Thresholds below are OpenAI Whisper's own
+documented defaults for this exact purpose, not invented here.
 """
 import base64
 import os
@@ -45,6 +60,29 @@ router = APIRouter()
 _GROQ_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
 _GROQ_MODEL = "whisper-large-v3-turbo"
 _UPSTREAM_TIMEOUT = (5, 30)   # connect, read — one short chunk, never a long call
+
+# OpenAI Whisper's own reference decoder's defaults for exactly this check
+# (verified against their transcribe.py before using, not guessed) — the
+# no_speech signal only means anything combined with low confidence; a
+# model can be quite sure a LOUD segment has no speech and still be wrong,
+# so no_speech alone is not sufficient on its own.
+_NO_SPEECH_THRESHOLD = 0.6
+_LOGPROB_THRESHOLD = -1.0
+_COMPRESSION_RATIO_THRESHOLD = 2.4
+
+
+def _is_hallucinated_segment(seg: dict) -> bool:
+    no_speech = seg.get("no_speech_prob")
+    avg_logprob = seg.get("avg_logprob")
+    compression_ratio = seg.get("compression_ratio")
+    # High compression ratio = suspiciously repetitive output, Whisper's own
+    # signal for a failed/degenerate decode (e.g. looping on one phrase).
+    if compression_ratio is not None and compression_ratio > _COMPRESSION_RATIO_THRESHOLD:
+        return True
+    if (no_speech is not None and avg_logprob is not None
+            and no_speech > _NO_SPEECH_THRESHOLD and avg_logprob < _LOGPROB_THRESHOLD):
+        return True
+    return False
 
 
 def _groq_error_code(status: int, body: dict) -> str:
@@ -84,7 +122,7 @@ async def voice_transcribe(request: Request, user: dict = Depends(license_user))
             _GROQ_URL,
             headers={"Authorization": f"Bearer {api_key}"},
             files={"file": (f"chunk.{ext}", audio_bytes, mime)},
-            data={"model": _GROQ_MODEL, "response_format": "json"},
+            data={"model": _GROQ_MODEL, "response_format": "verbose_json"},
             timeout=_UPSTREAM_TIMEOUT,
         )
     except requests.exceptions.RequestException as e:
@@ -101,4 +139,12 @@ async def voice_transcribe(request: Request, user: dict = Depends(license_user))
         })
 
     data = resp.json()
-    return {"text": data.get("text", "")}
+    segments = data.get("segments")
+    if not segments:
+        # verbose_json without a segments array (shouldn't happen, but a
+        # format change on Groq's end must degrade to the old unfiltered
+        # behavior, not break transcription entirely).
+        return {"text": data.get("text", "")}
+
+    kept = [seg.get("text", "") for seg in segments if not _is_hallucinated_segment(seg)]
+    return {"text": " ".join(t.strip() for t in kept if t.strip())}
