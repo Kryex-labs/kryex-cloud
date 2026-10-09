@@ -62,6 +62,16 @@ _GROQ_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
 _GROQ_MODEL = "whisper-large-v3-turbo"
 _UPSTREAM_TIMEOUT = (5, 30)   # connect, read — one short chunk, never a long call
 
+# Module-level, reused across every call: a plain requests.post() opens a
+# brand new TCP connection AND redoes the full TLS handshake to Groq EVERY
+# single request — real, measurable latency (100-300ms+ depending on
+# network/region) paid again on every one of the many short chunks a
+# dictation session sends. A Session keeps the connection alive (HTTP
+# keep-alive) and pools it, so only the FIRST call in a while pays that
+# cost; every call after reuses the warm connection. Safe to share across
+# concurrent requests — Session's connection pool is thread-safe for this.
+_groq_session = requests.Session()
+
 # OpenAI Whisper's own reference decoder's defaults for exactly this check
 # (verified against their transcribe.py before using, not guessed) — the
 # no_speech signal only means anything combined with low confidence; a
@@ -79,11 +89,9 @@ _MIN_SEGMENT_DURATION_S = 0.25   # spurious noise blips rarely produce a genuine
 # documented Whisper failure mode (multiple real projects fighting the
 # identical bug land on the same fix): these exact phrases recur reliably
 # across unrelated silence/noise because Whisper memorized them from
-# training data, so an exact-match blocklist is a legitimate second signal
-# — gated on even a MODEST no_speech_prob (far below the main 0.6
-# threshold) specifically so a real "thank you" the user actually says
-# isn't wrongly dropped just for matching a common phrase.
-_PHRASE_NO_SPEECH_GATE = 0.3
+# training data, so an exact-match blocklist is a legitimate second signal.
+# Unconditional (no no_speech gate) — see _is_hallucinated_segment's own
+# comment for why gating on it didn't work.
 _HALLUCINATION_PHRASES = {
     "thank you", "thank you so much", "thank you very much",
     "thanks for watching", "thank you for watching", "please subscribe",
@@ -113,8 +121,15 @@ def _is_hallucinated_segment(seg: dict) -> bool:
     if (no_speech is not None and avg_logprob is not None
             and no_speech > _NO_SPEECH_THRESHOLD and avg_logprob < _LOGPROB_THRESHOLD):
         return True
-    if (no_speech is not None and no_speech > _PHRASE_NO_SPEECH_GATE
-            and _normalize_phrase(seg.get("text", "")) in _HALLUCINATION_PHRASES):
+    # Unconditional, no no_speech gate — confirmed live (twice) that Whisper
+    # reports LOW no_speech_prob for these phrases, because something WAS
+    # genuinely audible (room noise, a breath, a click); no_speech_prob
+    # measures "was anything audible", not "is this transcription real", so
+    # gating on it let "Obrigado." through even after this exact blocklist
+    # was added. The realistic risk of a user's actual dictated prompt
+    # being the bare word "Obrigado"/"Terima kasih" on its own is
+    # negligible next to a now twice-confirmed real failure.
+    if _normalize_phrase(seg.get("text", "")) in _HALLUCINATION_PHRASES:
         return True
     return False
 
@@ -152,7 +167,7 @@ async def voice_transcribe(request: Request, user: dict = Depends(license_user))
 
     ext = "webm" if "webm" in mime else ("wav" if "wav" in mime else "ogg")
     try:
-        resp = requests.post(
+        resp = _groq_session.post(
             _GROQ_URL,
             headers={"Authorization": f"Bearer {api_key}"},
             files={"file": (f"chunk.{ext}", audio_bytes, mime)},
