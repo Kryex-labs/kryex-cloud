@@ -693,12 +693,35 @@ def build_manifest(con, user_id: str) -> dict:
             stubs.append(stub)
             continue
         tools = tools_by_conn.get(str(cid), [])
+        # Real bug, confirmed live: `probe` above resolves with
+        # tool_row_id=None, so _resolve_from_rows' own specificity filter
+        # (which normally excludes a tool-kind grant for a DIFFERENT tool)
+        # never applies — ANY tool-kind grant on this connection, for ANY
+        # tool, was enough to report the WHOLE connection as that
+        # capability. For a connection with per-tool grants (every generic
+        # MCP connection, by design — see org_api.py's grant model), that
+        # showed a user "[READ]" on the connection as a whole and listed
+        # every one of its tools as if all were equally usable, when only
+        # the SPECIFIC tools they were actually granted were. The agent
+        # correctly tried the first tool it reasonably picked, which
+        # happened to be one of the ungranted ones, and got a real (but
+        # surprising, given what it had just been told) denial. Each
+        # tool's OWN effective capability — resolved against tool_row_id,
+        # the exact same call gateway.py's live enforcement makes — closes
+        # the gap: what the manifest SHOWS now matches what a call will
+        # actually be ALLOWED to do, tool by tool, not just at the
+        # connection's best-case headline.
+        tool_entries = []
+        for t in tools:
+            t_probe = _resolve_from_rows(rows, "read", tool_row_id=t[0])
+            tool_entries.append({"id": t[0], "name": t[2], "description": t[3],
+                                 "schema": t[4], "op_class": t[5],
+                                 "capability": t_probe["capability"]})
         entry = {
             "connection": name, "connection_id": str(cid), "type": ctype,
             "description": desc, "capability": probe["capability"],
             "approve_first": bool(probe.get("approve_first")),
-            "tools": [{"id": t[0], "name": t[2], "description": t[3],
-                       "schema": t[4], "op_class": t[5]} for t in tools]}
+            "tools": tool_entries}
         if pr:
             # A pending upgrade request (e.g. has read, asked for write).
             entry["pending_request"] = pr
