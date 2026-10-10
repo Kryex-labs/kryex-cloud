@@ -38,6 +38,7 @@ air-gapped internal MCP may have no TLS at all)."""
 from __future__ import annotations
 
 import json
+import os
 
 import requests
 
@@ -53,6 +54,32 @@ _CLIENT_INFO = {"name": "kryex-cloud", "version": "1.0"}
 # anything else.
 ALLOW_PRIVATE_ENDPOINTS = False
 
+# Real, deployment-level opt-in — NOT a test flag, read once from the
+# process's own environment at import time, the same way this process
+# reads every other deployment secret/config. OFF unless a deployment
+# explicitly sets KRYEX_SELF_HOSTED_ALLOW_PRIVATE_MCP=1.
+#
+# WHY THIS EXISTS, and why it must stay off on the shared multi-tenant
+# Railway deployment specifically: a real enterprise's MCP server often
+# lives inside their own private network/VPN — a genuine, common case, not
+# a hypothetical. But on the SHARED kryex-cloud SaaS every free/pro org's
+# admin talks to today, letting any one of them point registration at a
+# private address would be a real SSRF hole: it could probe Railway's own
+# internal network, cloud metadata endpoints, or anything else reachable
+# from this compute, none of which belongs to the admin asking for it.
+#
+# The case where this SHOULD be on: a genuinely self-hosted kryex-cloud
+# deployment, run INSIDE an enterprise's own network (Kryex's own stated
+# positioning — see for_ur_refrence/KRYEX-FULL-REPO-AND-RELEASE-
+# ARCHITECTURE.md and the positioning memory). There, the admin registering
+# a connection and the kryex-cloud process itself are already inside the
+# SAME trust boundary — there's no cross-tenant SSRF risk left to protect
+# against, because there are no other tenants sharing that process at all.
+# This flag is how that future deployment turns the restriction off for
+# ITSELF, without weakening anything for the shared SaaS, which simply
+# never sets this variable.
+ALLOW_PRIVATE_MCP_NETWORK = os.environ.get("KRYEX_SELF_HOSTED_ALLOW_PRIVATE_MCP", "") == "1"
+
 
 def check_endpoint(endpoint: str, allow_insecure: bool) -> dict | None:
     """Returns an error dict to short-circuit with, or None if the
@@ -64,8 +91,8 @@ def check_endpoint(endpoint: str, allow_insecure: bool) -> dict | None:
     why this always re-resolves rather than caching the registration-time
     result)."""
     if not allow_insecure and not str(endpoint).lower().startswith("https://"):
-        return {"ok": False, "error": "endpoint must be https:// (set allow_insecure_transport to override for an internal-only MCP server)"}
-    if ALLOW_PRIVATE_ENDPOINTS:
+        return {"ok": False, "error": "endpoint must be https:// (set allow_insecure_transport to allow plain http for a server on a real public address with no TLS — this does not unblock a private/internal address, which is always blocked regardless)"}
+    if ALLOW_PRIVATE_ENDPOINTS or ALLOW_PRIVATE_MCP_NETWORK:
         return None
     guard = policy.ssrf_check(endpoint)
     if not guard["allowed"]:
