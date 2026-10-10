@@ -22,6 +22,9 @@ import json
 
 import pg8000.native
 
+from . import crypto_vault as _crypto_vault
+from . import mcp_client as _mcp_client
+
 CAP = {"none": 0, "read": 1, "write": 2, "admin": 3}
 DEFAULT_ORG = "00000000-0000-0000-0000-000000000001"
 
@@ -127,6 +130,115 @@ def db_test(ctype: str, creds: dict) -> dict:
     if r.get("ok"):
         return {"ok": True, "latency_ms": ms}
     return {"ok": False, "error": r.get("error", "unknown"), "latency_ms": ms}
+
+
+# ── Generic MCP execution ─────────────────────────────────────────────────────
+# Shared by gateway.py's live /v1/tools/call ALLOW path and org_api.py's
+# decide_approval (approving a held generic-MCP call must actually RUN it
+# and store the result, exactly like the SQL path's db_execute call already
+# does there — a single implementation, not two, so the two call sites
+# can never quietly drift apart on credential selection or secret
+# redaction). Neither caller needs mcp_client/crypto_vault details of its
+# own; both just get back the same {ok, content, is_error, truncated} or
+# {ok: False, error} shape db_execute's callers already expect from a
+# tool-proxy result.
+_MCP_RESPONSE_SIZE_CAP = 200_000   # bytes, same "context not a dump" spirit as db_execute's row_cap
+
+
+def select_mcp_credential(con, org_id: str, cid: str, required: str) -> dict | None:
+    """Picks the credential whose tier is the HIGHEST tier <= required — a
+    read-approved tool only ever sees the read-tier row, never write/admin,
+    regardless of what else is registered on the connection. Returns
+    {"headers": {...}, "secret_value": str} or None (no credential at or
+    below the required tier — a genuinely public/no-auth server is the
+    common real case, not an error)."""
+    rank = {"read": 1, "write": 2, "admin": 3}
+    rows = con.run(
+        """select tier, enc_blob, auth_header_name, auth_scheme
+           from kryex.connection_credentials where connection_id = cast(:c as uuid)""",
+        c=cid)
+    best = None
+    for tier, enc_blob, auth_header_name, auth_scheme in rows:
+        if rank[tier] <= rank[required] and (best is None or rank[tier] > rank[best[0]]):
+            best = (tier, enc_blob, auth_header_name, auth_scheme)
+    if best is None:
+        return None
+    tier, enc_blob, auth_header_name, auth_scheme = best
+    try:
+        secret = _crypto_vault.decrypt_secret(con, org_id, enc_blob)
+    except _crypto_vault.VaultError:
+        return None
+    token = secret.get("token", "")
+    value = f"{auth_scheme} {token}".strip() if auth_scheme else token
+    return {"headers": {auth_header_name: value}, "secret_value": token}
+
+
+def _redact_mcp_secrets(obj, secrets: list):
+    """Treats the upstream MCP's response as untrusted: scans it for any
+    credential value on this connection (not just the one actually used —
+    an error payload could echo a DIFFERENT tier's secret) and redacts
+    before this is ever returned to a client or written to the audit log."""
+    if not secrets:
+        return obj
+    text = json.dumps(obj)
+    for s in secrets:
+        if s and len(s) >= 6:
+            text = text.replace(s, "[REDACTED]")
+    try:
+        return json.loads(text)
+    except Exception:
+        return obj
+
+
+def mcp_execute(con, org_id: str, cid: str, tool: str, args: dict, required: str,
+                timeout: int = 30) -> dict:
+    """Actually calls a real generic-MCP tool server-to-server: selects the
+    right-tier credential, establishes a session (initialize), calls the
+    tool, caps the response size, and redacts every known secret from the
+    result. Never raises -> {"ok": True, "content", "is_error", "truncated"}
+    or {"ok": False, "error"}."""
+    row = con.run(
+        """select endpoint, allow_insecure_transport from kryex.connections
+           where id = cast(:c as uuid)""", c=cid)
+    if not row:
+        return {"ok": False, "error": "connection no longer exists"}
+    endpoint, allow_insecure = row[0]
+
+    cred = select_mcp_credential(con, org_id, cid, required)
+    headers = cred["headers"] if cred else {}
+    secrets_to_scrub = [cred["secret_value"]] if cred else []
+    other_rows = con.run(
+        "select enc_blob from kryex.connection_credentials where connection_id = cast(:c as uuid)", c=cid)
+    for (enc_blob,) in other_rows:
+        try:
+            s = _crypto_vault.decrypt_secret(con, org_id, enc_blob)
+            tok = s.get("token", "")
+            if tok and tok not in secrets_to_scrub:
+                secrets_to_scrub.append(tok)
+        except _crypto_vault.VaultError:
+            pass
+
+    # Session-based servers reject tools/call with no prior initialize —
+    # not every real server is stateless, so this always establishes one
+    # fresh rather than assuming it isn't needed.
+    init = _mcp_client.initialize(endpoint, headers, timeout=timeout, allow_insecure=allow_insecure)
+    if not init["ok"]:
+        return {"ok": False, "error": f"could not establish session: {init['error']}"}
+    out = _mcp_client.call_tool(endpoint, headers, init.get("session_id"), tool, args,
+                                timeout=timeout, allow_insecure=allow_insecure)
+    if not out["ok"]:
+        return {"ok": False, "error": out.get("error")}
+
+    content = out.get("content") or []
+    truncated = False
+    if len(json.dumps(content)) > _MCP_RESPONSE_SIZE_CAP:
+        combined = "".join(
+            (b.get("text") or "") for b in content if isinstance(b, dict) and b.get("type") == "text"
+        )
+        content = [{"type": "text", "text": combined[:_MCP_RESPONSE_SIZE_CAP]}]
+        truncated = True
+    content = _redact_mcp_secrets(content, secrets_to_scrub)
+    return {"ok": True, "content": content, "is_error": out.get("is_error", False), "truncated": truncated}
 
 
 # â”€â”€ SQL classifier â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
@@ -723,6 +835,65 @@ def bump_manifest(con, user_id: str):
                on conflict (user_id) do update
                  set version = kryex.manifest_versions.version + 1,
                      computed_at = now()""", uid=user_id)
+    notify_manifest_changed(user_id)
+
+
+# ── Real-time manifest push (M7) ──────────────────────────────────────────────
+# In-process pub/sub, deliberately not Redis/a queue — correct and
+# sufficient at today's single-Railway-process scale (gateway.py's
+# per-connection semaphore for generic-MCP calls makes the identical
+# tradeoff, for the identical reason). A grant/approval/revoke mutation
+# always already calls bump_manifest (every call site in org_api.py), so
+# folding the push notification INTO bump_manifest itself means every
+# existing call site gets real-time push for free — zero new call sites
+# to remember to wire up, and none to drift out of sync later.
+#
+# Events carry NO payload beyond {"type": "changed"} — deliberately. The
+# subscriber (kryex_mcp.py's stream loop) always re-fetches the real
+# manifest via the authoritative GET /v1/manifest on receipt rather than
+# trusting a pushed diff, so this channel can never itself leak or desync
+# from the source of truth; it is purely a "go check now" signal.
+#
+# KNOWN, EXPLICITLY-ACCEPTED FUTURE CONSTRAINT: this breaks the instant
+# gateway.py ever runs as more than one worker process (a mutation handled
+# by worker A has no way to push to a subscriber whose connection landed
+# on worker B). Not solved now — this deployment is a single Railway
+# process today, and building a shared broker for a scaling problem that
+# doesn't exist yet would be solving the wrong problem early. When a
+# second worker is actually provisioned, the fix is well-understood and
+# bounded: swap this dict for Redis pub/sub keyed by user_id, same
+# GET /v1/manifest/stream endpoint contract on the client side.
+import queue as _queue
+import threading as _threading
+
+_MANIFEST_SUBSCRIBERS: dict = {}
+_MANIFEST_SUBSCRIBERS_LOCK = _threading.Lock()
+
+
+def subscribe_manifest_changes(user_id: str):
+    q = _queue.Queue()
+    with _MANIFEST_SUBSCRIBERS_LOCK:
+        _MANIFEST_SUBSCRIBERS.setdefault(user_id, []).append(q)
+    return q
+
+
+def unsubscribe_manifest_changes(user_id: str, q) -> None:
+    with _MANIFEST_SUBSCRIBERS_LOCK:
+        subs = _MANIFEST_SUBSCRIBERS.get(user_id)
+        if subs and q in subs:
+            subs.remove(q)
+            if not subs:
+                _MANIFEST_SUBSCRIBERS.pop(user_id, None)
+
+
+def notify_manifest_changed(user_id: str) -> None:
+    with _MANIFEST_SUBSCRIBERS_LOCK:
+        subs = list(_MANIFEST_SUBSCRIBERS.get(user_id) or [])
+    for q in subs:
+        try:
+            q.put_nowait({"type": "changed"})
+        except Exception:
+            pass
 
 
 # â”€â”€ Audit â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€

@@ -12,6 +12,7 @@ is the MCP-equivalent server: one 'query' tool, per-call SQL classification).
 Generic MCP endpoints reuse the exact same tables when the introspector
 lands — that's why tool rows exist even for the builtin type.
 """
+import hashlib
 import json
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -20,7 +21,7 @@ from pydantic import BaseModel
 from .admin_api import (admin_auth, get_current_admin_email, _caller_org,
                         _issue_invite_link, _send_invite_email)
 from .main import db
-from . import policy, tenancy, notify
+from . import policy, tenancy, notify, crypto_vault, mcp_client, tool_classifier
 
 router = APIRouter(prefix="/admin")
 
@@ -313,9 +314,13 @@ def list_connections(admin: dict = Depends(admin_auth)):
                       (select count(*) from kryex.connection_tools t
                         where t.connection_id = c.id)                as tools,
                       (select count(*) from kryex.grants g
-                        where g.resource_kind = 'connection'
-                          and g.resource_id = cast(c.id as text)
-                          and g.revoked_at is null)                  as grants
+                        where g.revoked_at is null
+                          and ((g.resource_kind = 'connection'
+                                and g.resource_id = cast(c.id as text))
+                            or (g.resource_kind = 'tool'
+                                and g.resource_id in (
+                                  select cast(ct.id as text) from kryex.connection_tools ct
+                                   where ct.connection_id = c.id))))     as grants
                  from kryex.connections c
                 where c.org_id = cast(:org as uuid)
                 order by c.name""", org=oid)
@@ -440,10 +445,309 @@ def _bump_all_manifests(con):
         policy.bump_manifest(con, str(uid))
 
 
+# ── Generic MCP connections ──────────────────────────────────────────────────
+# Admin registers a real third-party MCP server's endpoint + per-tier
+# credentials (read/write/admin tokens, modeling the "10 different
+# credentials" case as credential PROFILES on one connection, not N
+# connections — see migrations/025 + 026 and
+# for_ur_refrence/KRYEX-FULL-REPO-AND-RELEASE-ARCHITECTURE.md for why).
+# Reuses kryex.connections/connection_tools exactly as the builtin DB/
+# browser/web_research types already do — type='generic_mcp' is the only
+# new thing at the schema level. Grants on these tools reuse the EXISTING
+# /admin/grants endpoint below unchanged (resource_kind='tool').
+class McpConnectionBody(BaseModel):
+    name: str
+    description: str = ""
+    endpoint: str
+    transport: str = "http"              # http | sse (Streamable HTTP vs legacy HTTP+SSE)
+    allow_insecure_transport: bool = False
+    auth_header_name: str = "Authorization"
+    auth_scheme: str = "Bearer"
+    credentials: dict = {}                # {"read": "<token>", "write"?: ..., "admin"?: ...}
+
+
+def _schema_hash(schema: dict) -> str:
+    return hashlib.sha256(json.dumps(schema or {}, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def _build_auth_headers(auth_header_name: str, auth_scheme: str, token: str) -> dict:
+    value = f"{auth_scheme} {token}".strip() if auth_scheme else token
+    return {auth_header_name: value}
+
+
+def _get_classifier_cfg(con, org_id: str) -> dict | None:
+    """The admin's chosen classifier model for generic-MCP tool tiering,
+    read from orgs.settings->'mcp_classifier'->>'model_key' — same
+    sub-namespaced-jsonb convention policy.py's org/user code-policy
+    readers already use for other org-wide settings. None if unset or the
+    referenced model is gone/disabled/not usable by this org — tool_
+    classifier.classify_tool already degrades safely to the deterministic
+    floor whenever this returns None, so there is no special-casing needed
+    at the call site."""
+    row = con.run("select settings from kryex.orgs where id = cast(:o as uuid)", o=org_id)
+    settings = (row[0][0] if row and row[0][0] else {}) or {}
+    if isinstance(settings, str):
+        settings = json.loads(settings)
+    model_key = ((settings.get("mcp_classifier") or {}).get("model_key") or "") if isinstance(settings, dict) else ""
+    if not model_key:
+        return None
+    model_row = con.run(
+        """select provider, api_key, upstream_model, base_url, api_version, extra_headers
+           from kryex.gateway_models
+           where key = :k and enabled = true
+             and (org_id = cast(:o as uuid) or org_id is null or open_to_all = true)""",
+        k=model_key, o=org_id)
+    if not model_row:
+        return None
+    provider, api_key, upstream_model, base_url, api_version, extra_headers = model_row[0]
+    return {"provider": provider, "api_key": api_key, "model_id": upstream_model,
+            "base_url": base_url, "api_version": api_version, "extra_headers": extra_headers}
+
+
+def _run_discovery(con, org_id: str, connection_id: str) -> dict:
+    """Calls tools/list against a registered generic_mcp connection using
+    its 'read' credential, upserts connection_tools rows. A brand-new tool
+    is inserted quarantined; an EXISTING tool whose schema_hash changed is
+    forced back to quarantined REGARDLESS of any prior approval (Flow C's
+    re-quarantine-on-drift, no exceptions) — only an unchanged hash leaves
+    a tool's current op_class/status alone. Returns
+    {"ok": bool, "tools_found": int, "tools_changed": int, "error": str|None}."""
+    row = con.run(
+        """select endpoint, transport, allow_insecure_transport
+           from kryex.connections
+           where id = cast(:id as uuid) and org_id = cast(:o as uuid) and type = 'generic_mcp'""",
+        id=connection_id, o=org_id)
+    if not row:
+        return {"ok": False, "error": "connection not found"}
+    endpoint, transport, allow_insecure = row[0]
+
+    # A credential is OPTIONAL, not required — real-world testing against a
+    # genuine public MCP server (DeepWiki, mcp.deepwiki.com, needs zero
+    # auth) surfaced this: plenty of real MCP servers are public/read-only
+    # and have no token at all. Requiring one would make Kryex unable to
+    # govern exactly the kind of low-risk server an org would want to
+    # register FIRST. No credential row simply means no auth header is
+    # sent — same as a user hitting a public API with curl and no
+    # Authorization header.
+    cred_row = con.run(
+        """select enc_blob, auth_header_name, auth_scheme from kryex.connection_credentials
+           where connection_id = cast(:c as uuid) and tier = 'read'""",
+        c=connection_id)
+    headers = {}
+    if cred_row:
+        enc_blob, auth_header_name, auth_scheme = cred_row[0]
+        try:
+            secret = crypto_vault.decrypt_secret(con, org_id, enc_blob)
+        except crypto_vault.VaultError as e:
+            err = f"could not decrypt credential: {e}"
+            con.run("""update kryex.connections set discovery_status='error', discovery_error=:e
+                       where id = cast(:id as uuid)""", e=err, id=connection_id)
+            return {"ok": False, "error": err}
+        headers = _build_auth_headers(auth_header_name, auth_scheme, secret.get("token", ""))
+    init = mcp_client.initialize(endpoint, headers, allow_insecure=allow_insecure)
+    if not init["ok"]:
+        con.run("""update kryex.connections set discovery_status='error', discovery_error=:e
+                   where id = cast(:id as uuid)""", e=init["error"], id=connection_id)
+        return {"ok": False, "error": init["error"]}
+
+    lt = mcp_client.list_tools(endpoint, headers, init["session_id"], allow_insecure=allow_insecure)
+    if not lt["ok"]:
+        con.run("""update kryex.connections set discovery_status='error', discovery_error=:e
+                   where id = cast(:id as uuid)""", e=lt["error"], id=connection_id)
+        return {"ok": False, "error": lt["error"]}
+
+    classifier_cfg = _get_classifier_cfg(con, org_id)
+    tools_found, tools_changed = 0, 0
+    for tool in lt["tools"]:
+        name = tool.get("name") or ""
+        if not name:
+            continue
+        schema = tool.get("inputSchema") or {}
+        descr = tool.get("description") or ""
+        new_hash = _schema_hash(schema)
+        tools_found += 1
+
+        existing = con.run(
+            """select schema_hash from kryex.connection_tools
+               where connection_id = cast(:c as uuid) and tool_name = :n""",
+            c=connection_id, n=name)
+        if not existing or existing[0][0] != new_hash:
+            # New tool, OR an existing tool whose schema actually changed —
+            # both cases need a fresh classification (a changed schema can
+            # mean a changed, more/less dangerous tool). An unchanged tool
+            # below falls through untouched, including its prior
+            # suggested_op_class/classifier_reason — no point re-asking
+            # the LLM the same question for no new information.
+            suggestion = tool_classifier.classify_tool(
+                classifier_cfg, {"name": name, "description": descr, "schema": schema})
+        if not existing:
+            con.run(
+                """insert into kryex.connection_tools
+                       (connection_id, tool_name, description, schema_json,
+                        op_class, status, schema_hash, suggested_op_class, classifier_reason)
+                   values (cast(:c as uuid), :n, :d, cast(:s as jsonb),
+                           'unknown', 'quarantined', :h, :sug, :reason)""",
+                c=connection_id, n=name, d=descr, s=json.dumps(schema), h=new_hash,
+                sug=suggestion["suggested_op_class"], reason=suggestion["reason"])
+            tools_changed += 1
+        elif existing[0][0] != new_hash:
+            con.run(
+                """update kryex.connection_tools
+                       set description = :d, schema_json = cast(:s as jsonb),
+                           schema_hash = :h, status = 'quarantined', updated_at = now(),
+                           suggested_op_class = :sug, classifier_reason = :reason
+                   where connection_id = cast(:c as uuid) and tool_name = :n""",
+                c=connection_id, n=name, d=descr, s=json.dumps(schema), h=new_hash,
+                sug=suggestion["suggested_op_class"], reason=suggestion["reason"])
+            tools_changed += 1
+        # else: unchanged hash -> leave status/op_class/suggestion exactly as before
+
+    con.run(
+        """update kryex.connections
+               set discovery_status = 'ok', discovery_error = null, last_introspected_at = now()
+           where id = cast(:id as uuid)""",
+        id=connection_id)
+    return {"ok": True, "tools_found": tools_found, "tools_changed": tools_changed}
+
+
+@router.post("/mcp-connections")
+def create_mcp_connection(body: McpConnectionBody, admin: dict = Depends(admin_auth)):
+    # No tier is required — a genuinely public/no-auth MCP server (e.g.
+    # DeepWiki) has nothing to give here, and that's a real, valid
+    # registration, not an error. See _run_discovery's own comment for why.
+    for tier in body.credentials:
+        if tier not in ("read", "write", "admin"):
+            raise HTTPException(400, f"unknown credential tier '{tier}' (must be read/write/admin)")
+
+    # Same check a live call will make later (mcp_client.check_endpoint),
+    # not a second copy of this logic — a connection that passes
+    # registration is guaranteed to still pass this exact check at call
+    # time (modulo DNS rebinding, which is why the real call path always
+    # re-resolves rather than trusting this registration-time result).
+    endpoint_err = mcp_client.check_endpoint(body.endpoint, body.allow_insecure_transport)
+    if endpoint_err:
+        raise HTTPException(400, endpoint_err["error"])
+
+    with db() as con:
+        oid = _caller_org(con, admin)
+        row = con.run(
+            """insert into kryex.connections
+                   (org_id, type, name, description, endpoint, transport,
+                    allow_insecure_transport, credentials)
+               values (cast(:o as uuid), 'generic_mcp', :n, :d, :e, :t, :ai, '{}'::jsonb)
+               returning id""",
+            o=oid, n=body.name, d=body.description, e=body.endpoint,
+            t=body.transport, ai=body.allow_insecure_transport)
+        cid = str(row[0][0])
+
+        for tier, token in body.credentials.items():
+            enc_blob, wrap_key_id = crypto_vault.encrypt_secret(con, oid, {"token": token})
+            con.run(
+                """insert into kryex.connection_credentials
+                       (connection_id, tier, label, auth_header_name, auth_scheme, enc_blob, wrap_key_id)
+                   values (cast(:c as uuid), :tier, :label, :hn, :sc, :b, :w)""",
+                c=cid, tier=tier, label=f"{tier}_token",
+                hn=body.auth_header_name, sc=body.auth_scheme, b=enc_blob, w=wrap_key_id)
+
+        policy.audit_event(con, "admin", get_current_admin_email(admin), "mcp_connection.created",
+                           {"connection_id": cid, "name": body.name, "endpoint": body.endpoint})
+        discovery = _run_discovery(con, oid, cid)
+
+    return {"ok": True, "id": cid, "discovery": discovery}
+
+
+@router.post("/mcp-connections/{connection_id}/discover")
+def discover_mcp_connection(connection_id: str, admin: dict = Depends(admin_auth)):
+    with db() as con:
+        oid = _caller_org(con, admin)
+        result = _run_discovery(con, oid, connection_id)
+        policy.audit_event(con, "admin", get_current_admin_email(admin), "mcp_connection.discovery_run",
+                           {"connection_id": connection_id, **result})
+    if not result["ok"]:
+        raise HTTPException(502, result.get("error", "discovery failed"))
+    return result
+
+
+@router.get("/mcp-connections/{connection_id}/tools")
+def list_mcp_connection_tools(connection_id: str, admin: dict = Depends(admin_auth)):
+    with db() as con:
+        oid = _caller_org(con, admin)
+        owned = con.run(
+            """select 1 from kryex.connections
+               where id = cast(:c as uuid) and org_id = cast(:o as uuid) and type = 'generic_mcp'""",
+            c=connection_id, o=oid)
+        if not owned:
+            raise HTTPException(404, "connection not found")
+        rows = con.run(
+            """select id, tool_name, description, schema_hash, op_class, status,
+                      suggested_op_class, classifier_reason, approved_by, approved_at
+               from kryex.connection_tools
+               where connection_id = cast(:c as uuid)
+               order by tool_name""",
+            c=connection_id)
+    return {"tools": [
+        {"id": r[0], "name": r[1], "description": r[2], "schema_hash": r[3],
+         "op_class": r[4], "status": r[5], "suggested_op_class": r[6],
+         "classifier_reason": r[7], "approved_by": r[8],
+         "approved_at": r[9].isoformat() if r[9] else None}
+        for r in rows
+    ]}
+
+
+class McpToolApproveBody(BaseModel):
+    op_class: str   # read | write | admin — the admin's final call; may agree or disagree with the suggestion
+
+
+@router.post("/mcp-connections/{connection_id}/tools/{tool_id}/approve")
+def approve_mcp_tool(connection_id: str, tool_id: int, body: McpToolApproveBody,
+                     admin: dict = Depends(admin_auth)):
+    if body.op_class not in ("read", "write", "admin"):
+        raise HTTPException(400, "op_class must be read|write|admin")
+    with db() as con:
+        oid = _caller_org(con, admin)
+        owned = con.run(
+            """select 1 from kryex.connections
+               where id = cast(:c as uuid) and org_id = cast(:o as uuid) and type = 'generic_mcp'""",
+            c=connection_id, o=oid)
+        if not owned:
+            raise HTTPException(404, "connection not found")
+        rows = con.run(
+            """update kryex.connection_tools
+                   set op_class = :op, status = 'active',
+                       approved_by = :by, approved_at = now(), updated_at = now()
+               where id = :t and connection_id = cast(:c as uuid)
+               returning id""",
+            op=body.op_class, by=get_current_admin_email(admin), t=tool_id, c=connection_id)
+        if not rows:
+            raise HTTPException(404, "tool not found")
+        policy.audit_event(con, "admin", get_current_admin_email(admin), "mcp_tool.approved",
+                           {"connection_id": connection_id, "tool_id": tool_id, "op_class": body.op_class})
+        # Scoped manifest bump: only users who ALREADY have a grant on this
+        # specific tool need their manifest refreshed (a newly-approved
+        # tool nobody is granted on yet has nothing for anyone to pick up).
+        # Deliberately scoped rather than _bump_all_manifests — bumping
+        # every active user for a single tool's approval would be wasteful
+        # at the "100s of MCP configs" scale this feature targets.
+        granted_uids = con.run(
+            """select distinct principal_id from kryex.grants
+               where resource_kind = 'tool' and resource_id = :tid and revoked_at is null""",
+            tid=str(tool_id))
+        for (uid,) in granted_uids:
+            policy.bump_manifest(con, str(uid))
+    return {"ok": True}
+
+
 # ── Grants ───────────────────────────────────────────────────────────────────
+# resource_kind='tool' (resource_id=connection_tools.id, as text) is new —
+# for per-tool MCP grants (one generic-MCP connection can have many tools,
+# each individually grantable, unlike a DB connection which is granted as
+# one whole unit). migrations/006's grants table was already built generic
+# over resource_kind — this is a code change, not a schema change.
 class GrantToolBody(BaseModel):
     user_id: str
-    connection_id: str
+    connection_id: str | None = None   # back-compat: implies resource_kind='connection'
+    resource_kind: str = "connection"  # 'connection' | 'tool'
+    resource_id: str | None = None     # required when resource_kind='tool' (connection_tools.id)
     capability: str              # none | read | write | admin
     approve_first: bool = False
 
@@ -452,56 +756,75 @@ class GrantToolBody(BaseModel):
 def create_grant(body: GrantToolBody, admin: dict = Depends(admin_auth)):
     if body.capability not in policy.CAP:
         raise HTTPException(400, "bad capability")
+    if body.resource_kind not in ("connection", "tool"):
+        raise HTTPException(400, "resource_kind must be connection|tool")
+    resource_id = body.resource_id or body.connection_id
+    if not resource_id:
+        raise HTTPException(400, "resource_id (or connection_id) is required")
+
     with db() as con:
         oid = _caller_org(con, admin)
         # LIVE GAP closed: org was hardcoded to DEFAULT_ORG with no check
-        # that the target connection actually belongs to the caller's org
-        # -- an admin in org A could grant access to a connection that
-        # belongs to org B. Both are now scoped to the caller's own org.
-        conn_row = con.run(
-            """select 1 from kryex.connections
-                where id = cast(:cid as uuid) and org_id = cast(:org as uuid)""",
-            cid=body.connection_id, org=oid)
-        if not conn_row:
-            raise HTTPException(404, "connection not found")
-        # One active grant per (user, connection): revoke any prior first so
+        # that the target connection/tool actually belongs to the caller's
+        # org -- an admin in org A could grant access to a resource that
+        # belongs to org B. Both kinds are scoped to the caller's own org.
+        if body.resource_kind == "connection":
+            owned = con.run(
+                """select 1 from kryex.connections
+                    where id = cast(:cid as uuid) and org_id = cast(:org as uuid)""",
+                cid=resource_id, org=oid)
+            if not owned:
+                raise HTTPException(404, "connection not found")
+        else:
+            owned = con.run(
+                """select 1 from kryex.connection_tools ct
+                   join kryex.connections c on c.id = ct.connection_id
+                   where ct.id = :tid and c.org_id = cast(:org as uuid)""",
+                tid=resource_id, org=oid)
+            if not owned:
+                raise HTTPException(404, "tool not found")
+
+        # One active grant per (user, resource): revoke any prior first so
         # the history stays queryable and the PDP never sees conflicts.
         con.run(
             """update kryex.grants
                   set revoked_at = now(), revoked_by = 'admin (superseded)'
                 where principal_kind = 'user'
                   and principal_id = cast(:uid as uuid)
-                  and resource_kind = 'connection'
-                  and resource_id = :cid and revoked_at is null""",
-            uid=body.user_id, cid=body.connection_id)
+                  and resource_kind = :rk
+                  and resource_id = :rid and revoked_at is null""",
+            uid=body.user_id, rk=body.resource_kind, rid=str(resource_id))
         row = con.run(
             """insert into kryex.grants
                    (org_id, principal_kind, principal_id, resource_kind,
                     resource_id, capability, approve_first, scope_id,
                     created_by)
                values (cast(:org as uuid), 'user', cast(:uid as uuid),
-                       'connection', :cid, :cap, :appr,
+                       :rk, :rid, :cap, :appr,
                        cast(:scope as uuid), 'admin')
                returning id""",
-            org=oid, uid=body.user_id, cid=body.connection_id,
+            org=oid, uid=body.user_id, rk=body.resource_kind, rid=str(resource_id),
             cap=body.capability, appr=body.approve_first,
             scope=_caller_root_scope(con, oid))
         gid = row[0][0]
         policy.audit_event(con, "admin", get_current_admin_email(admin), "grant.created",
                            {"grant_id": gid, "user_id": body.user_id,
-                            "connection_id": body.connection_id,
+                            "resource_kind": body.resource_kind, "resource_id": resource_id,
                             "capability": body.capability,
                             "approve_first": body.approve_first})
         policy.bump_manifest(con, body.user_id)
         # auto-resolve any pending access request this grant satisfies
-        con.run(
-            """update kryex.approvals
-                  set status = 'approved', decided_by = 'admin (via grant)',
-                      decided_at = now()
-                where kind = 'access_request' and status = 'pending'
-                  and requested_by = cast(:uid as uuid)
-                  and subject->>'connection_id' = :cid""",
-            uid=body.user_id, cid=body.connection_id)
+        # (access requests are connection-level only today — tool-level
+        # requests don't exist yet, so this stays scoped to that kind)
+        if body.resource_kind == "connection":
+            con.run(
+                """update kryex.approvals
+                      set status = 'approved', decided_by = 'admin (via grant)',
+                          decided_at = now()
+                    where kind = 'access_request' and status = 'pending'
+                      and requested_by = cast(:uid as uuid)
+                      and subject->>'connection_id' = :cid""",
+                uid=body.user_id, cid=resource_id)
     return {"ok": True, "grant_id": gid}
 
 
@@ -529,24 +852,46 @@ def revoke_grant(body: RevokeBody, admin: dict = Depends(admin_auth)):
 
 
 @router.get("/grants")
-def list_grants(connection_id: str = "", admin: dict = Depends(admin_auth)):
+def list_grants(connection_id: str = "", resource_kind: str = "", admin: dict = Depends(admin_auth)):
     # LIVE GAP closed: this had zero org filter -- returned grants across
     # every org to any admin. Scoped by the caller's own org via g.org_id.
-    q = """select g.id, g.principal_id, p.email, g.resource_id, c.name,
+    #
+    # resource_kind='tool' rows are now also returned (left-joined through
+    # connection_tools -> its owning connection) so the MCP Servers tab can
+    # fetch ?resource_kind=tool once and filter client-side by which tool
+    # ids belong to the connection it's showing — same shape the existing
+    # Connections page already gets for resource_kind='connection', not a
+    # second response format. 'connection_id' is kept as a top-level field
+    # (populated only for connection-kind rows) so the EXISTING Connections
+    # page's `grants.filter(g => g.connection_id === sel)` keeps working
+    # completely unchanged.
+    q = """select g.id, g.principal_id, p.email, g.resource_kind, g.resource_id,
+                  coalesce(c.name, ct_conn.name) as connection, ct.tool_name,
                   g.capability, g.approve_first, g.created_at
              from kryex.grants g
              join kryex.profiles p on p.user_id = g.principal_id
-             left join kryex.connections c on cast(c.id as text) = g.resource_id
+             left join kryex.connections c
+               on g.resource_kind = 'connection' and cast(c.id as text) = g.resource_id
+             left join kryex.connection_tools ct
+               on g.resource_kind = 'tool' and cast(ct.id as text) = g.resource_id
+             left join kryex.connections ct_conn on ct_conn.id = ct.connection_id
             where g.revoked_at is null and g.principal_kind = 'user'
-              and g.resource_kind = 'connection' and g.org_id = cast(:org as uuid)"""
+              and g.org_id = cast(:org as uuid)"""
+    clauses, params = [], {}
+    if resource_kind:
+        clauses.append("and g.resource_kind = :rk")
+        params["rk"] = resource_kind
+    if connection_id:
+        clauses.append("and g.resource_kind = 'connection' and g.resource_id = :cid")
+        params["cid"] = connection_id
     with db() as con:
         oid = _caller_org(con, admin)
-        rows = (con.run(q + " and g.resource_id = :cid order by p.email",
-                        cid=connection_id, org=oid)
-                if connection_id else con.run(q + " order by p.email", org=oid))
+        rows = con.run(q + " " + " ".join(clauses) + " order by p.email", org=oid, **params)
     return [{"grant_id": r[0], "user_id": str(r[1]), "email": r[2],
-             "connection_id": r[3], "connection": r[4], "capability": r[5],
-             "approve_first": r[6], "created_at": str(r[7])} for r in rows]
+             "resource_kind": r[3], "resource_id": r[4],
+             "connection_id": r[4] if r[3] == "connection" else None,
+             "connection": r[5], "tool_name": r[6],
+             "capability": r[7], "approve_first": r[8], "created_at": str(r[9])} for r in rows]
 
 
 # ── Approvals (tool access requests + held actions) ──────────────────────────
@@ -616,16 +961,37 @@ def decide_approval(body: DecideBody, admin: dict = Depends(admin_auth)):
             if not conn_row:
                 raise HTTPException(404, "connection no longer exists")
             ctype, creds = conn_row[0][0], conn_row[0][1]
-            result = policy.db_execute(ctype, creds, subject.get("sql", ""))
-            subject = {**subject, "result": result}
-            policy.audit_event(
-                con, "admin", get_current_admin_email(admin), "tool.decision",
-                {"connection": subject.get("connection"),
-                 "tool": subject.get("tool"), "decision": "allow",
-                 "via": "approval", "approval_id": body.id,
-                 "sql_head": subject.get("sql", "")[:200],
-                 "ok": result.get("ok")},
-                session_id=subject.get("session_id"))
+            if ctype == "generic_mcp":
+                # Same real execution path as gateway.py's live ALLOW
+                # branch (policy.mcp_execute) — approving a held generic-
+                # MCP call must actually run it and store the result here,
+                # exactly like the SQL branch below already does; without
+                # this, the agent's retry (gateway.py's dedup check looks
+                # for "result" in the subject) would see status='approved'
+                # forever with no result and stay stuck at pending_approval.
+                result = policy.mcp_execute(
+                    con, oid, cid, subject.get("tool", ""),
+                    subject.get("args") or {}, subject.get("op_class", "admin"))
+                subject = {**subject, "result": result}
+                policy.audit_event(
+                    con, "admin", get_current_admin_email(admin), "tool.decision",
+                    {"connection": subject.get("connection"),
+                     "tool": subject.get("tool"), "decision": "allow",
+                     "via": "approval", "approval_id": body.id,
+                     "args_hash": subject.get("args_hash"),
+                     "ok": result.get("ok")},
+                    session_id=subject.get("session_id"))
+            else:
+                result = policy.db_execute(ctype, creds, subject.get("sql", ""))
+                subject = {**subject, "result": result}
+                policy.audit_event(
+                    con, "admin", get_current_admin_email(admin), "tool.decision",
+                    {"connection": subject.get("connection"),
+                     "tool": subject.get("tool"), "decision": "allow",
+                     "via": "approval", "approval_id": body.id,
+                     "sql_head": subject.get("sql", "")[:200],
+                     "ok": result.get("ok")},
+                    session_id=subject.get("session_id"))
 
         # Approving a request for connection access creates the grant FIRST, and hands over the deciding admin's own
         # identity (create_grant is an endpoint function: called bare it received FastAPI's Depends placeholder instead

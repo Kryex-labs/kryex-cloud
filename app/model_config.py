@@ -360,6 +360,92 @@ def test_connection(cfg: dict) -> dict:
         return {"ok": False, "error": _redact(str(e), secrets)[:300]}
 
 
+def complete_text(cfg: dict, system: str, user: str, max_tokens: int = 300) -> dict:
+    """Like test_connection, but sends a REAL system+user prompt (not a
+    throwaway 'Hi') and returns the model's actual text, not just a
+    yes/no. Added for tool_classifier.py: any model already configured in
+    gateway_models can double as the admin's chosen 'classifier LLM' for
+    generic-MCP tool tiering without a second model-calling code path.
+    Never raises -> {"ok": bool, "text": str, "error": str}."""
+    provider = str(cfg.get("provider") or "")
+    try:
+        provider_kind(provider)
+    except ValueError as e:
+        return {"ok": False, "error": str(e)}
+    api_key = cfg.get("api_key") or ""
+    model = str(cfg.get("model_id") or "").strip()
+    if not api_key or not model:
+        return {"ok": False, "error": "classifier model is missing an api key or model id"}
+    hdrs, herr = clean_headers(cfg.get("extra_headers"))
+    if herr:
+        return {"ok": False, "error": herr}
+    base = effective_base_url(provider, cfg.get("base_url") or "")
+    ver = str(cfg.get("api_version") or "")
+    secrets = [api_key, *hdrs.values()]
+    kind = PROVIDERS[provider]["kind"]
+    try:
+        if kind == "anthropic":
+            url = base
+            if ver and "api-version" not in url and "anthropic.com" not in url:
+                url += ("&" if "?" in url else "?") + f"api-version={ver}"
+            h = {"Content-Type": "application/json", "anthropic-version": "2023-06-01"}
+            h["x-api-key" if "anthropic.com" in url else "Authorization"] = (
+                api_key if "anthropic.com" in url else f"Bearer {api_key}")
+            h.update(hdrs)
+            _, data, _ = _call("POST", url, headers=h, secrets=secrets,
+                               body={"model": model, "max_tokens": max_tokens,
+                                     "system": system,
+                                     "messages": [{"role": "user", "content": user}]})
+            blocks = data.get("content") or []
+            text = "".join(b.get("text", "") for b in blocks if b.get("type") == "text")
+            return {"ok": True, "text": text}
+
+        if kind == "gemini":
+            root = base.split("/v1beta")[0] if "/openai" in base else base
+            url = f"{root}/v1beta/models/{model}:generateContent"
+            _, data, _ = _call("POST", url, headers={"Content-Type": "application/json",
+                                                       "x-goog-api-key": api_key, **hdrs},
+                               secrets=secrets, body={
+                                   "systemInstruction": {"parts": [{"text": system}]},
+                                   "contents": [{"parts": [{"text": user}]}],
+                                   "generationConfig": {"maxOutputTokens": max_tokens}})
+            cands = data.get("candidates") or []
+            if not cands:
+                return {"ok": False, "error": f"Gemini responded without candidates: {str(data)[:200]}"}
+            parts = (cands[0].get("content") or {}).get("parts") or []
+            text = "".join(p.get("text", "") for p in parts)
+            return {"ok": True, "text": text}
+
+        if kind == "azure-openai":
+            v = ver or "2024-12-01-preview"
+            url = (f"{base}?api-version={v}" if "/deployments/" in base
+                   else f"{base}/openai/deployments/{model}/chat/completions?api-version={v}")
+            _, data, _ = _call("POST", url, headers={"api-key": api_key, "Content-Type": "application/json", **hdrs},
+                               secrets=secrets, body={
+                                   "messages": [{"role": "system", "content": system},
+                                                {"role": "user", "content": user}],
+                                   "max_tokens": max_tokens})
+            text = ((data.get("choices") or [{}])[0].get("message") or {}).get("content", "")
+            return {"ok": True, "text": text}
+
+        # OpenAI-compatible family
+        if not base:
+            return {"ok": False, "error": "Set an Endpoint URL first. A custom provider has no default to guess."}
+        _, data, _ = _call("POST", f"{base}/chat/completions",
+                          headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}", **hdrs},
+                          secrets=secrets, body={
+                              "model": model,
+                              "messages": [{"role": "system", "content": system},
+                                           {"role": "user", "content": user}],
+                              "max_tokens": max_tokens})
+        text = ((data.get("choices") or [{}])[0].get("message") or {}).get("content", "")
+        return {"ok": True, "text": text}
+    except _Fail as e:
+        return {"ok": False, "error": str(e)}
+    except Exception as e:                      # never let a provider quirk become a 500
+        return {"ok": False, "error": _redact(str(e), secrets)[:300]}
+
+
 def _dedup(out: list) -> list:
     seen: dict = {}
     order: list = []

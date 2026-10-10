@@ -11,8 +11,11 @@ proxy (pure passthrough for OpenAI-compatible upstreams; live translation for
 Anthropic-style upstreams) → record usage + bump quota counter.
 """
 import base64
+import hashlib
 import json
 import os
+import queue
+import threading
 import time
 from datetime import date, datetime, timedelta, timezone
 
@@ -1191,7 +1194,7 @@ def _find_connection_and_tool(con, ref: str, tool: str):
     distinction the two-query version made via two separate 404s."""
     rows = con.run(
         """select c.id, c.name, c.credentials, c.type,
-                  ct.id, ct.status
+                  ct.id, ct.status, ct.op_class
              from kryex.connections c
              left join kryex.connection_tools ct
                on ct.connection_id = c.id and ct.tool_name = :tool
@@ -1208,6 +1211,39 @@ def get_manifest(user: dict = Depends(license_user)):
     this — nobody hand-edits prompts when connections change."""
     with db() as con:
         return _policy.build_manifest(con, user["sub"])
+
+
+@router.get("/v1/manifest/stream")
+def manifest_stream(user: dict = Depends(license_user)):
+    """SSE push for 'your manifest changed, go re-fetch' — same `data:
+    <json>\\n\\n` framing and 15s ping-on-timeout keepalive pattern this
+    codebase's own voice-dictation SSE endpoint already uses (see
+    voice_stt.py's handle_voice_events), reused deliberately rather than
+    inventing a second shape. Carries no payload beyond {"type":"changed"}
+    — the client always re-fetches the real manifest via GET /v1/manifest
+    on receipt, so this channel can never itself leak or desync from the
+    authoritative source; it's purely a "go check now" signal. See
+    policy.py's subscribe_manifest_changes for the known single-process
+    constraint this accepts for now."""
+    q = _policy.subscribe_manifest_changes(user["sub"])
+
+    def pump():
+        try:
+            while True:
+                try:
+                    ev = q.get(timeout=15)
+                except queue.Empty:
+                    yield 'data: {"type": "ping"}\n\n'
+                    continue
+                yield f"data: {json.dumps(ev)}\n\n"
+        finally:
+            _policy.unsubscribe_manifest_changes(user["sub"], q)
+
+    return StreamingResponse(pump(), media_type="text/event-stream", headers={
+        "Cache-Control": "no-cache",
+        "X-Accel-Buffering": "no",
+        "Access-Control-Allow-Origin": "*",
+    })
 
 
 def _browser_tool_call(con, user: dict, cid: str, cname: str, tool: str,
@@ -1439,6 +1475,156 @@ def _web_research_tool_call(con, user: dict, cid: str, cname: str, tool: str,
     return dict(base, decision="allowed", grant_id=d.get("grant_id"))
 
 
+# ── Generic MCP enforcement ──────────────────────────────────────────────────
+# Per-connection in-process concurrency limiter. New primitive — nothing
+# like it exists for the SQL/browser/web_research paths, which either have
+# their own per-call DB connection (SQL) or run client-side (browser). A
+# generic MCP connection is a real upstream SERVER this process calls on
+# the user's behalf, and nothing bounded how many concurrent calls one
+# connection could receive before this. In-process dict, not Redis/a queue
+# — correct and sufficient at today's single-Railway-process scale (see
+# the real-time-push section of the architecture writeup for the same
+# reasoning applied to manifest push); a second worker would need this
+# swapped for something shared, a known, bounded future migration.
+_MCP_SEMAPHORES: dict[str, threading.Semaphore] = {}
+_MCP_SEMAPHORES_LOCK = threading.Lock()
+_MCP_CONCURRENCY_LIMIT = 4
+_MCP_CALL_TIMEOUT = 30
+
+
+def _mcp_semaphore(cid: str) -> threading.Semaphore:
+    with _MCP_SEMAPHORES_LOCK:
+        sem = _MCP_SEMAPHORES.get(cid)
+        if sem is None:
+            sem = threading.Semaphore(_MCP_CONCURRENCY_LIMIT)
+            _MCP_SEMAPHORES[cid] = sem
+        return sem
+
+
+def _generic_mcp_tool_call(con, user: dict, cid: str, cname: str, tool: str,
+                           args: dict, tool_row_id, required: str,
+                           session_id: str | None) -> dict:
+    """Generic-MCP counterpart of the SQL/browser/web_research paths above.
+    One real structural difference from all three: `required` here is the
+    tool's PRE-APPROVED op_class (an admin decided it once, during
+    discovery/approval — see org_api.py's /mcp-connections/.../approve),
+    never a per-call classifier. SQL classifies every statement fresh
+    because the same 'query' tool can run anything; a generic MCP tool's
+    shape doesn't change call to call, so classifying it again on every
+    invocation would be redundant work answering a question already
+    answered once, deliberately, by a human."""
+    args_hash = hashlib.sha256(json.dumps(args, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+    d = _policy.resolve(con, user["sub"], cid, required, tool_row_id=tool_row_id)
+    base = {"connection": cname, "tool": tool, "op_class": required,
+            "capability": d["capability"], "reason": d["reason"]}
+
+    if d["decision"] == "deny":
+        _policy.audit_event(
+            con, "agent", user.get("email", user["sub"]), "tool.decision",
+            dict(base, decision="deny", args_hash=args_hash,
+                 grant_id=d.get("grant_id")), session_id=session_id)
+        return dict(base, decision="denied", request_access=True,
+                    hint="ask your admin, or send /v1/tools/access-request")
+
+    if d["decision"] == "approve":
+        # Byte-for-byte the same approval-dedup pattern as the SQL path,
+        # keyed on args_hash instead of a sql string.
+        existing = con.run(
+            """select id, status, subject from kryex.approvals
+                where kind = 'action_approval'
+                  and requested_by = cast(:uid as uuid)
+                  and subject->>'session_id' = :sid
+                  and subject->>'connection_id' = :cid
+                  and subject->>'tool' = :tool
+                  and subject->>'args_hash' = :ah
+                order by id desc limit 1""",
+            uid=user["sub"], sid=session_id or "", cid=cid, tool=tool, ah=args_hash)
+        if existing:
+            eid, estatus, esubject = existing[0]
+            if estatus == "approved" and "result" in (esubject or {}):
+                _policy.audit_event(
+                    con, "agent", user.get("email", user["sub"]),
+                    "tool.decision",
+                    dict(base, decision="allow", via="approval",
+                         approval_id=eid, args_hash=args_hash), session_id=session_id)
+                return dict(base, decision="allowed",
+                            result=esubject["result"], approval_id=eid)
+            if estatus == "denied":
+                return dict(base, decision="denied",
+                            reason="the held call was denied by an admin",
+                            approval_id=eid)
+            return dict(base, decision="pending_approval", approval_id=eid,
+                        hint="still waiting on admin approval — retry "
+                             "after it's decided or continue with "
+                             "something else")
+
+        ap = con.run(
+            """insert into kryex.approvals
+                   (org_id, kind, subject, requested_by)
+               values (cast(:org as uuid), 'action_approval',
+                       cast(:subj as jsonb), cast(:uid as uuid))
+               returning id""",
+            org=_approval_org(con, cid), uid=user["sub"],
+            # 'args' (the real dict, not just its hash) is what
+            # org_api.py's decide_approval actually needs to REPLAY this
+            # exact call once an admin approves it — args_hash alone (kept
+            # for the dedup lookup) can't reconstruct the original
+            # arguments. Same reasoning the SQL path's own subject already
+            # follows by storing the real (truncated) sql text, not a hash
+            # of it.
+            subj=json.dumps({"connection_id": cid, "connection": cname,
+                             "tool": tool, "op_class": required,
+                             "args": args, "args_hash": args_hash,
+                             "session_id": session_id}))
+        _notify.new_approval(con, ap[0][0], user)
+        _policy.audit_event(
+            con, "agent", user.get("email", user["sub"]), "tool.decision",
+            dict(base, decision="approve", approval_id=ap[0][0],
+                 args_hash=args_hash), session_id=session_id)
+        return dict(base, decision="pending_approval", approval_id=ap[0][0],
+                    hint="an approver has been notified — retry after "
+                         "approval or continue with something else")
+
+    # ALLOW — actually call the real upstream MCP server. Shared with
+    # org_api.py's decide_approval (resolving a held call must run the
+    # SAME code path, not a second copy of it) via policy.mcp_execute.
+    org_row = con.run("select org_id::text from kryex.connections where id = cast(:c as uuid)", c=cid)
+    if not org_row:
+        return dict(base, decision="denied", reason="connection no longer exists")
+    org_id = org_row[0][0]
+
+    sem = _mcp_semaphore(cid)
+    acquired = sem.acquire(timeout=_MCP_CALL_TIMEOUT)
+    if not acquired:
+        return dict(base, decision="denied",
+                    reason="this connection is at its concurrent-call limit, try again shortly")
+    t0 = time.time()
+    try:
+        out = _policy.mcp_execute(con, org_id, cid, tool, args, required, timeout=_MCP_CALL_TIMEOUT)
+    finally:
+        sem.release()
+    latency_ms = int((time.time() - t0) * 1000)
+
+    if not out["ok"]:
+        _policy.audit_event(
+            con, "agent", user.get("email", user["sub"]), "tool.decision",
+            dict(base, decision="allow", grant_id=d.get("grant_id"), ok=False,
+                 error=out.get("error"), args_hash=args_hash, latency_ms=latency_ms),
+            session_id=session_id)
+        return dict(base, decision="allowed",
+                    result={"ok": False, "error": out.get("error")},
+                    grant_id=d.get("grant_id"))
+
+    result = {"ok": True, "content": out["content"], "is_error": out.get("is_error", False),
+              "truncated": out.get("truncated", False)}
+    _policy.audit_event(
+        con, "agent", user.get("email", user["sub"]), "tool.decision",
+        dict(base, decision="allow", grant_id=d.get("grant_id"), ok=True,
+             args_hash=args_hash, latency_ms=latency_ms, truncated=result["truncated"]),
+        session_id=session_id)
+    return dict(base, decision="allowed", result=result, grant_id=d.get("grant_id"))
+
+
 @router.post("/v1/tools/call")
 def tool_call(body: dict, user: dict = Depends(license_user)):
     ref = str(body.get("connection") or "")
@@ -1452,7 +1638,7 @@ def tool_call(body: dict, user: dict = Depends(license_user)):
         row = _find_connection_and_tool(con, ref, tool)
         if not row:
             raise HTTPException(404, f"unknown connection '{ref}'")
-        cid, cname, creds, ctype, tool_id, tool_status = row
+        cid, cname, creds, ctype, tool_id, tool_status, tool_op_class = row
         cid = str(cid)
         if tool_id is None:
             raise HTTPException(404, f"unknown tool '{tool}' on '{cname}'")
@@ -1468,6 +1654,10 @@ def tool_call(body: dict, user: dict = Depends(license_user)):
         if ctype == "web_research":
             return _web_research_tool_call(con, user, cid, cname, tool, args,
                                            tool_id, creds, session_id)
+
+        if ctype == "generic_mcp":
+            return _generic_mcp_tool_call(con, user, cid, cname, tool, args,
+                                          tool_id, tool_op_class, session_id)
 
         sql = str(args.get("sql") or "")
         required = _policy.classify_sql(sql) if tool == "query" else "admin"
