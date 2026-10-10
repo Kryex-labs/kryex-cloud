@@ -217,14 +217,13 @@ def resolve_creds(con, connection_row: dict) -> dict:
     is deliberately switched over, so this function is dead code until
     then by design, not an oversight.
 
-    Once wired: prefers a 'read'-tier connection_credentials row
-    (today's single-credential case — DB connections only ever had one
-    tier) and falls back to the legacy plaintext column untouched if no
-    vault row exists for this connection yet, so a connection is never
-    non-functional mid-migration."""
+    Once wired: prefers a vault row if one exists (a DB connection only
+    ever has one credential row — migration 027 dropped the tier concept
+    entirely, this just takes whatever's there) and falls back to the
+    legacy plaintext column untouched if no vault row exists for this
+    connection yet, so a connection is never non-functional mid-migration."""
     row = con.run(
-        """select enc_blob from kryex.connection_credentials
-           where connection_id = :c and tier = 'read'""",
+        "select enc_blob from kryex.connection_credentials where connection_id = :c limit 1",
         c=connection_row["id"],
     )
     if row:

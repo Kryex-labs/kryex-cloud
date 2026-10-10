@@ -145,32 +145,36 @@ def db_test(ctype: str, creds: dict) -> dict:
 _MCP_RESPONSE_SIZE_CAP = 200_000   # bytes, same "context not a dump" spirit as db_execute's row_cap
 
 
-def select_mcp_credential(con, org_id: str, cid: str, required: str) -> dict | None:
-    """Picks the credential whose tier is the HIGHEST tier <= required — a
-    read-approved tool only ever sees the read-tier row, never write/admin,
-    regardless of what else is registered on the connection. Returns
-    {"headers": {...}, "secret_value": str} or None (no credential at or
-    below the required tier — a genuinely public/no-auth server is the
-    common real case, not an error)."""
-    rank = {"read": 1, "write": 2, "admin": 3}
+def build_mcp_headers(con, org_id: str, cid: str) -> tuple[dict, list]:
+    """Every credential row registered on this connection is just a header
+    to send on EVERY call — there is no tier dimension here at all (see
+    migration 027's own comment for the real-world research behind
+    removing it: no MCP server or gateway anywhere scopes a credential by
+    which TOOL is being called; Kryex's read/write/admin tiering is a
+    separate, user-facing policy question, entirely independent of which
+    upstream secret gets used — there is exactly one set of credentials
+    per connection, used for every call regardless of who's calling or
+    what they're calling). Returns (headers_dict, secret_values) — the
+    secret list is for the caller's own redaction scan, not reused here.
+    A connection with zero rows (a genuinely public server) returns
+    ({}, []), which is correct, not degraded."""
     rows = con.run(
-        """select tier, enc_blob, auth_header_name, auth_scheme
+        """select enc_blob, auth_header_name, auth_scheme
            from kryex.connection_credentials where connection_id = cast(:c as uuid)""",
         c=cid)
-    best = None
-    for tier, enc_blob, auth_header_name, auth_scheme in rows:
-        if rank[tier] <= rank[required] and (best is None or rank[tier] > rank[best[0]]):
-            best = (tier, enc_blob, auth_header_name, auth_scheme)
-    if best is None:
-        return None
-    tier, enc_blob, auth_header_name, auth_scheme = best
-    try:
-        secret = _crypto_vault.decrypt_secret(con, org_id, enc_blob)
-    except _crypto_vault.VaultError:
-        return None
-    token = secret.get("token", "")
-    value = f"{auth_scheme} {token}".strip() if auth_scheme else token
-    return {"headers": {auth_header_name: value}, "secret_value": token}
+    headers, secrets = {}, []
+    for enc_blob, auth_header_name, auth_scheme in rows:
+        try:
+            secret = _crypto_vault.decrypt_secret(con, org_id, enc_blob)
+        except _crypto_vault.VaultError:
+            continue
+        token = secret.get("token", "")
+        if not token:
+            continue
+        value = f"{auth_scheme} {token}".strip() if auth_scheme else token
+        headers[auth_header_name] = value
+        secrets.append(token)
+    return headers, secrets
 
 
 def _redact_mcp_secrets(obj, secrets: list):
@@ -192,11 +196,17 @@ def _redact_mcp_secrets(obj, secrets: list):
 
 def mcp_execute(con, org_id: str, cid: str, tool: str, args: dict, required: str,
                 timeout: int = 30) -> dict:
-    """Actually calls a real generic-MCP tool server-to-server: selects the
-    right-tier credential, establishes a session (initialize), calls the
+    """Actually calls a real generic-MCP tool server-to-server: builds the
+    connection's configured headers (same set for every call — see
+    build_mcp_headers), establishes a session (initialize), calls the
     tool, caps the response size, and redacts every known secret from the
-    result. Never raises -> {"ok": True, "content", "is_error", "truncated"}
-    or {"ok": False, "error"}."""
+    result. `required` is accepted for the caller's own audit/signature
+    symmetry with the rest of this module but no longer selects anything
+    here — access control already happened in resolve()/_resolve_from_rows
+    before this function is ever called; by the time execution reaches
+    here the call is already authorized. Never raises ->
+    {"ok": True, "content", "is_error", "truncated"} or
+    {"ok": False, "error"}."""
     row = con.run(
         """select endpoint, allow_insecure_transport from kryex.connections
            where id = cast(:c as uuid)""", c=cid)
@@ -204,19 +214,7 @@ def mcp_execute(con, org_id: str, cid: str, tool: str, args: dict, required: str
         return {"ok": False, "error": "connection no longer exists"}
     endpoint, allow_insecure = row[0]
 
-    cred = select_mcp_credential(con, org_id, cid, required)
-    headers = cred["headers"] if cred else {}
-    secrets_to_scrub = [cred["secret_value"]] if cred else []
-    other_rows = con.run(
-        "select enc_blob from kryex.connection_credentials where connection_id = cast(:c as uuid)", c=cid)
-    for (enc_blob,) in other_rows:
-        try:
-            s = _crypto_vault.decrypt_secret(con, org_id, enc_blob)
-            tok = s.get("token", "")
-            if tok and tok not in secrets_to_scrub:
-                secrets_to_scrub.append(tok)
-        except _crypto_vault.VaultError:
-            pass
+    headers, secrets_to_scrub = build_mcp_headers(con, org_id, cid)
 
     # Session-based servers reject tools/call with no prior initialize —
     # not every real server is stateless, so this always establishes one

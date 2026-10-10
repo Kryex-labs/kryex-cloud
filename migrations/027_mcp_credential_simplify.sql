@@ -1,0 +1,21 @@
+-- 027: drop the invented read/write/admin credential-TIER concept.
+--
+-- Real-world finding (confirmed via research into the actual MCP spec and
+-- how real enterprise MCP gateways work, not assumed): no MCP server or
+-- gateway anywhere uses "read/write/admin" as separate CREDENTIALS. The
+-- standard shape is ONE static credential per server (most commonly
+-- `Authorization: Bearer <token>`, sometimes a differently-named header
+-- like `X-API-Key`), occasionally a SECOND one for a server that needs
+-- e.g. both an API key and a separate signing secret — never a credential
+-- that varies by which TOOL is being called. Kryex's own tiering
+-- (read/write/admin) is a POLICY decision about which USER may call which
+-- TOOL — it was always meant to be independent of which upstream secret
+-- gets used, and conflating the two was the actual bug.
+--
+-- A connection's credentials are now just an unordered list of header
+-- specs (0, 1, or more rows) — every row is sent as a header on EVERY
+-- call to that connection, regardless of which tool or which user's
+-- grant authorized it. Admin adds exactly as many rows as the specific
+-- server's own docs say it needs, named however that server expects —
+-- not a fixed taxonomy Kryex invented.
+alter table kryex.connection_credentials drop column if exists tier cascade;

@@ -455,24 +455,33 @@ def _bump_all_manifests(con):
 # browser/web_research types already do — type='generic_mcp' is the only
 # new thing at the schema level. Grants on these tools reuse the EXISTING
 # /admin/grants endpoint below unchanged (resource_kind='tool').
+class McpCredentialItem(BaseModel):
+    """One header to send on every call to this connection — NOT a tier.
+    Real-world finding (migration 027's own comment has the full research):
+    no MCP server anywhere scopes a credential by which tool is being
+    called; the common case is exactly one of these (an API key or bearer
+    token), occasionally two (e.g. a key plus a separate signing secret).
+    header_name/scheme are admin-chosen to match whatever the specific
+    server's own docs say — 'Authorization'/'Bearer' is the default
+    because it's the overwhelmingly common real shape, not because
+    anything here requires it."""
+    header_name: str = "Authorization"
+    scheme: str = "Bearer"
+    value: str
+    label: str = ""
+
+
 class McpConnectionBody(BaseModel):
     name: str
     description: str = ""
     endpoint: str
     transport: str = "http"              # http | sse (Streamable HTTP vs legacy HTTP+SSE)
     allow_insecure_transport: bool = False
-    auth_header_name: str = "Authorization"
-    auth_scheme: str = "Bearer"
-    credentials: dict = {}                # {"read": "<token>", "write"?: ..., "admin"?: ...}
+    credentials: list[McpCredentialItem] = []
 
 
 def _schema_hash(schema: dict) -> str:
     return hashlib.sha256(json.dumps(schema or {}, sort_keys=True).encode("utf-8")).hexdigest()
-
-
-def _build_auth_headers(auth_header_name: str, auth_scheme: str, token: str) -> dict:
-    value = f"{auth_scheme} {token}".strip() if auth_scheme else token
-    return {auth_header_name: value}
 
 
 def _get_classifier_cfg(con, org_id: str) -> dict | None:
@@ -506,12 +515,14 @@ def _get_classifier_cfg(con, org_id: str) -> dict | None:
 
 def _run_discovery(con, org_id: str, connection_id: str) -> dict:
     """Calls tools/list against a registered generic_mcp connection using
-    its 'read' credential, upserts connection_tools rows. A brand-new tool
-    is inserted quarantined; an EXISTING tool whose schema_hash changed is
-    forced back to quarantined REGARDLESS of any prior approval (Flow C's
-    re-quarantine-on-drift, no exceptions) — only an unchanged hash leaves
-    a tool's current op_class/status alone. Returns
-    {"ok": bool, "tools_found": int, "tools_changed": int, "error": str|None}."""
+    its configured credentials (the SAME ones used for every live call —
+    see policy.build_mcp_headers; there is no separate 'read-tier'
+    credential, that concept is gone), upserts connection_tools rows. A
+    brand-new tool is inserted quarantined; an EXISTING tool whose
+    schema_hash changed is forced back to quarantined REGARDLESS of any
+    prior approval (Flow C's re-quarantine-on-drift, no exceptions) —
+    only an unchanged hash leaves a tool's current op_class/status alone.
+    Returns {"ok": bool, "tools_found": int, "tools_changed": int, "error": str|None}."""
     row = con.run(
         """select endpoint, transport, allow_insecure_transport
            from kryex.connections
@@ -521,29 +532,13 @@ def _run_discovery(con, org_id: str, connection_id: str) -> dict:
         return {"ok": False, "error": "connection not found"}
     endpoint, transport, allow_insecure = row[0]
 
-    # A credential is OPTIONAL, not required — real-world testing against a
+    # Credentials are OPTIONAL, not required — real-world testing against a
     # genuine public MCP server (DeepWiki, mcp.deepwiki.com, needs zero
     # auth) surfaced this: plenty of real MCP servers are public/read-only
-    # and have no token at all. Requiring one would make Kryex unable to
-    # govern exactly the kind of low-risk server an org would want to
-    # register FIRST. No credential row simply means no auth header is
+    # and have no token at all. headers={} simply means no auth header is
     # sent — same as a user hitting a public API with curl and no
     # Authorization header.
-    cred_row = con.run(
-        """select enc_blob, auth_header_name, auth_scheme from kryex.connection_credentials
-           where connection_id = cast(:c as uuid) and tier = 'read'""",
-        c=connection_id)
-    headers = {}
-    if cred_row:
-        enc_blob, auth_header_name, auth_scheme = cred_row[0]
-        try:
-            secret = crypto_vault.decrypt_secret(con, org_id, enc_blob)
-        except crypto_vault.VaultError as e:
-            err = f"could not decrypt credential: {e}"
-            con.run("""update kryex.connections set discovery_status='error', discovery_error=:e
-                       where id = cast(:id as uuid)""", e=err, id=connection_id)
-            return {"ok": False, "error": err}
-        headers = _build_auth_headers(auth_header_name, auth_scheme, secret.get("token", ""))
+    headers, _secrets = policy.build_mcp_headers(con, org_id, connection_id)
     init = mcp_client.initialize(endpoint, headers, allow_insecure=allow_insecure)
     if not init["ok"]:
         con.run("""update kryex.connections set discovery_status='error', discovery_error=:e
@@ -615,9 +610,11 @@ def create_mcp_connection(body: McpConnectionBody, admin: dict = Depends(admin_a
     # No tier is required — a genuinely public/no-auth MCP server (e.g.
     # DeepWiki) has nothing to give here, and that's a real, valid
     # registration, not an error. See _run_discovery's own comment for why.
-    for tier in body.credentials:
-        if tier not in ("read", "write", "admin"):
-            raise HTTPException(400, f"unknown credential tier '{tier}' (must be read/write/admin)")
+    for item in body.credentials:
+        if not item.header_name.strip():
+            raise HTTPException(400, "a credential's header name cannot be blank")
+        if not item.value:
+            raise HTTPException(400, f"credential for header '{item.header_name}' is blank — omit it entirely if this server needs no auth")
 
     # Same check a live call will make later (mcp_client.check_endpoint),
     # not a second copy of this logic — a connection that passes
@@ -640,14 +637,14 @@ def create_mcp_connection(body: McpConnectionBody, admin: dict = Depends(admin_a
             t=body.transport, ai=body.allow_insecure_transport)
         cid = str(row[0][0])
 
-        for tier, token in body.credentials.items():
-            enc_blob, wrap_key_id = crypto_vault.encrypt_secret(con, oid, {"token": token})
+        for item in body.credentials:
+            enc_blob, wrap_key_id = crypto_vault.encrypt_secret(con, oid, {"token": item.value})
             con.run(
                 """insert into kryex.connection_credentials
-                       (connection_id, tier, label, auth_header_name, auth_scheme, enc_blob, wrap_key_id)
-                   values (cast(:c as uuid), :tier, :label, :hn, :sc, :b, :w)""",
-                c=cid, tier=tier, label=f"{tier}_token",
-                hn=body.auth_header_name, sc=body.auth_scheme, b=enc_blob, w=wrap_key_id)
+                       (connection_id, label, auth_header_name, auth_scheme, enc_blob, wrap_key_id)
+                   values (cast(:c as uuid), :label, :hn, :sc, :b, :w)""",
+                c=cid, label=item.label, hn=item.header_name, sc=item.scheme,
+                b=enc_blob, w=wrap_key_id)
 
         policy.audit_event(con, "admin", get_current_admin_email(admin), "mcp_connection.created",
                            {"connection_id": cid, "name": body.name, "endpoint": body.endpoint})
