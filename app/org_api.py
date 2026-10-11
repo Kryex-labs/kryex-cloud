@@ -21,7 +21,7 @@ from pydantic import BaseModel
 from .admin_api import (admin_auth, get_current_admin_email, _caller_org,
                         _issue_invite_link, _send_invite_email)
 from .main import db
-from . import policy, tenancy, notify, crypto_vault, mcp_client, tool_classifier
+from . import policy, tenancy, notify, crypto_vault, mcp_client, tool_classifier, oauth_broker
 
 router = APIRouter(prefix="/admin")
 
@@ -860,6 +860,78 @@ def delete_mcp_connection(connection_id: str, admin: dict = Depends(admin_auth))
                            {"connection_id": connection_id, "name": name, "tools_removed": len(tool_ids)})
         _bump_all_manifests(con)
     return {"ok": True}
+
+
+@router.get("/oauth/providers")
+def oauth_providers(admin: dict = Depends(admin_auth)):
+    return {"providers": oauth_broker.list_providers()}
+
+
+class McpOAuthStartBody(BaseModel):
+    provider: str
+    client_mode: str = "kryex_identity"   # 'kryex_identity' | 'own_client'
+    client_id: str = ""                   # required when client_mode='own_client'
+    client_secret: str = ""               # required when client_mode='own_client'
+    scopes: str = ""                      # blank = provider's default_scopes
+
+
+@router.post("/mcp-connections/{connection_id}/oauth/start")
+def start_mcp_oauth(connection_id: str, body: McpOAuthStartBody, admin: dict = Depends(admin_auth)):
+    """Begins the admin's OWN authorization-code+PKCE flow for this
+    connection. Returns an authorize_url the admin console opens in a new
+    tab; nothing here ever sees the provider's consent screen itself --
+    that happens entirely on the provider's own domain. The client_secret
+    (Kryex's own, from server config, or the admin's own, encrypted here)
+    is never sent to the browser at any point in this flow, only used
+    server-side at /oauth/connections/{provider}/callback."""
+    if body.provider not in oauth_broker.OAUTH_PROVIDERS:
+        raise HTTPException(400, f"unknown provider '{body.provider}'")
+    if body.client_mode not in ("kryex_identity", "own_client"):
+        raise HTTPException(400, "client_mode must be kryex_identity|own_client")
+    if body.client_mode == "kryex_identity" and not oauth_broker._kryex_identity_creds(body.provider):
+        raise HTTPException(400, f"Kryex doesn't have its own registered app for '{body.provider}' yet -- use 'Use your own OAuth client' instead")
+    if body.client_mode == "own_client" and not (body.client_id and body.client_secret):
+        raise HTTPException(400, "client_id and client_secret are required for 'Use your own OAuth client'")
+
+    with db() as con:
+        oid = _caller_org(con, admin)
+        owned = con.run(
+            """select 1 from kryex.connections
+               where id = cast(:c as uuid) and org_id = cast(:o as uuid) and type = 'generic_mcp'""",
+            c=connection_id, o=oid)
+        if not owned:
+            raise HTTPException(404, "connection not found")
+
+        client_id = body.client_id if body.client_mode == "own_client" else oauth_broker._kryex_identity_creds(body.provider)[0]
+        oauth_broker.store_client(con, oid, connection_id, body.provider, body.client_mode,
+                                   client_id, body.client_secret, body.scopes)
+        con.run("update kryex.connections set auth_mode = 'oauth' where id = cast(:c as uuid)", c=connection_id)
+        state, challenge = oauth_broker.create_state(con, connection_id, oid, get_current_admin_email(admin))
+        policy.audit_event(con, "admin", get_current_admin_email(admin), "mcp_connection.oauth_start",
+                           {"connection_id": connection_id, "provider": body.provider, "client_mode": body.client_mode})
+    authorize_url = oauth_broker.build_authorize_url(body.provider, client_id, state, challenge, body.scopes)
+    return {"ok": True, "authorize_url": authorize_url}
+
+
+@router.get("/mcp-connections/{connection_id}/oauth/status")
+def mcp_oauth_status(connection_id: str, admin: dict = Depends(admin_auth)):
+    with db() as con:
+        oid = _caller_org(con, admin)
+        owned = con.run(
+            """select 1 from kryex.connections
+               where id = cast(:c as uuid) and org_id = cast(:o as uuid) and type = 'generic_mcp'""",
+            c=connection_id, o=oid)
+        if not owned:
+            raise HTTPException(404, "connection not found")
+        row = oauth_broker.get_oauth_row(con, connection_id)
+    if not row:
+        return {"configured": False}
+    return {
+        "configured": True, "provider": row["provider"], "client_mode": row["client_mode"],
+        "status": row["status"], "authorized_by": row["authorized_by"],
+        "authorized_at": row["authorized_at"].isoformat() if row["authorized_at"] else None,
+        "last_error": row["last_error"],
+    }
 
 
 @router.get("/mcp-connections/{connection_id}/tools")

@@ -1,0 +1,451 @@
+"""OAuth for generic MCP connection credentials (Model A: an admin
+authorizes once with their own identity at the provider; Kryex's EXISTING
+per-tool grant/tier system then decides which of their team can use which
+tools on top of that single token -- same reuse-what-exists principle every
+other milestone of this feature was built on).
+
+NOT the same thing as auth_pages.py's OAuth, which signs a person INTO
+Kryex itself -- different purpose, different provider app registrations,
+different redirect URI, a fully separate code path. A classic GitHub OAuth
+App (and most providers' apps) only supports ONE registered callback URL,
+so the two purposes genuinely cannot share one app registration even for
+the same provider -- this is why a brand-new app registration is needed
+for this feature specifically, not a reuse of whatever already backs
+"Sign in with GitHub" to Kryex.
+
+Flow (admin-initiated, authorization code + PKCE, confidential client):
+  1. POST /admin/mcp-connections/{id}/oauth/start {provider, client_mode, ...}
+     -> generates state + PKCE verifier/challenge, stores a row in
+        kryex.mcp_oauth_states, returns {authorize_url}
+  2. Admin's browser opens authorize_url -> logs into the provider ->
+     approves -> provider redirects to
+     GET /oauth/connections/{provider}/callback?code=&state=
+  3. That handler exchanges the code for tokens SERVER-SIDE ONLY (the
+     client_secret -- Kryex's own or the admin's own -- never reaches the
+     browser), encrypts and stores {access_token, refresh_token, token_type,
+     expires_at} in kryex.connection_oauth, marks status='active', renders
+     a small static success/failure page.
+  4. The admin's original tab polls GET /admin/mcp-connections/{id}/oauth/status
+     until it observes 'active'.
+
+Token refresh is lazy, not a background job: ensure_fresh_token() is called
+right before every real outbound call (from policy.build_mcp_headers) and
+only actually refreshes if the stored access token is within
+_REFRESH_SKEW_S of expiring. A provider whose tokens never expire (GitHub's
+classic OAuth Apps issue no refresh_token at all) just never refreshes --
+expires_at stays None forever, the same "nothing to do" shape a static
+header credential already has today.
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import os
+import secrets
+import time
+
+import html as _html
+
+import requests
+from fastapi import APIRouter, Query
+from fastapi.responses import HTMLResponse
+
+from . import crypto_vault
+from .main import db
+
+router = APIRouter()
+
+# ── Provider registry ────────────────────────────────────────────────────
+# Hardcoded, trusted endpoints only -- never an admin-supplied URL, so
+# there's no SSRF surface to guard here (unlike mcp_client.py's endpoint,
+# which IS admin-supplied and DOES go through check_endpoint). Add a new
+# provider by adding an entry here; its "own_client" path works immediately
+# for any admin with their own app registered with that provider. The
+# "kryex_identity" (one-click) path additionally needs
+# KRYEX_MCP_OAUTH_<PROVIDER>_CLIENT_ID/_CLIENT_SECRET set in the
+# environment -- a real app registered with that provider by the Kryex
+# team; this codebase cannot do that step on its own (see
+# _kryex_identity_creds's own note).
+OAUTH_PROVIDERS = {
+    "github": {
+        "label": "GitHub",
+        "authorize_url": "https://github.com/login/oauth/authorize",
+        "token_url": "https://github.com/login/oauth/access_token",
+        "default_scopes": "repo read:org",
+        "token_auth_style": "body",       # client_id/secret as POST body params
+        "extra_authorize_params": {},
+    },
+    "atlassian": {
+        "label": "Atlassian (Jira / Confluence)",
+        "authorize_url": "https://auth.atlassian.com/authorize",
+        "token_url": "https://auth.atlassian.com/oauth/token",
+        "default_scopes": "read:jira-work write:jira-work offline_access",
+        "token_auth_style": "body",
+        # audience + prompt=consent are Atlassian-specific requirements for
+        # getting a usable access token + a refresh_token back at all.
+        "extra_authorize_params": {"audience": "api.atlassian.com", "prompt": "consent"},
+    },
+    "google": {
+        "label": "Google",
+        "authorize_url": "https://accounts.google.com/o/oauth2/v2/auth",
+        "token_url": "https://oauth2.googleapis.com/token",
+        "default_scopes": "openid email profile",
+        "token_auth_style": "body",
+        # access_type=offline + prompt=consent: without both, Google only
+        # ever hands back a refresh_token on the FIRST-EVER consent, never
+        # again -- these force a real one every time this flow runs.
+        "extra_authorize_params": {"access_type": "offline", "prompt": "consent"},
+    },
+    "slack": {
+        "label": "Slack",
+        "authorize_url": "https://slack.com/oauth/v2/authorize",
+        "token_url": "https://slack.com/api/oauth.v2.access",
+        "default_scopes": "channels:read chat:write",
+        "token_auth_style": "body",
+        "extra_authorize_params": {},
+    },
+    "notion": {
+        "label": "Notion",
+        "authorize_url": "https://api.notion.com/v1/oauth/authorize",
+        "token_url": "https://api.notion.com/v1/oauth/token",
+        "default_scopes": "",   # Notion's integration capabilities are configured in its own dashboard, not via scope
+        "token_auth_style": "basic",   # client_id:client_secret as HTTP Basic auth, not body params
+        "extra_authorize_params": {"owner": "user"},
+    },
+    "figma": {
+        "label": "Figma",
+        "authorize_url": "https://www.figma.com/oauth",
+        "token_url": "https://www.figma.com/api/oauth/token",
+        "default_scopes": "file_read",
+        "token_auth_style": "body",
+        "extra_authorize_params": {},
+    },
+}
+
+_REFRESH_SKEW_S = 120   # refresh an access token this many seconds before it actually expires
+
+
+def list_providers() -> list[dict]:
+    return [
+        {"id": key, "label": p["label"], "default_scopes": p["default_scopes"],
+         "kryex_identity_available": bool(_kryex_identity_creds(key))}
+        for key, p in OAUTH_PROVIDERS.items()
+    ]
+
+
+def _kryex_identity_creds(provider: str) -> tuple[str, str] | None:
+    """Kryex's OWN app registration for this provider -- real credentials
+    the Kryex team registers directly with the provider's developer
+    console, handed to this process only via environment variables. This
+    function can never conjure working credentials out of nothing; it is
+    purely a lookup, and returns None (meaning: fall back to 'own_client'
+    only) until those env vars are actually set."""
+    cid = os.environ.get(f"KRYEX_MCP_OAUTH_{provider.upper()}_CLIENT_ID", "")
+    secret = os.environ.get(f"KRYEX_MCP_OAUTH_{provider.upper()}_CLIENT_SECRET", "")
+    if cid and secret:
+        return cid, secret
+    return None
+
+
+def redirect_base_url() -> str:
+    return os.environ.get("KRYEX_CLOUD_URL", "https://kryex-cloud-production-3f99.up.railway.app").rstrip("/")
+
+
+def redirect_uri_for(provider: str) -> str:
+    return f"{redirect_base_url()}/oauth/connections/{provider}/callback"
+
+
+# ── PKCE ──────────────────────────────────────────────────────────────────
+def _new_pkce_pair() -> tuple[str, str]:
+    verifier = base64.urlsafe_b64encode(secrets.token_bytes(40)).decode().rstrip("=")
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
+    return verifier, challenge
+
+
+# ── State (durable -- survives a mid-flow redeploy, same reasoning as
+# auth_pages.py's pending_auth_sessions table, a real production fix for a
+# real bug there, not a hypothetical) ────────────────────────────────────
+_STATE_TTL_S = 15 * 60
+
+
+def _gc_states(con) -> None:
+    con.run("delete from kryex.mcp_oauth_states where created_at < now() - interval '15 minutes'")
+
+
+def create_state(con, connection_id: str, org_id: str, admin_email: str) -> tuple[str, str]:
+    """Returns (state, code_challenge)."""
+    _gc_states(con)
+    state = secrets.token_urlsafe(32)
+    verifier, challenge = _new_pkce_pair()
+    con.run(
+        """insert into kryex.mcp_oauth_states (state, connection_id, org_id, admin_email, code_verifier)
+           values (:s, cast(:c as uuid), cast(:o as uuid), :a, :v)""",
+        s=state, c=connection_id, o=org_id, a=admin_email, v=verifier)
+    return state, challenge
+
+
+def consume_state(con, state: str) -> dict | None:
+    """Single-use: the row is deleted the moment it's read, successful or
+    not -- a replayed/guessed state can never be consumed twice."""
+    row = con.run(
+        """delete from kryex.mcp_oauth_states
+           where state = :s and created_at > now() - interval '15 minutes'
+           returning connection_id, org_id, admin_email, code_verifier""",
+        s=state)
+    if not row:
+        return None
+    cid, oid, email, verifier = row[0]
+    return {"connection_id": str(cid), "org_id": str(oid), "admin_email": email, "code_verifier": verifier}
+
+
+# ── Authorize URL ─────────────────────────────────────────────────────────
+def build_authorize_url(provider: str, client_id: str, state: str, code_challenge: str, scopes: str) -> str:
+    cfg = OAUTH_PROVIDERS[provider]
+    params = {
+        "client_id": client_id,
+        "redirect_uri": redirect_uri_for(provider),
+        "response_type": "code",
+        "state": state,
+        "code_challenge": code_challenge,
+        "code_challenge_method": "S256",
+        "scope": scopes or cfg["default_scopes"],
+        **cfg["extra_authorize_params"],
+    }
+    from urllib.parse import urlencode
+    return f"{cfg['authorize_url']}?{urlencode(params)}"
+
+
+# ── Token exchange / refresh ───────────────────────────────────────────────
+def _token_request(provider: str, client_id: str, client_secret: str, data: dict) -> dict:
+    """Never raises -- returns {"ok": False, "error": ...} on any failure,
+    same never-raise-across-a-governance-boundary convention mcp_client.py
+    already uses. A provider's token endpoint is one of this registry's
+    own hardcoded, trusted URLs -- no SSRF surface here."""
+    cfg = OAUTH_PROVIDERS[provider]
+    headers = {"Accept": "application/json"}
+    body = dict(data)
+    auth = None
+    if cfg["token_auth_style"] == "basic":
+        auth = (client_id, client_secret)
+    else:
+        body["client_id"] = client_id
+        body["client_secret"] = client_secret
+    try:
+        r = requests.post(cfg["token_url"], data=body, headers=headers, auth=auth, timeout=20)
+    except requests.RequestException as e:
+        return {"ok": False, "error": f"token request failed: {e}"}
+    try:
+        payload = r.json()
+    except ValueError:
+        return {"ok": False, "error": f"token endpoint returned non-JSON (HTTP {r.status_code})"}
+    if r.status_code >= 400 or payload.get("error"):
+        return {"ok": False, "error": payload.get("error_description") or payload.get("error") or f"HTTP {r.status_code}"}
+    if not payload.get("access_token"):
+        return {"ok": False, "error": "token endpoint response had no access_token"}
+    expires_at = None
+    if payload.get("expires_in"):
+        try:
+            expires_at = time.time() + float(payload["expires_in"])
+        except (TypeError, ValueError):
+            expires_at = None
+    return {
+        "ok": True,
+        "access_token": payload["access_token"],
+        "refresh_token": payload.get("refresh_token"),
+        "token_type": payload.get("token_type") or "Bearer",
+        "expires_at": expires_at,
+    }
+
+
+def exchange_code(provider: str, client_id: str, client_secret: str, code: str, code_verifier: str) -> dict:
+    return _token_request(provider, client_id, client_secret, {
+        "grant_type": "authorization_code",
+        "code": code,
+        "redirect_uri": redirect_uri_for(provider),
+        "code_verifier": code_verifier,
+    })
+
+
+def refresh_token(provider: str, client_id: str, client_secret: str, refresh_tok: str) -> dict:
+    return _token_request(provider, client_id, client_secret, {
+        "grant_type": "refresh_token",
+        "refresh_token": refresh_tok,
+    })
+
+
+# ── Storage ────────────────────────────────────────────────────────────────
+def _client_secret_for(con, org_id: str, row: dict) -> str:
+    """row is a connection_oauth DB row shaped dict. Resolves the real
+    client_secret to use for a token call: Kryex's own (from env, for
+    client_mode='kryex_identity') or the admin's own (decrypted, for
+    'own_client')."""
+    if row["client_mode"] == "kryex_identity":
+        creds = _kryex_identity_creds(row["provider"])
+        if not creds:
+            raise crypto_vault.VaultError(f"KRYEX_MCP_OAUTH_{row['provider'].upper()}_CLIENT_ID/_SECRET not configured")
+        return creds[1]
+    secret = crypto_vault.decrypt_secret(con, org_id, row["client_secret_enc"])
+    return secret["value"]
+
+
+def store_client(con, org_id: str, connection_id: str, provider: str, client_mode: str,
+                  client_id: str, client_secret: str, scopes: str) -> None:
+    """Called at /oauth/start time -- persists which provider/app identity
+    this connection will authorize against, BEFORE the admin leaves for the
+    provider's consent screen, so the callback (a bare redirect with no
+    other context) can look it back up by connection_id alone."""
+    enc_blob, wrap_key_id = (None, None)
+    if client_mode == "own_client":
+        enc_blob, wrap_key_id = crypto_vault.encrypt_secret(con, org_id, {"value": client_secret})
+    con.run(
+        """insert into kryex.connection_oauth
+               (connection_id, provider, client_mode, client_id, client_secret_enc,
+                client_secret_wrap_key_id, scopes, status)
+           values (cast(:c as uuid), :p, :m, :cid, :b, :w, :s, 'pending')
+           on conflict (connection_id) do update set
+               provider = excluded.provider, client_mode = excluded.client_mode,
+               client_id = excluded.client_id, client_secret_enc = excluded.client_secret_enc,
+               client_secret_wrap_key_id = excluded.client_secret_wrap_key_id,
+               scopes = excluded.scopes, status = 'pending', updated_at = now()""",
+        c=connection_id, p=provider, m=client_mode, cid=client_id, b=enc_blob, w=wrap_key_id, s=scopes)
+
+
+def get_oauth_row(con, connection_id: str) -> dict | None:
+    row = con.run(
+        """select provider, client_mode, client_id, client_secret_enc, scopes,
+                  token_enc, status, authorized_by, authorized_at, last_error
+           from kryex.connection_oauth where connection_id = cast(:c as uuid)""",
+        c=connection_id)
+    if not row:
+        return None
+    r = row[0]
+    return {"provider": r[0], "client_mode": r[1], "client_id": r[2], "client_secret_enc": r[3],
+            "scopes": r[4], "token_enc": r[5], "status": r[6], "authorized_by": r[7],
+            "authorized_at": r[8], "last_error": r[9]}
+
+
+def complete_authorization(con, org_id: str, connection_id: str, admin_email: str, token: dict) -> None:
+    enc_blob, wrap_key_id = crypto_vault.encrypt_secret(con, org_id, {
+        "access_token": token["access_token"], "refresh_token": token.get("refresh_token"),
+        "token_type": token["token_type"], "expires_at": token.get("expires_at"),
+    })
+    con.run(
+        """update kryex.connection_oauth
+               set token_enc = :t, token_wrap_key_id = :w, status = 'active',
+                   authorized_by = :by, authorized_at = now(), last_error = null, updated_at = now()
+           where connection_id = cast(:c as uuid)""",
+        t=enc_blob, w=wrap_key_id, by=admin_email, c=connection_id)
+
+
+def mark_error(con, connection_id: str, error: str) -> None:
+    con.run(
+        """update kryex.connection_oauth set status = 'error', last_error = :e, updated_at = now()
+           where connection_id = cast(:c as uuid)""",
+        e=error[:500], c=connection_id)
+
+
+def ensure_fresh_token(con, org_id: str, connection_id: str) -> dict:
+    """Returns {"ok": True, "access_token": ..., "token_type": ...} ready to
+    build an Authorization header from, refreshing first if the stored
+    token is near/past expiry and a refresh_token exists. Never raises --
+    {"ok": False, "error": ...} on any failure, and marks the connection
+    'reauth_required' when refresh itself fails (e.g. the admin's access at
+    the provider was revoked) so the admin UI can surface a clear
+    re-authorize prompt instead of a silent, confusing tool-call failure."""
+    oauth_row = get_oauth_row(con, connection_id)
+    if not oauth_row or not oauth_row["token_enc"]:
+        return {"ok": False, "error": "connection has no OAuth token yet -- complete sign-in first"}
+    if oauth_row["status"] == "reauth_required":
+        return {"ok": False, "error": "OAuth access was revoked or expired -- an admin needs to reconnect this connection"}
+    token = crypto_vault.decrypt_secret(con, org_id, oauth_row["token_enc"])
+    expires_at = token.get("expires_at")
+    if expires_at is None or expires_at > time.time() + _REFRESH_SKEW_S:
+        return {"ok": True, "access_token": token["access_token"], "token_type": token.get("token_type") or "Bearer"}
+    if not token.get("refresh_token"):
+        # Expired with nothing to refresh with -- same dead end a human
+        # would hit; surface it as needing a fresh sign-in, not a crash.
+        mark_error(con, connection_id, "access token expired and no refresh_token was issued")
+        con.run("update kryex.connection_oauth set status = 'reauth_required' where connection_id = cast(:c as uuid)", c=connection_id)
+        return {"ok": False, "error": "OAuth token expired and cannot be refreshed -- an admin needs to reconnect this connection"}
+    try:
+        client_secret = _client_secret_for(con, org_id, oauth_row)
+    except crypto_vault.VaultError as e:
+        return {"ok": False, "error": str(e)}
+    client_id = oauth_row["client_id"] if oauth_row["client_mode"] == "own_client" else _kryex_identity_creds(oauth_row["provider"])[0]
+    result = refresh_token(oauth_row["provider"], client_id, client_secret, token["refresh_token"])
+    if not result["ok"]:
+        mark_error(con, connection_id, result["error"])
+        con.run("update kryex.connection_oauth set status = 'reauth_required' where connection_id = cast(:c as uuid)", c=connection_id)
+        return {"ok": False, "error": f"token refresh failed: {result['error']}"}
+    # A provider that doesn't rotate refresh_token on every refresh (most
+    # don't) would otherwise lose it here -- keep the old one unless a new
+    # one was actually issued.
+    if not result.get("refresh_token"):
+        result["refresh_token"] = token["refresh_token"]
+    complete_authorization(con, org_id, connection_id, oauth_row["authorized_by"] or "system (refresh)", result)
+    return {"ok": True, "access_token": result["access_token"], "token_type": result["token_type"]}
+
+
+# ── Public callback (hit by the PROVIDER's redirect, never by Kryex's own
+# admin console directly -- no admin_auth here, the single-use `state` IS
+# the authentication) ───────────────────────────────────────────────────
+def _result_page(title: str, message: str, ok: bool) -> str:
+    color = "#34C57F" if ok else "#ff7b72"
+    return f"""<!DOCTYPE html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1.0">
+<title>{_html.escape(title)} — Kryex</title>
+<style>
+body{{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Arial,sans-serif;background:#07070A;color:#F5F5F7;
+display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:24px}}
+.card{{max-width:420px;text-align:center;background:rgba(18,18,23,0.9);border:1px solid rgba(255,255,255,0.08);border-radius:16px;padding:40px 32px}}
+h1{{font-size:20px;margin:0 0 10px}}
+p{{color:#9A9AA5;font-size:14px;line-height:1.6;margin:0}}
+.dot{{width:48px;height:48px;border-radius:50%;margin:0 auto 18px;display:flex;align-items:center;justify-content:center;
+background:{color}22;color:{color};font-size:24px}}
+</style></head><body><div class="card"><div class="dot">{"&#10003;" if ok else "&#10005;"}</div>
+<h1>{_html.escape(title)}</h1><p>{_html.escape(message)}</p></div></body></html>"""
+
+
+@router.get("/oauth/connections/{provider}/callback", response_class=HTMLResponse)
+def oauth_connection_callback(provider: str, code: str = Query(default=""), state: str = Query(default=""),
+                               error: str = Query(default=""), error_description: str = Query(default="")):
+    if provider not in OAUTH_PROVIDERS:
+        return HTMLResponse(_result_page("Unknown provider", f"'{provider}' isn't a provider Kryex knows about.", False), status_code=400)
+    if error:
+        return HTMLResponse(_result_page("Connection declined", error_description or error, False))
+    if not code or not state:
+        return HTMLResponse(_result_page("Missing information", "The provider didn't send back an authorization code.", False), status_code=400)
+
+    with db() as con:
+        consumed = consume_state(con, state)
+        if not consumed:
+            return HTMLResponse(_result_page(
+                "Link expired",
+                "This connection link already expired or was already used. Go back to Kryex and try connecting again.",
+                False), status_code=400)
+        connection_id, org_id, admin_email, verifier = (
+            consumed["connection_id"], consumed["org_id"], consumed["admin_email"], consumed["code_verifier"])
+        oauth_row = get_oauth_row(con, connection_id)
+        if not oauth_row:
+            return HTMLResponse(_result_page("Connection not found", "This connection no longer exists.", False), status_code=404)
+
+        if oauth_row["client_mode"] == "kryex_identity":
+            creds = _kryex_identity_creds(provider)
+            if not creds:
+                mark_error(con, connection_id, "Kryex's own app credentials were removed mid-flow")
+                return HTMLResponse(_result_page(
+                    "Setup error", "Kryex's own app registration for this provider is no longer configured.", False),
+                    status_code=500)
+            client_id, client_secret = creds
+        else:
+            client_id = oauth_row["client_id"]
+            client_secret = crypto_vault.decrypt_secret(con, org_id, oauth_row["client_secret_enc"])["value"]
+
+        result = exchange_code(provider, client_id, client_secret, code, verifier)
+        if not result["ok"]:
+            mark_error(con, connection_id, result["error"])
+            return HTMLResponse(_result_page("Couldn't finish connecting", result["error"], False), status_code=502)
+
+        complete_authorization(con, org_id, connection_id, admin_email, result)
+
+    return HTMLResponse(_result_page("Connected", "You can close this tab and return to Kryex — the connection is ready.", True))

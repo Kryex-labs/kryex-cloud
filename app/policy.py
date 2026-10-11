@@ -157,7 +157,26 @@ def build_mcp_headers(con, org_id: str, cid: str) -> tuple[dict, list]:
     what they're calling). Returns (headers_dict, secret_values) — the
     secret list is for the caller's own redaction scan, not reused here.
     A connection with zero rows (a genuinely public server) returns
-    ({}, []), which is correct, not degraded."""
+    ({}, []), which is correct, not degraded.
+
+    auth_mode='oauth' connections (migration 029) take a completely
+    different path here: the single outbound credential is a live,
+    lazily-refreshed OAuth access token (oauth_broker.ensure_fresh_token)
+    instead of a static connection_credentials row. Deliberately a local
+    import — oauth_broker pulls in main.db, and importing it at this
+    module's top would risk a load-order cycle policy.py has never had to
+    care about before; every other cross-module import in this codebase
+    that touches main.db is deferred the same way."""
+    auth_mode_row = con.run("select auth_mode from kryex.connections where id = cast(:c as uuid)", c=cid)
+    auth_mode = auth_mode_row[0][0] if auth_mode_row else "headers"
+    if auth_mode == "oauth":
+        from . import oauth_broker as _oauth_broker
+        result = _oauth_broker.ensure_fresh_token(con, org_id, cid)
+        if not result["ok"]:
+            return {}, []
+        token = result["access_token"]
+        return {"Authorization": f"{result['token_type']} {token}".strip()}, [token]
+
     rows = con.run(
         """select enc_blob, auth_header_name, auth_scheme
            from kryex.connection_credentials where connection_id = cast(:c as uuid)""",
