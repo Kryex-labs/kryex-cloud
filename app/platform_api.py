@@ -17,7 +17,7 @@ from pydantic import BaseModel
 
 from .admin_api import _find_or_invite_supabase_user, _send_invite_email
 from .main import db, verify_supabase_bearer, SUPABASE_URL, ANON_KEY
-from . import policy, tenancy
+from . import policy, tenancy, crypto_vault, oauth_broker
 
 router = APIRouter(prefix="/platform")
 
@@ -181,3 +181,70 @@ def onboard_tenant(body: OnboardTenantBody, request_admin: dict = Depends(platfo
                            org_id=org_id)
     return {"ok": True, "org_id": org_id, "org_name": org_name,
             "admin_email": email, "method": method}
+
+
+# ── Kryex's own OAuth app registrations ("kryex_identity" mode for MCP
+# connection OAuth) -- platform-admin-only, deliberately separate from any
+# org's own console admin (see oauth_broker.py / migration 030's own
+# comments for why this lives here instead of in an env var: at the scale
+# this feature targets, a human editing Railway env vars per provider does
+# not scale). Secrets never round-trip back to the browser once saved --
+# every read is masked, same convention admin_api.py's model API keys
+# already use.
+@router.get("/oauth-apps", dependencies=[Depends(platform_admin_auth)])
+def list_platform_oauth_apps():
+    with db() as con:
+        rows = con.run(
+            """select provider, client_id, scopes, created_by, created_at, updated_at
+               from kryex.oauth_platform_apps order by provider""")
+    configured = {r[0]: {"provider": r[0], "client_id": r[1], "scopes": r[2],
+                          "created_by": r[3], "created_at": str(r[4]), "updated_at": str(r[5])}
+                  for r in rows}
+    return {"apps": [
+        {"id": key, "label": p["label"], "configured": key in configured,
+         **(configured.get(key) or {})}
+        for key, p in oauth_broker.OAUTH_PROVIDERS.items()
+    ]}
+
+
+class PlatformOAuthAppBody(BaseModel):
+    provider: str
+    client_id: str
+    client_secret: str
+    scopes: str = ""
+
+
+@router.post("/oauth-apps", dependencies=[Depends(platform_admin_auth)])
+def upsert_platform_oauth_app(body: PlatformOAuthAppBody, admin: dict = Depends(platform_admin_auth)):
+    if body.provider not in oauth_broker.OAUTH_PROVIDERS:
+        raise HTTPException(400, f"unknown provider '{body.provider}'")
+    if not body.client_id or not body.client_secret:
+        raise HTTPException(400, "client_id and client_secret are both required")
+    with db() as con:
+        enc_blob, wrap_key_id = crypto_vault.encrypt_secret(con, oauth_broker.PLATFORM_ORG_ID, {"value": body.client_secret})
+        con.run(
+            """insert into kryex.oauth_platform_apps
+                   (provider, client_id, client_secret_enc, client_secret_wrap_key_id, scopes, created_by)
+               values (:p, :cid, :b, :w, :s, :by)
+               on conflict (provider) do update set
+                   client_id = excluded.client_id, client_secret_enc = excluded.client_secret_enc,
+                   client_secret_wrap_key_id = excluded.client_secret_wrap_key_id,
+                   scopes = excluded.scopes, updated_at = now()""",
+            p=body.provider, cid=body.client_id, b=enc_blob, w=wrap_key_id,
+            s=body.scopes, by=admin["email"])
+        policy.audit_event(con, "admin", admin["email"], "platform.oauth_app.upserted", {"provider": body.provider})
+    return {"ok": True}
+
+
+class PlatformOAuthAppDeleteBody(BaseModel):
+    provider: str
+
+
+@router.post("/oauth-apps/delete", dependencies=[Depends(platform_admin_auth)])
+def delete_platform_oauth_app(body: PlatformOAuthAppDeleteBody, admin: dict = Depends(platform_admin_auth)):
+    with db() as con:
+        rows = con.run("delete from kryex.oauth_platform_apps where provider = :p returning provider", p=body.provider)
+        if not rows:
+            raise HTTPException(404, "no app registered for this provider")
+        policy.audit_event(con, "admin", admin["email"], "platform.oauth_app.deleted", {"provider": body.provider})
+    return {"ok": True}

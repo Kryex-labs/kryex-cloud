@@ -864,7 +864,8 @@ def delete_mcp_connection(connection_id: str, admin: dict = Depends(admin_auth))
 
 @router.get("/oauth/providers")
 def oauth_providers(admin: dict = Depends(admin_auth)):
-    return {"providers": oauth_broker.list_providers()}
+    with db() as con:
+        return {"providers": oauth_broker.list_providers(con)}
 
 
 class McpOAuthStartBody(BaseModel):
@@ -888,8 +889,6 @@ def start_mcp_oauth(connection_id: str, body: McpOAuthStartBody, admin: dict = D
         raise HTTPException(400, f"unknown provider '{body.provider}'")
     if body.client_mode not in ("kryex_identity", "own_client"):
         raise HTTPException(400, "client_mode must be kryex_identity|own_client")
-    if body.client_mode == "kryex_identity" and not oauth_broker._kryex_identity_creds(body.provider):
-        raise HTTPException(400, f"Kryex doesn't have its own registered app for '{body.provider}' yet -- use 'Use your own OAuth client' instead")
     if body.client_mode == "own_client" and not (body.client_id and body.client_secret):
         raise HTTPException(400, "client_id and client_secret are required for 'Use your own OAuth client'")
 
@@ -902,7 +901,11 @@ def start_mcp_oauth(connection_id: str, body: McpOAuthStartBody, admin: dict = D
         if not owned:
             raise HTTPException(404, "connection not found")
 
-        client_id = body.client_id if body.client_mode == "own_client" else oauth_broker._kryex_identity_creds(body.provider)[0]
+        if body.client_mode == "kryex_identity":
+            platform_creds = oauth_broker._kryex_identity_creds(con, body.provider)
+            if not platform_creds:
+                raise HTTPException(400, f"Kryex doesn't have its own registered app for '{body.provider}' yet -- use 'Use your own OAuth client' instead")
+        client_id = body.client_id if body.client_mode == "own_client" else oauth_broker._kryex_identity_creds(con, body.provider)[0]
         oauth_broker.store_client(con, oid, connection_id, body.provider, body.client_mode,
                                    client_id, body.client_secret, body.scopes)
         con.run("update kryex.connections set auth_mode = 'oauth' where id = cast(:c as uuid)", c=connection_id)

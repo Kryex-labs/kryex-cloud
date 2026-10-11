@@ -125,26 +125,46 @@ OAUTH_PROVIDERS = {
 _REFRESH_SKEW_S = 120   # refresh an access token this many seconds before it actually expires
 
 
-def list_providers() -> list[dict]:
+# Reserved pseudo-org used ONLY as crypto_vault's encryption scope for
+# Kryex's own platform-wide OAuth app secrets (migration 030) -- never a
+# real tenant, never deleted. See that migration's own comment for why a
+# real kryex.orgs(id) row is needed here at all.
+PLATFORM_ORG_ID = "00000000-0000-0000-0000-00000000ffff"
+
+
+def list_providers(con) -> list[dict]:
     return [
         {"id": key, "label": p["label"], "default_scopes": p["default_scopes"],
-         "kryex_identity_available": bool(_kryex_identity_creds(key))}
+         "kryex_identity_available": bool(_kryex_identity_creds(con, key))}
         for key, p in OAUTH_PROVIDERS.items()
     ]
 
 
-def _kryex_identity_creds(provider: str) -> tuple[str, str] | None:
-    """Kryex's OWN app registration for this provider -- real credentials
-    the Kryex team registers directly with the provider's developer
-    console, handed to this process only via environment variables. This
-    function can never conjure working credentials out of nothing; it is
-    purely a lookup, and returns None (meaning: fall back to 'own_client'
-    only) until those env vars are actually set."""
-    cid = os.environ.get(f"KRYEX_MCP_OAUTH_{provider.upper()}_CLIENT_ID", "")
-    secret = os.environ.get(f"KRYEX_MCP_OAUTH_{provider.upper()}_CLIENT_SECRET", "")
-    if cid and secret:
-        return cid, secret
-    return None
+def _kryex_identity_creds(con, provider: str) -> tuple[str, str] | None:
+    """Kryex's OWN app registration for this provider -- real credentials a
+    PLATFORM admin registers directly with the provider's developer
+    console and stores here (migration 030: kryex.oauth_platform_apps,
+    client_secret encrypted), not an environment variable. At the scale
+    this feature targets -- potentially hundreds of connectors -- editing
+    Railway env vars and redeploying per provider does not scale; this
+    table needs zero redeploy to add, rotate, or remove one. This function
+    can never conjure working credentials out of nothing; it is purely a
+    lookup, and returns None (meaning: fall back to 'own_client' only)
+    until a platform admin has actually registered one for this provider."""
+    row = con.run(
+        "select client_id, client_secret_enc from kryex.oauth_platform_apps where provider = :p",
+        p=provider)
+    if not row:
+        return None
+    client_id, enc_blob = row[0]
+    try:
+        secret = crypto_vault.decrypt_secret(con, PLATFORM_ORG_ID, enc_blob)
+    except crypto_vault.VaultError:
+        return None
+    value = secret.get("value", "")
+    if not value:
+        return None
+    return client_id, value
 
 
 def redirect_base_url() -> str:
@@ -284,13 +304,13 @@ def refresh_token(provider: str, client_id: str, client_secret: str, refresh_tok
 # ── Storage ────────────────────────────────────────────────────────────────
 def _client_secret_for(con, org_id: str, row: dict) -> str:
     """row is a connection_oauth DB row shaped dict. Resolves the real
-    client_secret to use for a token call: Kryex's own (from env, for
+    client_secret to use for a token call: Kryex's own (DB-stored, for
     client_mode='kryex_identity') or the admin's own (decrypted, for
     'own_client')."""
     if row["client_mode"] == "kryex_identity":
-        creds = _kryex_identity_creds(row["provider"])
+        creds = _kryex_identity_creds(con, row["provider"])
         if not creds:
-            raise crypto_vault.VaultError(f"KRYEX_MCP_OAUTH_{row['provider'].upper()}_CLIENT_ID/_SECRET not configured")
+            raise crypto_vault.VaultError(f"Kryex has no registered app for '{row['provider']}' (platform admin needs to add one)")
         return creds[1]
     secret = crypto_vault.decrypt_secret(con, org_id, row["client_secret_enc"])
     return secret["value"]
@@ -379,7 +399,7 @@ def ensure_fresh_token(con, org_id: str, connection_id: str) -> dict:
         client_secret = _client_secret_for(con, org_id, oauth_row)
     except crypto_vault.VaultError as e:
         return {"ok": False, "error": str(e)}
-    client_id = oauth_row["client_id"] if oauth_row["client_mode"] == "own_client" else _kryex_identity_creds(oauth_row["provider"])[0]
+    client_id = oauth_row["client_id"] if oauth_row["client_mode"] == "own_client" else _kryex_identity_creds(con, oauth_row["provider"])[0]
     result = refresh_token(oauth_row["provider"], client_id, client_secret, token["refresh_token"])
     if not result["ok"]:
         mark_error(con, connection_id, result["error"])
@@ -438,7 +458,7 @@ def oauth_connection_callback(provider: str, code: str = Query(default=""), stat
             return HTMLResponse(_result_page("Connection not found", "This connection no longer exists.", False), status_code=404)
 
         if oauth_row["client_mode"] == "kryex_identity":
-            creds = _kryex_identity_creds(provider)
+            creds = _kryex_identity_creds(con, provider)
             if not creds:
                 mark_error(con, connection_id, "Kryex's own app credentials were removed mid-flow")
                 return HTMLResponse(_result_page(
