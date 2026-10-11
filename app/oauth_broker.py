@@ -19,7 +19,7 @@ Flow (admin-initiated, authorization code + PKCE, confidential client):
         kryex.mcp_oauth_states, returns {authorize_url}
   2. Admin's browser opens authorize_url -> logs into the provider ->
      approves -> provider redirects to
-     GET /oauth/connections/{provider}/callback?code=&state=
+     GET /connectors/{provider}/callback?code=&state=
   3. That handler exchanges the code for tokens SERVER-SIDE ONLY (the
      client_secret -- Kryex's own or the admin's own -- never reaches the
      browser), encrypts and stores {access_token, refresh_token, token_type,
@@ -148,11 +148,19 @@ def _kryex_identity_creds(provider: str) -> tuple[str, str] | None:
 
 
 def redirect_base_url() -> str:
-    return os.environ.get("KRYEX_CLOUD_URL", "https://kryex-cloud-production-3f99.up.railway.app").rstrip("/")
+    # Same branded custom domain + same env var auth_pages.py's OWN OAuth
+    # redirects already use (OAUTH_REDIRECT_BASE_URL, default
+    # auth.kryexlabs.com) -- for the identical reason documented there: the
+    # provider's consent screen always shows the real redirect_uri's
+    # domain, and the raw Railway URL reads as untrustworthy next to it.
+    # This also happens to be the exact URL already registered as a real
+    # GitHub OAuth App's callback (see redirect_uri_for's path below) --
+    # matching it here means nothing needs re-registering at GitHub.
+    return os.environ.get("OAUTH_REDIRECT_BASE_URL", "https://auth.kryexlabs.com").rstrip("/")
 
 
 def redirect_uri_for(provider: str) -> str:
-    return f"{redirect_base_url()}/oauth/connections/{provider}/callback"
+    return f"{redirect_base_url()}/connectors/{provider}/callback"
 
 
 # ── PKCE ──────────────────────────────────────────────────────────────────
@@ -406,7 +414,7 @@ background:{color}22;color:{color};font-size:24px}}
 <h1>{_html.escape(title)}</h1><p>{_html.escape(message)}</p></div></body></html>"""
 
 
-@router.get("/oauth/connections/{provider}/callback", response_class=HTMLResponse)
+@router.get("/connectors/{provider}/callback", response_class=HTMLResponse)
 def oauth_connection_callback(provider: str, code: str = Query(default=""), state: str = Query(default=""),
                                error: str = Query(default=""), error_description: str = Query(default="")):
     if provider not in OAUTH_PROVIDERS:

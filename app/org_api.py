@@ -883,7 +883,7 @@ def start_mcp_oauth(connection_id: str, body: McpOAuthStartBody, admin: dict = D
     that happens entirely on the provider's own domain. The client_secret
     (Kryex's own, from server config, or the admin's own, encrypted here)
     is never sent to the browser at any point in this flow, only used
-    server-side at /oauth/connections/{provider}/callback."""
+    server-side at /connectors/{provider}/callback."""
     if body.provider not in oauth_broker.OAUTH_PROVIDERS:
         raise HTTPException(400, f"unknown provider '{body.provider}'")
     if body.client_mode not in ("kryex_identity", "own_client"):
