@@ -746,6 +746,17 @@ def create_mcp_connection(body: McpConnectionBody, admin: dict = Depends(admin_a
 
     with db() as con:
         oid = _caller_org(con, admin)
+        # kryex.connections has a real unique(org_id, name) constraint --
+        # re-registering the same name (a genuine thing to do: delete one
+        # and immediately re-add it to test a fix, or just a naming clash)
+        # would otherwise hit a raw, unhandled IntegrityError from pg8000
+        # instead of a clean error the admin console can show.
+        dupe = con.run(
+            "select 1 from kryex.connections where org_id = cast(:o as uuid) and name = :n",
+            o=oid, n=body.name)
+        if dupe:
+            raise HTTPException(409, f"a connection named '{body.name}' already exists in this org — "
+                                      "delete or rename it first")
         row = con.run(
             """insert into kryex.connections
                    (org_id, type, name, description, endpoint, transport,
@@ -953,11 +964,25 @@ def create_grant(body: GrantToolBody, admin: dict = Depends(admin_auth)):
         # belongs to org B. Both kinds are scoped to the caller's own org.
         if body.resource_kind == "connection":
             owned = con.run(
-                """select 1 from kryex.connections
+                """select type from kryex.connections
                     where id = cast(:cid as uuid) and org_id = cast(:org as uuid)""",
                 cid=resource_id, org=oid)
             if not owned:
                 raise HTTPException(404, "connection not found")
+            # REAL LIVE GAP closed: a connection-level grant on a generic_mcp
+            # connection bypasses every per-tool tier/quarantine this whole
+            # feature exists to enforce -- it satisfies EVERY tool at or
+            # below its capability, present or future, with no admin review
+            # per tool. Confirmed live: the legacy Connections page still
+            # listed generic_mcp connections and let an admin grant one this
+            # way; later revoking the per-tool grants the MCP Servers page
+            # created left this broader grant active and silently restored
+            # full access -- "revoke" did not actually revoke anything.
+            # Blocked at the API itself so it can never happen again
+            # regardless of which UI (or a future one) calls it.
+            if owned[0][0] == "generic_mcp":
+                raise HTTPException(400, "generic MCP connections only support per-tool grants — "
+                                          "grant access to specific tools from the MCP Servers page instead")
         else:
             owned = con.run(
                 """select 1 from kryex.connection_tools ct
