@@ -538,7 +538,7 @@ def _get_classifier_cfg(con, org_id: str, connection_id: str | None = None) -> d
     return _resolve_classifier_cfg(con, org_id, model_key)
 
 
-def _run_discovery(con, org_id: str, connection_id: str) -> dict:
+def _run_discovery(con, org_id: str, connection_id: str, skip_classify_for: set | None = None) -> dict:
     """Calls tools/list against a registered generic_mcp connection using
     its configured credentials (the SAME ones used for every live call —
     see policy.build_mcp_headers; there is no separate 'read-tier'
@@ -593,13 +593,24 @@ def _run_discovery(con, org_id: str, connection_id: str) -> dict:
             c=connection_id, n=name)
         if not existing or existing[0][0] != new_hash:
             # New tool, OR an existing tool whose schema actually changed —
-            # both cases need a fresh classification (a changed schema can
-            # mean a changed, more/less dangerous tool). An unchanged tool
-            # below falls through untouched, including its prior
-            # suggested_op_class/classifier_reason — no point re-asking
-            # the LLM the same question for no new information.
-            suggestion = tool_classifier.classify_tool(
-                classifier_cfg, {"name": name, "description": descr, "schema": schema})
+            # both cases normally need a fresh classification (a changed
+            # schema can mean a changed, more/less dangerous tool). The ONE
+            # exception: the registration wizard already ran a real LLM
+            # classification on this exact tool moments ago (dry-run-
+            # classify) and the admin already reviewed/finalized its tier —
+            # a second real network+LLM round-trip here would just be
+            # thrown away the instant tool_tiers applies its override below,
+            # while adding real wall-clock latency to the single request the
+            # browser is waiting on (this was timing out against slower
+            # real-world servers). skip_classify_for carries exactly those
+            # tool names through from create_mcp_connection.
+            if skip_classify_for and name in skip_classify_for:
+                suggestion = {"suggested_op_class": tool_classifier.tool_floor(
+                    {"name": name, "description": descr}),
+                    "reason": "tier finalized via registration wizard"}
+            else:
+                suggestion = tool_classifier.classify_tool(
+                    classifier_cfg, {"name": name, "description": descr, "schema": schema})
         if not existing:
             con.run(
                 """insert into kryex.connection_tools
@@ -757,7 +768,7 @@ def create_mcp_connection(body: McpConnectionBody, admin: dict = Depends(admin_a
 
         policy.audit_event(con, "admin", get_current_admin_email(admin), "mcp_connection.created",
                            {"connection_id": cid, "name": body.name, "endpoint": body.endpoint})
-        discovery = _run_discovery(con, oid, cid)
+        discovery = _run_discovery(con, oid, cid, skip_classify_for=set(body.tool_tiers.keys()))
 
         # Finalize tiers the admin already reviewed in the wizard (discover
         # -> group -> drag-and-drop canvas) BEFORE clicking Register — every
@@ -793,6 +804,51 @@ def discover_mcp_connection(connection_id: str, admin: dict = Depends(admin_auth
     if not result["ok"]:
         raise HTTPException(502, result.get("error", "discovery failed"))
     return result
+
+
+@router.post("/mcp-connections/{connection_id}/delete")
+def delete_mcp_connection(connection_id: str, admin: dict = Depends(admin_auth)):
+    """Full removal, not a disable — kryex.connections has no generic delete
+    anywhere else in this codebase (every other connection type only ever
+    gets toggled active/disabled, keeping its audit/grant history around),
+    but an admin removing a third-party MCP server they registered by
+    mistake, or that's gone for good, has no equivalent use for a disabled-
+    forever row cluttering the list. Scoped deliberately narrow — only
+    type='generic_mcp' — rather than a general delete-any-connection
+    endpoint, since that broader one was never asked for and a disable-only
+    policy may still be the right call for the builtin DB/browser types.
+    connection_tools and connection_credentials cascade-delete via their
+    own FKs; grants do NOT (resource_id is a polymorphic text column with
+    no FK across resource kinds) so they're deleted explicitly first,
+    rather than left as permanently dangling rows."""
+    with db() as con:
+        oid = _caller_org(con, admin)
+        row = con.run(
+            """select name from kryex.connections
+               where id = cast(:c as uuid) and org_id = cast(:o as uuid) and type = 'generic_mcp'""",
+            c=connection_id, o=oid)
+        if not row:
+            raise HTTPException(404, "connection not found")
+        name = row[0][0]
+
+        tool_ids = [str(r[0]) for r in con.run(
+            "select id from kryex.connection_tools where connection_id = cast(:c as uuid)",
+            c=connection_id)]
+        con.run(
+            """update kryex.grants set revoked_at = now(), revoked_by = 'admin (connection deleted)'
+                where resource_kind = 'connection' and resource_id = :cid and revoked_at is null""",
+            cid=connection_id)
+        if tool_ids:
+            con.run(
+                """update kryex.grants set revoked_at = now(), revoked_by = 'admin (connection deleted)'
+                    where resource_kind = 'tool' and resource_id = any(:tids) and revoked_at is null""",
+                tids=tool_ids)
+
+        con.run("delete from kryex.connections where id = cast(:c as uuid)", c=connection_id)
+        policy.audit_event(con, "admin", get_current_admin_email(admin), "mcp_connection.deleted",
+                           {"connection_id": connection_id, "name": name, "tools_removed": len(tool_ids)})
+        _bump_all_manifests(con)
+    return {"ok": True}
 
 
 @router.get("/mcp-connections/{connection_id}/tools")
