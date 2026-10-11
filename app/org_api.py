@@ -478,26 +478,27 @@ class McpConnectionBody(BaseModel):
     transport: str = "http"              # http | sse (Streamable HTTP vs legacy HTTP+SSE)
     allow_insecure_transport: bool = False
     credentials: list[McpCredentialItem] = []
+    classifier_model_key: str = ""       # which model to remember for this connection's future re-discoveries
+    # Tiers the admin already reviewed/finalized in the registration wizard
+    # BEFORE clicking Register (the discover -> group -> drag-and-drop-canvas
+    # flow) — keyed by tool name. A tool named here lands APPROVED/active
+    # immediately instead of quarantined, with op_class set to whatever the
+    # admin finalized. Any tool _run_discovery finds that ISN'T in this map
+    # (e.g. a race against the dry-run preview, or the admin just skipped
+    # the wizard's grouping step entirely) falls back to the existing
+    # quarantined-pending-review default -- never silently auto-approved.
+    tool_tiers: dict[str, str] = {}
 
 
 def _schema_hash(schema: dict) -> str:
     return hashlib.sha256(json.dumps(schema or {}, sort_keys=True).encode("utf-8")).hexdigest()
 
 
-def _get_classifier_cfg(con, org_id: str) -> dict | None:
-    """The admin's chosen classifier model for generic-MCP tool tiering,
-    read from orgs.settings->'mcp_classifier'->>'model_key' — same
-    sub-namespaced-jsonb convention policy.py's org/user code-policy
-    readers already use for other org-wide settings. None if unset or the
-    referenced model is gone/disabled/not usable by this org — tool_
-    classifier.classify_tool already degrades safely to the deterministic
-    floor whenever this returns None, so there is no special-casing needed
-    at the call site."""
-    row = con.run("select settings from kryex.orgs where id = cast(:o as uuid)", o=org_id)
-    settings = (row[0][0] if row and row[0][0] else {}) or {}
-    if isinstance(settings, str):
-        settings = json.loads(settings)
-    model_key = ((settings.get("mcp_classifier") or {}).get("model_key") or "") if isinstance(settings, dict) else ""
+def _resolve_classifier_cfg(con, org_id: str, model_key: str) -> dict | None:
+    """Turn an explicit model_key (already known to belong to/be visible
+    to this org) into the gateway_models-row-shaped dict tool_classifier.
+    classify_tool expects. None if the key is blank or the model is gone/
+    disabled/not usable by this org."""
     if not model_key:
         return None
     model_row = con.run(
@@ -511,6 +512,30 @@ def _get_classifier_cfg(con, org_id: str) -> dict | None:
     provider, api_key, upstream_model, base_url, api_version, extra_headers = model_row[0]
     return {"provider": provider, "api_key": api_key, "model_id": upstream_model,
             "base_url": base_url, "api_version": api_version, "extra_headers": extra_headers}
+
+
+def _get_classifier_cfg(con, org_id: str, connection_id: str | None = None) -> dict | None:
+    """The classifier model for generic-MCP tool tiering. Preference order:
+    (1) THIS connection's own classifier_model_key, set when an admin picks
+    a model in the registration wizard's grouping step — lets different
+    connections use different models; (2) the org-wide default at
+    orgs.settings->'mcp_classifier'->>'model_key' (the original, still-
+    supported fallback); (3) None, which tool_classifier.classify_tool
+    already degrades safely from (the deterministic floor alone)."""
+    model_key = ""
+    if connection_id:
+        row = con.run(
+            "select classifier_model_key from kryex.connections where id = cast(:c as uuid)",
+            c=connection_id)
+        if row and row[0][0]:
+            model_key = row[0][0]
+    if not model_key:
+        row = con.run("select settings from kryex.orgs where id = cast(:o as uuid)", o=org_id)
+        settings = (row[0][0] if row and row[0][0] else {}) or {}
+        if isinstance(settings, str):
+            settings = json.loads(settings)
+        model_key = ((settings.get("mcp_classifier") or {}).get("model_key") or "") if isinstance(settings, dict) else ""
+    return _resolve_classifier_cfg(con, org_id, model_key)
 
 
 def _run_discovery(con, org_id: str, connection_id: str) -> dict:
@@ -551,7 +576,7 @@ def _run_discovery(con, org_id: str, connection_id: str) -> dict:
                    where id = cast(:id as uuid)""", e=lt["error"], id=connection_id)
         return {"ok": False, "error": lt["error"]}
 
-    classifier_cfg = _get_classifier_cfg(con, org_id)
+    classifier_cfg = _get_classifier_cfg(con, org_id, connection_id)
     tools_found, tools_changed = 0, 0
     for tool in lt["tools"]:
         name = tool.get("name") or ""
@@ -605,6 +630,86 @@ def _run_discovery(con, org_id: str, connection_id: str) -> dict:
     return {"ok": True, "tools_found": tools_found, "tools_changed": tools_changed}
 
 
+class McpDryRunDiscoverBody(BaseModel):
+    endpoint: str
+    transport: str = "http"
+    allow_insecure_transport: bool = False
+    credentials: list[McpCredentialItem] = []
+
+
+def _dry_run_headers(credentials: list[McpCredentialItem]) -> dict:
+    """Same shape as policy.build_mcp_headers' output, built directly from
+    request-body credentials instead of decrypted vault rows — there is
+    nothing to decrypt yet, the connection doesn't exist in the DB at all
+    during a dry run. Last row wins on a header-name collision, same as
+    the real (persisted) path."""
+    headers = {}
+    for item in credentials:
+        value = f"{item.scheme} {item.value}".strip() if item.scheme else item.value
+        headers[item.header_name or "Authorization"] = value
+    return headers
+
+
+@router.post("/mcp-connections/dry-run-discover")
+def dry_run_discover_mcp_connection(body: McpDryRunDiscoverBody, admin: dict = Depends(admin_auth)):
+    """Step 2 of the registration wizard: 'Discover tools'. Calls the real
+    upstream MCP server's initialize/tools/list using the credentials the
+    admin just typed in, exactly like _run_discovery does for an already-
+    registered connection — but writes NOTHING to the DB. Nothing is
+    persisted until the admin reviews/regroups/drags tools between tiers
+    and clicks the final Register button; a wizard the admin abandons
+    midway leaves no trace."""
+    for item in body.credentials:
+        if not item.header_name.strip():
+            raise HTTPException(400, "a credential's header name cannot be blank")
+        if not item.value:
+            raise HTTPException(400, f"credential for header '{item.header_name}' is blank — omit it entirely if this server needs no auth")
+    endpoint_err = mcp_client.check_endpoint(body.endpoint, body.allow_insecure_transport)
+    if endpoint_err:
+        raise HTTPException(400, endpoint_err["error"])
+
+    headers = _dry_run_headers(body.credentials)
+    init = mcp_client.initialize(body.endpoint, headers, allow_insecure=body.allow_insecure_transport)
+    if not init["ok"]:
+        return {"ok": False, "error": init["error"]}
+    lt = mcp_client.list_tools(body.endpoint, headers, init["session_id"], allow_insecure=body.allow_insecure_transport)
+    if not lt["ok"]:
+        return {"ok": False, "error": lt["error"]}
+
+    tools = []
+    for tool in lt["tools"]:
+        name = tool.get("name") or ""
+        if not name:
+            continue
+        tools.append({
+            "name": name,
+            "description": tool.get("description") or "",
+            "schema": tool.get("inputSchema") or {},
+        })
+    return {"ok": True, "tools": tools}
+
+
+class McpDryRunClassifyBody(BaseModel):
+    model_key: str = ""
+    tools: list[dict] = []   # [{"name","description","schema"}, ...] — the dry-run-discover output, unmodified
+
+
+@router.post("/mcp-connections/dry-run-classify")
+def dry_run_classify_mcp_tools(body: McpDryRunClassifyBody, admin: dict = Depends(admin_auth)):
+    """Step 3 of the wizard: 'Group tools'. Stateless — re-callable any
+    number of times (a different model, or just asking again) since it
+    writes nothing and the admin's finalized tiers only ever get persisted
+    once, at Register time."""
+    with db() as con:
+        oid = _caller_org(con, admin)
+        cfg = _resolve_classifier_cfg(con, oid, body.model_key)
+        suggestions = [
+            {"name": t.get("name", ""), **tool_classifier.classify_tool(cfg, t)}
+            for t in body.tools
+        ]
+    return {"ok": True, "classifier_used": bool(cfg), "suggestions": suggestions}
+
+
 @router.post("/mcp-connections")
 def create_mcp_connection(body: McpConnectionBody, admin: dict = Depends(admin_auth)):
     # No tier is required — a genuinely public/no-auth MCP server (e.g.
@@ -615,6 +720,9 @@ def create_mcp_connection(body: McpConnectionBody, admin: dict = Depends(admin_a
             raise HTTPException(400, "a credential's header name cannot be blank")
         if not item.value:
             raise HTTPException(400, f"credential for header '{item.header_name}' is blank — omit it entirely if this server needs no auth")
+    for name, tier in body.tool_tiers.items():
+        if tier not in ("read", "write", "admin"):
+            raise HTTPException(400, f"tool_tiers['{name}'] must be read|write|admin, got {tier!r}")
 
     # Same check a live call will make later (mcp_client.check_endpoint),
     # not a second copy of this logic — a connection that passes
@@ -630,11 +738,12 @@ def create_mcp_connection(body: McpConnectionBody, admin: dict = Depends(admin_a
         row = con.run(
             """insert into kryex.connections
                    (org_id, type, name, description, endpoint, transport,
-                    allow_insecure_transport, credentials)
-               values (cast(:o as uuid), 'generic_mcp', :n, :d, :e, :t, :ai, '{}'::jsonb)
+                    allow_insecure_transport, credentials, classifier_model_key)
+               values (cast(:o as uuid), 'generic_mcp', :n, :d, :e, :t, :ai, '{}'::jsonb, :cm)
                returning id""",
             o=oid, n=body.name, d=body.description, e=body.endpoint,
-            t=body.transport, ai=body.allow_insecure_transport)
+            t=body.transport, ai=body.allow_insecure_transport,
+            cm=body.classifier_model_key or None)
         cid = str(row[0][0])
 
         for item in body.credentials:
@@ -650,7 +759,28 @@ def create_mcp_connection(body: McpConnectionBody, admin: dict = Depends(admin_a
                            {"connection_id": cid, "name": body.name, "endpoint": body.endpoint})
         discovery = _run_discovery(con, oid, cid)
 
-    return {"ok": True, "id": cid, "discovery": discovery}
+        # Finalize tiers the admin already reviewed in the wizard (discover
+        # -> group -> drag-and-drop canvas) BEFORE clicking Register — every
+        # tool named in tool_tiers goes straight to active/approved instead
+        # of sitting quarantined for a second manual approval pass that
+        # already happened, in spirit, in the wizard itself.
+        approved_names = []
+        if body.tool_tiers and discovery.get("ok"):
+            for name, tier in body.tool_tiers.items():
+                rows = con.run(
+                    """update kryex.connection_tools
+                           set op_class = :op, status = 'active',
+                               approved_by = :by, approved_at = now(), updated_at = now()
+                       where connection_id = cast(:c as uuid) and tool_name = :n
+                       returning id""",
+                    op=tier, by=get_current_admin_email(admin), c=cid, n=name)
+                if rows:
+                    approved_names.append(name)
+            if approved_names:
+                policy.audit_event(con, "admin", get_current_admin_email(admin), "mcp_connection.tiers_finalized",
+                                   {"connection_id": cid, "tools": approved_names})
+
+    return {"ok": True, "id": cid, "discovery": discovery, "tiers_finalized": approved_names if body.tool_tiers else []}
 
 
 @router.post("/mcp-connections/{connection_id}/discover")
@@ -823,6 +953,71 @@ def create_grant(body: GrantToolBody, admin: dict = Depends(admin_auth)):
                       and subject->>'connection_id' = :cid""",
                 uid=body.user_id, cid=resource_id)
     return {"ok": True, "grant_id": gid}
+
+
+class McpGrantTierBody(BaseModel):
+    user_id: str
+    op_class: str                      # read | write | admin — grants every APPROVED tool at this exact tier
+    exclude_tool_ids: list[int] = []    # tier tools the admin unchecked for this one user
+    approve_first: bool = False
+
+
+@router.post("/mcp-connections/{connection_id}/grant-tier")
+def grant_mcp_tier(connection_id: str, body: McpGrantTierBody, admin: dict = Depends(admin_auth)):
+    """Bulk per-tier grant: an admin reviewing access for a connection with
+    15 tools doesn't pick them one by one — they pick a user, a tier
+    (read/write/admin), and every APPROVED tool currently at that tier gets
+    granted in one action. exclude_tool_ids is the one piece of real
+    per-user customization this needs: a tool that's tier-READ for
+    everyone else can still be withheld from THIS one user by listing its
+    id here, without changing the tool's tier or anyone else's access.
+    Each included tool gets the exact same (user, tool) grant create_grant
+    would -- superseding any prior grant on that tool, same one-active-
+    grant-per-resource invariant -- just looped, in one request."""
+    if body.op_class not in ("read", "write", "admin"):
+        raise HTTPException(400, "op_class must be read|write|admin")
+    with db() as con:
+        oid = _caller_org(con, admin)
+        owned = con.run(
+            """select 1 from kryex.connections
+               where id = cast(:c as uuid) and org_id = cast(:o as uuid) and type = 'generic_mcp'""",
+            c=connection_id, o=oid)
+        if not owned:
+            raise HTTPException(404, "connection not found")
+        tool_rows = con.run(
+            """select id from kryex.connection_tools
+               where connection_id = cast(:c as uuid) and op_class = :op and status = 'active'""",
+            c=connection_id, op=body.op_class)
+        excluded = {int(x) for x in body.exclude_tool_ids}
+        tool_ids = [int(r[0]) for r in tool_rows if int(r[0]) not in excluded]
+
+        granted = []
+        for tid in tool_ids:
+            con.run(
+                """update kryex.grants
+                      set revoked_at = now(), revoked_by = 'admin (superseded)'
+                    where principal_kind = 'user'
+                      and principal_id = cast(:uid as uuid)
+                      and resource_kind = 'tool'
+                      and resource_id = :rid and revoked_at is null""",
+                uid=body.user_id, rid=str(tid))
+            con.run(
+                """insert into kryex.grants
+                       (org_id, principal_kind, principal_id, resource_kind,
+                        resource_id, capability, approve_first, scope_id, created_by)
+                   values (cast(:org as uuid), 'user', cast(:uid as uuid),
+                           'tool', :rid, :cap, :appr, cast(:scope as uuid), 'admin')""",
+                org=oid, uid=body.user_id, rid=str(tid), cap=body.op_class,
+                appr=body.approve_first, scope=_caller_root_scope(con, oid))
+            granted.append(tid)
+
+        if granted:
+            policy.audit_event(con, "admin", get_current_admin_email(admin), "mcp_tier.bulk_granted",
+                               {"connection_id": connection_id, "user_id": body.user_id,
+                                "op_class": body.op_class, "tool_ids": granted,
+                                "excluded_tool_ids": sorted(excluded)})
+            policy.bump_manifest(con, body.user_id)
+    return {"ok": True, "granted_tool_ids": granted}
 
 
 class RevokeBody(BaseModel):
