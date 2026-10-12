@@ -421,7 +421,7 @@ def ensure_fresh_token(con, org_id: str, connection_id: str) -> dict:
 # ── Public callback (hit by the PROVIDER's redirect, never by Kryex's own
 # admin console directly -- no admin_auth here, the single-use `state` IS
 # the authentication) ───────────────────────────────────────────────────
-def _result_page(title: str, message: str, ok: bool) -> str:
+def _result_page(title: str, message: str, ok: bool, desktop: bool = False) -> str:
     color = "#34C57F" if ok else "#ff7b72"
     # On success, auto-close the popup -- the admin console's own polling
     # already detects "active" and moves on, so this tab has nothing left
@@ -435,7 +435,15 @@ def _result_page(title: str, message: str, ok: bool) -> str:
     # read "Connected" for a moment instead of it vanishing instantly.
     close_script = (
         '<script>setTimeout(function(){ try { window.close(); } catch (e) {} }, 1200);</script>'
-        if ok else ""
+        if ok and not desktop else ""
+    )
+    # Personal connectors start from Kryex Code and open in the SYSTEM
+    # browser -- a tab a script didn't open can't close itself, so instead
+    # offer the kryex:// link, which Kryex Code's main process registers and
+    # answers by bringing its window to the front. The app's own polling is
+    # what actually flips the connector to Connected; this is convenience.
+    back_link = (
+        '<a class="back" href="kryex://connectors">Return to Kryex Code</a>' if desktop else ""
     )
     return f"""<!DOCTYPE html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1.0">
@@ -446,10 +454,11 @@ display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0
 .card{{max-width:420px;text-align:center;background:rgba(18,18,23,0.9);border:1px solid rgba(255,255,255,0.08);border-radius:16px;padding:40px 32px}}
 h1{{font-size:20px;margin:0 0 10px}}
 p{{color:#9A9AA5;font-size:14px;line-height:1.6;margin:0}}
+.back{{display:inline-block;margin-top:22px;padding:9px 18px;border-radius:8px;background:#F5F5F7;color:#07070A;text-decoration:none;font-weight:600;font-size:14px}}
 .dot{{width:48px;height:48px;border-radius:50%;margin:0 auto 18px;display:flex;align-items:center;justify-content:center;
 background:{color}22;color:{color};font-size:24px}}
 </style></head><body><div class="card"><div class="dot">{"&#10003;" if ok else "&#10005;"}</div>
-<h1>{_html.escape(title)}</h1><p>{_html.escape(message)}</p></div>{close_script}</body></html>"""
+<h1>{_html.escape(title)}</h1><p>{_html.escape(message)}</p>{back_link}</div>{close_script}</body></html>"""
 
 
 @router.get("/connectors/{provider}/callback", response_class=HTMLResponse)
@@ -461,6 +470,15 @@ def oauth_connection_callback(provider: str, code: str = Query(default=""), stat
         return HTMLResponse(_result_page("Connection declined", error_description or error, False))
     if not code or not state:
         return HTMLResponse(_result_page("Missing information", "The provider didn't send back an authorization code.", False), status_code=400)
+
+    # Personal connectors (connectors.py, one token per USER) share this
+    # callback URL so no provider app needs a second registration; their
+    # states carry a "pc_" prefix and are handled there. Model A (one token
+    # per connection, below) is unchanged.
+    if state.startswith("pc_"):
+        from . import connectors as _connectors
+        title, message, ok, status_code = _connectors.handle_callback(provider, code, state)
+        return HTMLResponse(_result_page(title, message, ok, desktop=True), status_code=status_code)
 
     with db() as con:
         consumed = consume_state(con, state)
