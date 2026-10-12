@@ -135,7 +135,11 @@ PLATFORM_ORG_ID = "00000000-0000-0000-0000-00000000ffff"
 def list_providers(con) -> list[dict]:
     return [
         {"id": key, "label": p["label"], "default_scopes": p["default_scopes"],
-         "kryex_identity_available": bool(_kryex_identity_creds(con, key))}
+         "kryex_identity_available": bool(_kryex_identity_creds(con, key)),
+         # What a customer must paste into their OWN OAuth app's
+         # "callback / redirect URL" field for "Use your own OAuth client"
+         # to work -- the admin console shows it next to the client ID.
+         "callback_url": redirect_uri_for(key)}
         for key, p in OAUTH_PROVIDERS.items()
     ]
 

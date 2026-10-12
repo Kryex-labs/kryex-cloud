@@ -37,6 +37,7 @@ MCP server — ssrf_check only polices destination IP, not scheme, and an
 air-gapped internal MCP may have no TLS at all)."""
 from __future__ import annotations
 
+import http.cookiejar
 import json
 import os
 
@@ -114,6 +115,19 @@ def _parse_rpc_response(resp: requests.Response) -> dict:
     return resp.json()
 
 
+# One shared Session = HTTP keep-alive + connection pooling. Without it every
+# JSON-RPC call (initialize, notifications/initialized, each tools/list page,
+# each tools/call) opened a brand-new TCP+TLS connection to the MCP server --
+# several extra network round trips per call to a remote host like GitHub's.
+# requests' connection pool is thread-safe for concurrent requests. The
+# Session is shared across ORGS, so it must never carry state between calls:
+# cookies are refused outright (a cookie set by one tenant's MCP session must
+# never ride along on another tenant's call to the same host), and auth is
+# passed per call in headers, never set on the Session.
+_HTTP = requests.Session()
+_HTTP.cookies.set_policy(http.cookiejar.DefaultCookiePolicy(allowed_domains=[]))
+
+
 def _rpc(endpoint: str, headers: dict, body: dict, session_id: str | None,
          timeout: int, allow_insecure: bool = False) -> dict:
     """One JSON-RPC round-trip. Returns {"ok": True, "result": ...,
@@ -130,7 +144,7 @@ def _rpc(endpoint: str, headers: dict, body: dict, session_id: str | None,
         req_headers["Mcp-Session-Id"] = session_id
 
     try:
-        resp = requests.post(endpoint, headers=req_headers, json=body, timeout=timeout)
+        resp = _HTTP.post(endpoint, headers=req_headers, json=body, timeout=timeout)
     except requests.exceptions.RequestException as e:
         return {"ok": False, "error": f"unreachable: {e}"}
 

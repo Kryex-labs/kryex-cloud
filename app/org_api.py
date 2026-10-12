@@ -487,6 +487,12 @@ class McpConnectionBody(BaseModel):
     allow_insecure_transport: bool = False
     credentials: list[McpCredentialItem] = []
     classifier_model_key: str = ""       # which model to remember for this connection's future re-discoveries
+    # True for the OAuth "Sign in now" flow: the row is created BEFORE the
+    # admin authorizes, so it has no credentials yet and a registration-time
+    # discovery can only fail (it cost ~7s live -- several HTTPS round trips
+    # to the provider just to get a 401). Discovery runs right after the
+    # OAuth callback instead.
+    skip_discovery: bool = False
     # Tiers the admin already reviewed/finalized in the registration wizard
     # BEFORE clicking Register (the discover -> group -> drag-and-drop-canvas
     # flow) — keyed by tool name. A tool named here lands APPROVED/active
@@ -641,39 +647,50 @@ def _run_discovery(con, org_id: str, connection_id: str, skip_classify_for: set 
         return item["name"], tool_classifier.classify_tool(
             classifier_cfg, {"name": item["name"], "description": item["descr"], "schema": item["schema"]})
 
+    # 16 workers (was 8): with a real model (opus) each call takes ~5-7s, so
+    # 46 GitHub tools at 8-wide was 6 sequential waves (~40s measured live);
+    # 16-wide is 3 waves. Still bounded so one discovery can't take every
+    # thread when several run at once.
     suggestions = {}
     if pending:
-        with ThreadPoolExecutor(max_workers=min(8, len(pending))) as pool:
+        with ThreadPoolExecutor(max_workers=min(16, len(pending))) as pool:
             for name, suggestion in pool.map(_classify_one, pending):
                 suggestions[name] = suggestion
 
-    # Phase 3 (fast, sequential again): the actual writes. Done back on
-    # the main thread/connection -- pg8000 connections aren't safe to
-    # share across concurrent queries, so only the classification calls
-    # above ran in parallel, never the DB access itself.
-    tools_changed = 0
-    for item in pending:
-        name, descr, schema, new_hash = item["name"], item["descr"], item["schema"], item["hash"]
-        suggestion = suggestions[name]
-        if item["is_insert"]:
-            con.run(
-                """insert into kryex.connection_tools
-                       (connection_id, tool_name, description, schema_json,
-                        op_class, status, schema_hash, suggested_op_class, classifier_reason)
-                   values (cast(:c as uuid), :n, :d, cast(:s as jsonb),
-                           'unknown', 'quarantined', :h, :sug, :reason)""",
-                c=connection_id, n=name, d=descr, s=json.dumps(schema), h=new_hash,
-                sug=suggestion["suggested_op_class"], reason=suggestion["reason"])
-        else:
-            con.run(
-                """update kryex.connection_tools
-                       set description = :d, schema_json = cast(:s as jsonb),
-                           schema_hash = :h, status = 'quarantined', updated_at = now(),
-                           suggested_op_class = :sug, classifier_reason = :reason
-                   where connection_id = cast(:c as uuid) and tool_name = :n""",
-                c=connection_id, n=name, d=descr, s=json.dumps(schema), h=new_hash,
-                sug=suggestion["suggested_op_class"], reason=suggestion["reason"])
-        tools_changed += 1
+    # Phase 3: the writes -- ONE statement for all inserts and ONE for all
+    # updates (jsonb_to_recordset), not one query per tool. Each round trip
+    # from Railway to Supabase is ~170ms measured, so per-tool writes cost
+    # ~8s on their own for a 46-tool server. Still on the main connection:
+    # pg8000 connections aren't safe to share across threads.
+    def _rows(items):
+        return json.dumps([{
+            "n": it["name"], "d": it["descr"], "s": it["schema"], "h": it["hash"],
+            "sug": suggestions[it["name"]]["suggested_op_class"],
+            "reason": suggestions[it["name"]]["reason"],
+        } for it in items])
+
+    inserts = [it for it in pending if it["is_insert"]]
+    updates = [it for it in pending if not it["is_insert"]]
+    if inserts:
+        con.run(
+            """insert into kryex.connection_tools
+                   (connection_id, tool_name, description, schema_json,
+                    op_class, status, schema_hash, suggested_op_class, classifier_reason)
+               select cast(:c as uuid), r.n, r.d, r.s, 'unknown', 'quarantined', r.h, r.sug, r.reason
+                 from jsonb_to_recordset(cast(:rows as jsonb))
+                      as r(n text, d text, s jsonb, h text, sug text, reason text)""",
+            c=connection_id, rows=_rows(inserts))
+    if updates:
+        con.run(
+            """update kryex.connection_tools t
+                  set description = r.d, schema_json = r.s, schema_hash = r.h,
+                      status = 'quarantined', updated_at = now(),
+                      suggested_op_class = r.sug, classifier_reason = r.reason
+                 from jsonb_to_recordset(cast(:rows as jsonb))
+                      as r(n text, d text, s jsonb, h text, sug text, reason text)
+                where t.connection_id = cast(:c as uuid) and t.tool_name = r.n""",
+            c=connection_id, rows=_rows(updates))
+    tools_changed = len(pending)
 
     con.run(
         """update kryex.connections
@@ -828,7 +845,9 @@ def create_mcp_connection(body: McpConnectionBody, admin: dict = Depends(admin_a
 
         policy.audit_event(con, "admin", get_current_admin_email(admin), "mcp_connection.created",
                            {"connection_id": cid, "name": body.name, "endpoint": body.endpoint})
-        discovery = _run_discovery(con, oid, cid, skip_classify_for=set(body.tool_tiers.keys()))
+        discovery = ({"ok": False, "skipped": True, "error": "discovery deferred until OAuth sign-in completes"}
+                     if body.skip_discovery else
+                     _run_discovery(con, oid, cid, skip_classify_for=set(body.tool_tiers.keys())))
 
         # Finalize tiers the admin already reviewed in the wizard (discover
         # -> group -> drag-and-drop canvas) BEFORE clicking Register — every
