@@ -1057,6 +1057,12 @@ def approve_mcp_tool(connection_id: str, tool_id: int, body: McpToolApproveBody,
 
 class McpToolsReclassifyBody(BaseModel):
     model_key: str = ""   # "" = floor only
+    # False (default) = quarantined tools only, the original behavior.
+    # True = also ACTIVE tools, for the "Regroup in canvas" flow. Even then
+    # this only refreshes the suggestion fields (suggested_op_class /
+    # classifier_reason) -- it never touches an approved tool's op_class or
+    # status; changing those still takes an explicit retier-bulk call.
+    include_active: bool = False
 
 
 @router.post("/mcp-connections/{connection_id}/tools/reclassify")
@@ -1090,9 +1096,10 @@ def reclassify_mcp_connection_tools(connection_id: str, body: McpToolsReclassify
         rows = con.run(
             """select id, tool_name, description, schema_json
                from kryex.connection_tools
-               where connection_id = cast(:c as uuid) and status = 'quarantined'
+               where connection_id = cast(:c as uuid) and status = any(:st)
                order by tool_name""",
-            c=connection_id)
+            c=connection_id,
+            st=["quarantined", "active"] if body.include_active else ["quarantined"])
         items = [{"id": tid, "name": name, "descr": descr,
                   "schema": (s if isinstance(s, dict) else (json.loads(s) if s else {}))}
                  for tid, name, descr, s in rows]
@@ -1118,8 +1125,66 @@ def reclassify_mcp_connection_tools(connection_id: str, body: McpToolsReclassify
                         sug=suggestion["suggested_op_class"], reason=suggestion["reason"], t=item["id"])
                     suggestions.append({"name": item["name"], **suggestion})
         policy.audit_event(con, "admin", get_current_admin_email(admin), "mcp_connection.reclassified",
-                           {"connection_id": connection_id, "model_key": body.model_key, "tool_count": len(suggestions)})
+                           {"connection_id": connection_id, "model_key": body.model_key, "tool_count": len(suggestions),
+                            "include_active": body.include_active})
     return {"ok": True, "classifier_used": bool(cfg), "suggestions": suggestions}
+
+
+class McpToolsRetierBulkBody(BaseModel):
+    tiers: dict[str, str] = {}   # {tool_name: op_class} -- the regroup canvas's final layout
+
+
+@router.post("/mcp-connections/{connection_id}/tools/retier-bulk")
+def retier_mcp_tools_bulk(connection_id: str, body: McpToolsRetierBulkBody,
+                          admin: dict = Depends(admin_auth)):
+    """The "Regroup in canvas" Save action: moves ALREADY-APPROVED (active)
+    tools to a different tier in one request -- the bulk form of changing
+    the per-row "Approved tier" dropdown, with the same side effects
+    (approved_by/at re-stamped, audit, scoped manifest bump). Deliberately
+    a separate endpoint from approve-bulk, which skips anything not
+    quarantined so a post-OAuth review can never override another admin's
+    approval; here overriding an approval is the whole point, so it's an
+    explicit, separately-audited action. Only tools whose tier actually
+    changes are written; quarantined/unknown names are skipped."""
+    for name, tier in body.tiers.items():
+        if tier not in ("read", "write", "admin"):
+            raise HTTPException(400, f"tiers['{name}'] must be read|write|admin, got {tier!r}")
+    with db() as con:
+        oid = _caller_org(con, admin)
+        owned = con.run(
+            """select 1 from kryex.connections
+               where id = cast(:c as uuid) and org_id = cast(:o as uuid) and type = 'generic_mcp'""",
+            c=connection_id, o=oid)
+        if not owned:
+            raise HTTPException(404, "connection not found")
+
+        current = {name: (tid, op) for tid, name, op in con.run(
+            """select id, tool_name, op_class from kryex.connection_tools
+               where connection_id = cast(:c as uuid) and status = 'active'""",
+            c=connection_id)}
+        changed = []
+        for name, tier in body.tiers.items():
+            if name in current and current[name][1] != tier:
+                tid, before = current[name]
+                con.run(
+                    """update kryex.connection_tools
+                           set op_class = :op, approved_by = :by, approved_at = now(), updated_at = now()
+                       where id = :t and status = 'active'""",
+                    op=tier, by=get_current_admin_email(admin), t=tid)
+                changed.append({"id": tid, "name": name, "from": before, "to": tier})
+        if changed:
+            policy.audit_event(con, "admin", get_current_admin_email(admin), "mcp_connection.tools_retiered_bulk",
+                               {"connection_id": connection_id,
+                                "changes": [{"name": c["name"], "from": c["from"], "to": c["to"]} for c in changed]})
+            # Same scoped bump as approve-bulk: a tier change can flip what an
+            # existing per-tool grant allows, so those users refetch.
+            granted_uids = con.run(
+                """select distinct principal_id from kryex.grants
+                   where resource_kind = 'tool' and resource_id = any(:tids) and revoked_at is null""",
+                tids=[str(c["id"]) for c in changed])
+            for (uid,) in granted_uids:
+                policy.bump_manifest(con, str(uid))
+    return {"ok": True, "changed": changed}
 
 
 class McpToolsApproveBulkBody(BaseModel):
