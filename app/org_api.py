@@ -1412,6 +1412,88 @@ def grant_mcp_tier(connection_id: str, body: McpGrantTierBody, admin: dict = Dep
     return {"ok": True, "granted_tool_ids": granted}
 
 
+class McpUserToolsBody(BaseModel):
+    user_id: str
+    grant: list[dict] = []        # [{"tool_id": int, "approve_first": bool}]
+    revoke: list[int] = []        # tool ids whose active grant for this user is removed
+
+
+@router.post("/mcp-connections/{connection_id}/user-tools")
+def set_mcp_user_tools(connection_id: str, body: McpUserToolsBody, admin: dict = Depends(admin_auth)):
+    """The Access tab's per-user editor "Apply": grants and revokes for ONE
+    user on ONE connection in a single transaction, instead of N separate
+    /grants + /grants/revoke round trips (each ~350ms+ against Supabase).
+    Same invariants as create_grant / grant_mcp_tier: one active grant per
+    (user, tool), a new one supersedes the old. The capability is always
+    the tool's CURRENT approved tier, read here server-side -- never taken
+    from the client -- so a grant can't be minted above a tool's tier.
+    Only ACTIVE tools can be granted (quarantined ones are skipped);
+    revoking works on any tool of this connection. READ/WRITE/ADMIN tools
+    are granted independently: holding WRITE tools never implies the READ
+    ones, the admin picks each."""
+    with db() as con:
+        oid = _caller_org(con, admin)
+        owned = con.run(
+            """select 1 from kryex.connections
+               where id = cast(:c as uuid) and org_id = cast(:o as uuid) and type = 'generic_mcp'""",
+            c=connection_id, o=oid)
+        if not owned:
+            raise HTTPException(404, "connection not found")
+        # Same org rule as /admin/users (_ORG_SCOPE): legacy profiles with a
+        # NULL org_id belong to DEFAULT_ORG.
+        in_org = con.run(
+            """select 1 from kryex.profiles
+                where user_id = cast(:u as uuid)
+                  and (org_id = cast(:o as uuid)
+                       or (org_id is null and cast(:o as uuid) = cast(:d as uuid)))""",
+            u=body.user_id, o=oid, d=DEFAULT_ORG)
+        if not in_org:
+            raise HTTPException(404, "user not found")
+        tools = {int(tid): (op, st) for tid, op, st in con.run(
+            """select id, op_class, status from kryex.connection_tools
+               where connection_id = cast(:c as uuid)""", c=connection_id)}
+
+        def _supersede(tid: int, by: str) -> int:
+            return len(con.run(
+                """update kryex.grants
+                      set revoked_at = now(), revoked_by = :by
+                    where principal_kind = 'user' and principal_id = cast(:uid as uuid)
+                      and resource_kind = 'tool' and resource_id = :rid and revoked_at is null
+                   returning id""",
+                by=by, uid=body.user_id, rid=str(tid)))
+
+        granted, revoked, skipped = [], [], []
+        for item in body.grant:
+            try:
+                tid = int(item.get("tool_id"))
+            except (TypeError, ValueError):
+                raise HTTPException(400, "grant[].tool_id must be an integer")
+            if tid not in tools or tools[tid][1] != "active" or tools[tid][0] not in ("read", "write", "admin"):
+                skipped.append(tid)
+                continue
+            _supersede(tid, "admin (superseded)")
+            con.run(
+                """insert into kryex.grants
+                       (org_id, principal_kind, principal_id, resource_kind,
+                        resource_id, capability, approve_first, scope_id, created_by)
+                   values (cast(:org as uuid), 'user', cast(:uid as uuid),
+                           'tool', :rid, :cap, :appr, cast(:scope as uuid), 'admin')""",
+                org=oid, uid=body.user_id, rid=str(tid), cap=tools[tid][0],
+                appr=bool(item.get("approve_first")), scope=_caller_root_scope(con, oid))
+            granted.append({"tool_id": tid, "capability": tools[tid][0]})
+        for tid in body.revoke:
+            tid = int(tid)
+            if tid in tools and _supersede(tid, "admin"):
+                revoked.append(tid)
+
+        if granted or revoked:
+            policy.audit_event(con, "admin", get_current_admin_email(admin), "mcp_user_tools.updated",
+                               {"connection_id": connection_id, "user_id": body.user_id,
+                                "granted": granted, "revoked_tool_ids": revoked})
+            policy.bump_manifest(con, body.user_id)
+    return {"ok": True, "granted": granted, "revoked": revoked, "skipped": skipped}
+
+
 class RevokeBody(BaseModel):
     grant_id: int
 
