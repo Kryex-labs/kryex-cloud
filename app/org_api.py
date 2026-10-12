@@ -321,15 +321,22 @@ def list_connections(admin: dict = Depends(admin_auth)):
                             or (g.resource_kind = 'tool'
                                 and g.resource_id in (
                                   select cast(ct.id as text) from kryex.connection_tools ct
-                                   where ct.connection_id = c.id))))     as grants
+                                   where ct.connection_id = c.id))))     as grants,
+                      c.classifier_model_key
                  from kryex.connections c
                 where c.org_id = cast(:org as uuid)
                 order by c.name""", org=oid)
+    # classifier_model_key is returned so the admin console's "Review in
+    # canvas" entry point can prefill its model picker with the connection's
+    # remembered model -- without it the picker started blank, and clicking
+    # Re-classify sent model_key="" which /tools/reclassify persists, silently
+    # erasing the model the admin had chosen at registration.
     return [{"id": str(r[0]), "name": r[1], "description": r[2],
              "type": r[3], "status": r[4], "created_at": str(r[5]),
              "last_introspected_at": str(r[6]) if r[6] else None,
              "credentials": _safe_creds(r[3], r[7] or {}),
-             "tools": r[8], "grants": r[9]} for r in rows]
+             "tools": r[8], "grants": r[9],
+             "classifier_model_key": r[10] or ""} for r in rows]
 
 
 class ConnUpdateBody(BaseModel):
