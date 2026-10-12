@@ -1006,6 +1006,114 @@ def approve_mcp_tool(connection_id: str, tool_id: int, body: McpToolApproveBody,
     return {"ok": True}
 
 
+class McpToolsReclassifyBody(BaseModel):
+    model_key: str = ""   # "" = floor only
+
+
+@router.post("/mcp-connections/{connection_id}/tools/reclassify")
+def reclassify_mcp_connection_tools(connection_id: str, body: McpToolsReclassifyBody,
+                                    admin: dict = Depends(admin_auth)):
+    """Re-runs the classifier against tools ALREADY discovered and stored —
+    no network round-trip to the upstream MCP server (unlike /discover).
+    This is what lets the post-OAuth review canvas offer the same
+    're-classify with a different model' action the dry-run wizard already
+    has, without needing live credentials to hit the server again (OAuth
+    connections only have real credentials, nothing to dry-run with).
+    Only touches QUARANTINED tools — a tool a human has already approved
+    keeps that decision; reclassifying can never silently override an
+    approval. Also remembers model_key on the connection (the same field
+    the registration wizard's grouping step already sets), so a later
+    /discover run classifies anything newly added with the same model."""
+    with db() as con:
+        oid = _caller_org(con, admin)
+        owned = con.run(
+            """select 1 from kryex.connections
+               where id = cast(:c as uuid) and org_id = cast(:o as uuid) and type = 'generic_mcp'""",
+            c=connection_id, o=oid)
+        if not owned:
+            raise HTTPException(404, "connection not found")
+
+        con.run(
+            "update kryex.connections set classifier_model_key = :m where id = cast(:c as uuid)",
+            m=body.model_key or None, c=connection_id)
+
+        cfg = _resolve_classifier_cfg(con, oid, body.model_key)
+        rows = con.run(
+            """select id, tool_name, description, schema_json
+               from kryex.connection_tools
+               where connection_id = cast(:c as uuid) and status = 'quarantined'
+               order by tool_name""",
+            c=connection_id)
+        suggestions = []
+        for tid, name, descr, schema_raw in rows:
+            schema = schema_raw if isinstance(schema_raw, dict) else (json.loads(schema_raw) if schema_raw else {})
+            suggestion = tool_classifier.classify_tool(cfg, {"name": name, "description": descr, "schema": schema})
+            con.run(
+                """update kryex.connection_tools
+                       set suggested_op_class = :sug, classifier_reason = :reason, updated_at = now()
+                   where id = :t""",
+                sug=suggestion["suggested_op_class"], reason=suggestion["reason"], t=tid)
+            suggestions.append({"name": name, **suggestion})
+        policy.audit_event(con, "admin", get_current_admin_email(admin), "mcp_connection.reclassified",
+                           {"connection_id": connection_id, "model_key": body.model_key, "tool_count": len(suggestions)})
+    return {"ok": True, "classifier_used": bool(cfg), "suggestions": suggestions}
+
+
+class McpToolsApproveBulkBody(BaseModel):
+    tiers: dict[str, str] = {}   # {tool_name: op_class} — the post-OAuth review canvas's final groupings
+
+
+@router.post("/mcp-connections/{connection_id}/tools/approve-bulk")
+def approve_mcp_tools_bulk(connection_id: str, body: McpToolsApproveBulkBody,
+                           admin: dict = Depends(admin_auth)):
+    """The post-OAuth review canvas's 'Activate tools' action — same
+    semantics as approve_mcp_tool (op_class set, status flips to active,
+    approved_by/approved_at stamped), applied to every tool the admin
+    sorted in the canvas in one request instead of N. Tools are matched by
+    name within this connection; anything not currently QUARANTINED
+    (already approved by someone else in the meantime, or no longer
+    exists) is silently skipped rather than erroring the whole batch —
+    same forgiving-on-drift spirit as _run_discovery's own re-quarantine
+    logic."""
+    for name, tier in body.tiers.items():
+        if tier not in ("read", "write", "admin"):
+            raise HTTPException(400, f"tiers['{name}'] must be read|write|admin, got {tier!r}")
+    with db() as con:
+        oid = _caller_org(con, admin)
+        owned = con.run(
+            """select 1 from kryex.connections
+               where id = cast(:c as uuid) and org_id = cast(:o as uuid) and type = 'generic_mcp'""",
+            c=connection_id, o=oid)
+        if not owned:
+            raise HTTPException(404, "connection not found")
+
+        approved = []
+        for name, tier in body.tiers.items():
+            rows = con.run(
+                """update kryex.connection_tools
+                       set op_class = :op, status = 'active',
+                           approved_by = :by, approved_at = now(), updated_at = now()
+                   where connection_id = cast(:c as uuid) and tool_name = :n and status = 'quarantined'
+                   returning id""",
+                op=tier, by=get_current_admin_email(admin), c=connection_id, n=name)
+            if rows:
+                approved.append({"id": rows[0][0], "name": name, "op_class": tier})
+        if approved:
+            policy.audit_event(con, "admin", get_current_admin_email(admin), "mcp_connection.tools_approved_bulk",
+                               {"connection_id": connection_id, "tools": [a["name"] for a in approved]})
+            # Same scoped-bump reasoning as the single-tool approve path —
+            # only users who already have a grant on one of these specific
+            # tools need their manifest refreshed.
+            tool_ids = [str(a["id"]) for a in approved]
+            granted_uids = con.run(
+                """select distinct principal_id from kryex.grants
+                   where resource_kind = 'tool' and resource_id = any(:tids) and revoked_at is null""",
+                tids=tool_ids)
+            for (uid,) in granted_uids:
+                policy.bump_manifest(con, str(uid))
+    return {"ok": True, "approved": approved}
+
+
 # ── Grants ───────────────────────────────────────────────────────────────────
 # resource_kind='tool' (resource_id=connection_tools.id, as text) is new —
 # for per-tool MCP grants (one generic-MCP connection can have many tools,
