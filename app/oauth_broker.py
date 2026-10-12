@@ -39,6 +39,7 @@ header credential already has today.
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import json
 import os
@@ -381,6 +382,32 @@ def mark_error(con, connection_id: str, error: str) -> None:
         e=error[:500], c=connection_id)
 
 
+@contextlib.contextmanager
+def refresh_lock(con, key: str, wait_s: float = 15.0):
+    """Serialize token refreshes for one stored token across every worker
+    and both Railway services (a Postgres advisory lock is database-wide).
+    Needed because providers like Atlassian ROTATE refresh tokens: two calls
+    refreshing the same token at once means the second presents an
+    already-used refresh token and the user is knocked out to "reconnect".
+    Callers re-read the token after acquiring the lock -- whoever refreshed
+    first already stored a fresh one. Yields whether the lock was obtained;
+    on timeout the caller proceeds anyway (same behavior as before)."""
+    deadline = time.time() + wait_s
+    got = False
+    while True:
+        if con.run("select pg_try_advisory_lock(hashtext(:k))", k=key)[0][0]:
+            got = True
+            break
+        if time.time() >= deadline:
+            break
+        time.sleep(0.2)
+    try:
+        yield got
+    finally:
+        if got:
+            con.run("select pg_advisory_unlock(hashtext(:k))", k=key)
+
+
 def ensure_fresh_token(con, org_id: str, connection_id: str) -> dict:
     """Returns {"ok": True, "access_token": ..., "token_type": ...} ready to
     build an Authorization header from, refreshing first if the stored
@@ -404,23 +431,38 @@ def ensure_fresh_token(con, org_id: str, connection_id: str) -> dict:
         mark_error(con, connection_id, "access token expired and no refresh_token was issued")
         con.run("update kryex.connection_oauth set status = 'reauth_required' where connection_id = cast(:c as uuid)", c=connection_id)
         return {"ok": False, "error": "OAuth token expired and cannot be refreshed -- an admin needs to reconnect this connection"}
-    try:
-        client_secret = _client_secret_for(con, org_id, oauth_row)
-    except crypto_vault.VaultError as e:
-        return {"ok": False, "error": str(e)}
-    client_id = oauth_row["client_id"] if oauth_row["client_mode"] == "own_client" else _kryex_identity_creds(con, oauth_row["provider"])[0]
-    result = refresh_token(oauth_row["provider"], client_id, client_secret, token["refresh_token"])
-    if not result["ok"]:
-        mark_error(con, connection_id, result["error"])
-        con.run("update kryex.connection_oauth set status = 'reauth_required' where connection_id = cast(:c as uuid)", c=connection_id)
-        return {"ok": False, "error": f"token refresh failed: {result['error']}"}
-    # A provider that doesn't rotate refresh_token on every refresh (most
-    # don't) would otherwise lose it here -- keep the old one unless a new
-    # one was actually issued.
-    if not result.get("refresh_token"):
-        result["refresh_token"] = token["refresh_token"]
-    complete_authorization(con, org_id, connection_id, oauth_row["authorized_by"] or "system (refresh)", result)
-    return {"ok": True, "access_token": result["access_token"], "token_type": result["token_type"]}
+    with refresh_lock(con, f"conn-oauth:{connection_id}"):
+        # Re-read under the lock: a concurrent call may have just refreshed.
+        oauth_row = get_oauth_row(con, connection_id)
+        if not oauth_row or not oauth_row["token_enc"] or oauth_row["status"] == "reauth_required":
+            return {"ok": False, "error": "OAuth access was revoked or expired -- an admin needs to reconnect this connection"}
+        token = crypto_vault.decrypt_secret(con, org_id, oauth_row["token_enc"])
+        expires_at = token.get("expires_at")
+        if expires_at is None or expires_at > time.time() + _REFRESH_SKEW_S:
+            return {"ok": True, "access_token": token["access_token"], "token_type": token.get("token_type") or "Bearer"}
+        try:
+            client_secret = _client_secret_for(con, org_id, oauth_row)
+        except crypto_vault.VaultError as e:
+            return {"ok": False, "error": str(e)}
+        if oauth_row["client_mode"] == "own_client":
+            client_id = oauth_row["client_id"]
+        else:
+            creds = _kryex_identity_creds(con, oauth_row["provider"])
+            if not creds:
+                return {"ok": False, "error": "Kryex's app registration for this provider is missing"}
+            client_id = creds[0]
+        result = refresh_token(oauth_row["provider"], client_id, client_secret, token["refresh_token"])
+        if not result["ok"]:
+            mark_error(con, connection_id, result["error"])
+            con.run("update kryex.connection_oauth set status = 'reauth_required' where connection_id = cast(:c as uuid)", c=connection_id)
+            return {"ok": False, "error": f"token refresh failed: {result['error']}"}
+        # A provider that doesn't rotate refresh_token on every refresh (most
+        # don't) would otherwise lose it here -- keep the old one unless a new
+        # one was actually issued.
+        if not result.get("refresh_token"):
+            result["refresh_token"] = token["refresh_token"]
+        complete_authorization(con, org_id, connection_id, oauth_row["authorized_by"] or "system (refresh)", result)
+        return {"ok": True, "access_token": result["access_token"], "token_type": result["token_type"]}
 
 
 # ── Public callback (hit by the PROVIDER's redirect, never by Kryex's own

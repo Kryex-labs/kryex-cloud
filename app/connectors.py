@@ -252,17 +252,33 @@ def _fresh_access_token(con, cat: dict, tok: dict) -> dict:
     if not secret.get("refresh_token"):
         _mark_reauth(con, tok["id"], "access token expired and the provider issued no refresh token")
         return {"ok": False, "error": "reconnect required"}
-    creds = oauth_broker._kryex_identity_creds(con, cat["provider"])
-    if not creds:
-        return {"ok": False, "error": "Kryex's app registration for this provider is missing"}
-    res = oauth_broker.refresh_token(cat["provider"], creds[0], creds[1], secret["refresh_token"])
-    if not res["ok"]:
-        _mark_reauth(con, tok["id"], res["error"])
-        return {"ok": False, "error": "reconnect required"}
-    if not res.get("refresh_token"):
-        res["refresh_token"] = secret["refresh_token"]
-    _store_token(con, _token_owner(con, tok["id"]), tok["org_id"], cat["id"], res, None)
-    return {"ok": True, "access_token": res["access_token"], "token_type": res.get("token_type") or "Bearer"}
+    with oauth_broker.refresh_lock(con, f"user-token:{tok['id']}"):
+        # Re-read under the lock: a concurrent call may already have rotated
+        # the refresh token (Atlassian rotates on every refresh).
+        row = con.run(f"select {_TOKEN_COLS} from kryex.user_connector_tokens where id = cast(:t as uuid)", t=tok["id"])
+        if not row:
+            return {"ok": False, "error": "reconnect required"}
+        cur = _token_dict(row[0])
+        if cur["status"] != "active":
+            return {"ok": False, "error": "reconnect required"}
+        try:
+            secret = crypto_vault.decrypt_secret(con, cur["org_id"], cur["token_enc"])
+        except crypto_vault.VaultError as e:
+            return {"ok": False, "error": f"stored token unreadable: {e}"}
+        exp = secret.get("expires_at")
+        if exp is None or float(exp) - time.time() > _REFRESH_SKEW_S:
+            return {"ok": True, "access_token": secret["access_token"], "token_type": secret.get("token_type") or "Bearer"}
+        creds = oauth_broker._kryex_identity_creds(con, cat["provider"])
+        if not creds:
+            return {"ok": False, "error": "Kryex's app registration for this provider is missing"}
+        res = oauth_broker.refresh_token(cat["provider"], creds[0], creds[1], secret["refresh_token"])
+        if not res["ok"]:
+            _mark_reauth(con, tok["id"], res["error"])
+            return {"ok": False, "error": "reconnect required"}
+        if not res.get("refresh_token"):
+            res["refresh_token"] = secret["refresh_token"]
+        _store_token(con, _token_owner(con, tok["id"]), cur["org_id"], cat["id"], res, None)
+        return {"ok": True, "access_token": res["access_token"], "token_type": res.get("token_type") or "Bearer"}
 
 
 def _token_owner(con, token_id: str) -> str:
