@@ -1038,7 +1038,11 @@ def platform_upsert_connector(body: PlatformConnectorBody, admin: dict = Depends
         clash = con.run("select id from kryex.connector_catalog where slug = :s", s=slug)
         if clash and str(clash[0][0]) != (body.id or ""):
             raise HTTPException(409, f"a connector with slug '{slug}' already exists")
+        prev = None
         if body.id:
+            p = con.run("select auth_kind, provider, endpoint, oauth_config->>'issuer', oauth_client_id from kryex.connector_catalog "
+                        "where id = cast(:c as uuid)", c=body.id)
+            prev = p[0] if p else None
             row = con.run(
                 """update kryex.connector_catalog
                       set slug=:slug, name=:name, tagline=:tagline, description=:description, provider=:provider,
@@ -1073,6 +1077,21 @@ def platform_upsert_connector(body: PlatformConnectorBody, admin: dict = Depends
             con.run("update kryex.connector_catalog set oauth_client_secret_enc = :b, oauth_client_secret_wrap_key_id = :w "
                     "where id = cast(:c as uuid)", b=blob, w=wrap, c=cid)
         cat = _catalog_dict(con.run(f"select {_CATALOG_COLS} from kryex.connector_catalog where id = cast(:c as uuid)", c=cid)[0])
+        reconnect = 0
+        if prev and (prev[0] != kind or prev[1] != cat["provider"]
+                     or (kind == "mcp" and (prev[3] or "") != ((cat.get("oauth_config") or {}).get("issuer") or "") and prev[3])
+                     or (kind != "provider" and (prev[4] or "") != (cat.get("oauth_client_id") or ""))):
+            # A different sign-in (provider, sign-in server or client) can't
+            # use tokens issued by the old one: everyone signed in through
+            # Kryex's app reconnects. Company-app tokens aren't affected
+            # unless the provider itself changed.
+            rows = con.run("""update kryex.user_connector_tokens
+                                 set status = 'reauth_required', last_error = 'sign-in for this connector changed — reconnect',
+                                     updated_at = now()
+                               where connector_id = cast(:c as uuid) and status = 'active'
+                                 and (auth_ref <> 'org' or :all) returning id""",
+                           c=cid, all=(prev[0] != kind or prev[1] != cat["provider"]))
+            reconnect = len(rows)
         if kind == "custom" and not cat.get("oauth_client_id"):
             sign_in = {"ok": False, "code": "no_client", "message": "Enter the client ID of the app you registered with the provider."}
         if kind == "mcp" and oauth_config:
@@ -1097,9 +1116,10 @@ def platform_upsert_connector(body: PlatformConnectorBody, admin: dict = Depends
             if lt.get("ok"):
                 _merge_tools(con, cat, lt["tools"])
         policy.audit_event(con, "admin", admin.get("email", "platform"), "platform.connector.upserted",
-                           {"connector_id": cid, "slug": slug, "status": body.status, "auth_kind": kind},
+                           {"connector_id": cid, "slug": slug, "status": body.status, "auth_kind": kind,
+                            "reconnect_needed": reconnect},
                            org_id=oauth_broker.PLATFORM_ORG_ID)
-    return {"ok": True, "id": cid, "sign_in": sign_in}
+    return {"ok": True, "id": cid, "sign_in": sign_in, "reconnect_needed": reconnect}
 
 
 class DiscoverBody(BaseModel):
