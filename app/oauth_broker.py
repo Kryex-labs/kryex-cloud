@@ -419,6 +419,20 @@ def ensure_fresh_token(con, org_id: str, connection_id: str) -> dict:
 # the authentication) ───────────────────────────────────────────────────
 def _result_page(title: str, message: str, ok: bool) -> str:
     color = "#34C57F" if ok else "#ff7b72"
+    # On success, auto-close the popup -- the admin console's own polling
+    # already detects "active" and moves on, so this tab has nothing left
+    # to do but get out of the way. Only reliable now that the admin
+    # console stopped passing "noopener" to window.open(): noopener makes
+    # window.open() return null, so this window.close() wouldn't even be
+    # reachable from the opener side, but window.close() on THIS window's
+    # own script never depended on that -- a script can always close a
+    # window it's running in if that window was opened by another script,
+    # which this one always is. A short delay just lets the admin actually
+    # read "Connected" for a moment instead of it vanishing instantly.
+    close_script = (
+        '<script>setTimeout(function(){ try { window.close(); } catch (e) {} }, 1200);</script>'
+        if ok else ""
+    )
     return f"""<!DOCTYPE html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1.0">
 <title>{_html.escape(title)} — Kryex</title>
@@ -431,7 +445,7 @@ p{{color:#9A9AA5;font-size:14px;line-height:1.6;margin:0}}
 .dot{{width:48px;height:48px;border-radius:50%;margin:0 auto 18px;display:flex;align-items:center;justify-content:center;
 background:{color}22;color:{color};font-size:24px}}
 </style></head><body><div class="card"><div class="dot">{"&#10003;" if ok else "&#10005;"}</div>
-<h1>{_html.escape(title)}</h1><p>{_html.escape(message)}</p></div></body></html>"""
+<h1>{_html.escape(title)}</h1><p>{_html.escape(message)}</p></div>{close_script}</body></html>"""
 
 
 @router.get("/connectors/{provider}/callback", response_class=HTMLResponse)
