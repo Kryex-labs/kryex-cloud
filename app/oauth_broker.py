@@ -81,7 +81,22 @@ OAUTH_PROVIDERS = {
         "label": "Atlassian (Jira / Confluence)",
         "authorize_url": "https://auth.atlassian.com/authorize",
         "token_url": "https://auth.atlassian.com/oauth/token",
-        "default_scopes": "read:jira-work write:jira-work offline_access",
+        # Atlassian's MCP lists Jira AND Confluence tools regardless of
+        # scope; each call is then checked against the token. Request every
+        # scope enabled on Kryex's Atlassian app (Jira, Confluence, identity)
+        # so all listed tools work. Any scope added here must also be enabled
+        # in the developer console, or sign-in fails with "invalid scope".
+        "default_scopes": (
+            "read:jira-work write:jira-work read:jira-user manage:jira-project "
+            "manage:jira-webhook manage:jira-data-provider "
+            "read:confluence-content.all read:confluence-content.summary "
+            "write:confluence-content read:confluence-space.summary "
+            "write:confluence-file read:confluence-props write:confluence-props "
+            "search:confluence read:confluence-content.permission "
+            "read:confluence-user read:confluence-groups "
+            "readonly:content.attachment:confluence "
+            "read:me read:account offline_access"
+        ),
         "token_auth_style": "body",
         # audience + prompt=consent are Atlassian-specific requirements for
         # getting a usable access token + a refresh_token back at all.
