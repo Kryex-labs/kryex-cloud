@@ -90,7 +90,7 @@ def _jsonv(v, default):
 
 _CATALOG_COLS = ("id, slug, name, tagline, description, provider, endpoint, transport, scopes, "
                  "category, made_by, made_by_url, docs_url, support_url, privacy_url, status, "
-                 "tools, tools_updated_at, created_by, created_at, updated_at")
+                 "tools, tools_updated_at, created_by, created_at, updated_at, install_url")
 
 
 def _catalog_dict(r) -> dict:
@@ -125,28 +125,93 @@ def _published(con, slug: str) -> dict:
     return _catalog_dict(row[0])
 
 
-def _token_row(con, user_id: str, connector_id: str) -> dict | None:
-    row = con.run(
-        """select id, org_id, token_enc, account_label, status, last_error, connected_at, last_used_at
-             from kryex.user_connector_tokens
-            where user_id = cast(:u as uuid) and connector_id = cast(:c as uuid)""",
-        u=user_id, c=connector_id)
-    if not row:
-        return None
-    r = row[0]
+_TOKEN_COLS = ("id, org_id, token_enc, account_label, status, last_error, connected_at, last_used_at, "
+               "install_state, install_accounts, install_checked_at")
+
+
+def _token_dict(r) -> dict:
     return {"id": str(r[0]), "org_id": str(r[1]), "token_enc": r[2], "account_label": r[3],
             "status": r[4], "last_error": r[5],
             "connected_at": r[6].isoformat() if r[6] else None,
-            "last_used_at": r[7].isoformat() if r[7] else None}
+            "last_used_at": r[7].isoformat() if r[7] else None,
+            "install_state": r[8], "install_accounts": _jsonv(r[9], []),
+            "install_checked_at": r[10]}
 
 
-def _connection_public(tok: dict | None) -> dict:
+def _token_row(con, user_id: str, connector_id: str) -> dict | None:
+    row = con.run(
+        f"""select {_TOKEN_COLS} from kryex.user_connector_tokens
+            where user_id = cast(:u as uuid) and connector_id = cast(:c as uuid)""",
+        u=user_id, c=connector_id)
+    return _token_dict(row[0]) if row else None
+
+
+def _connection_public(tok: dict | None, cat: dict | None = None) -> dict:
+    """status: not_connected | connected | needs_install | reauth_required.
+    needs_install = signed in, but the provider app isn't installed on any
+    account yet, so it can't reach the user's resources (GitHub Apps)."""
     if not tok:
         return {"status": "not_connected"}
-    return {"status": "connected" if tok["status"] == "active" else "reauth_required",
+    install_required = bool(cat and cat.get("install_url"))
+    status = "connected" if tok["status"] == "active" else "reauth_required"
+    if status == "connected" and install_required and tok.get("install_state") == "not_installed":
+        status = "needs_install"
+    return {"status": status,
             "account_label": tok["account_label"], "connected_at": tok["connected_at"],
             "last_used_at": tok["last_used_at"],
+            "install": {"required": install_required, "state": tok.get("install_state") or "unknown",
+                        "accounts": tok.get("install_accounts") or []} if install_required else None,
             "error": tok["last_error"] if tok["status"] != "active" else None}
+
+
+_INSTALL_RECHECK_S = 600
+# Where each provider reports the app's installations visible to the user.
+_INSTALLATIONS_URL = {"github": "https://api.github.com/user/installations?per_page=100"}
+
+
+def _check_install(con, cat: dict, tok: dict, access_token: str) -> str:
+    """Ask the provider where its app is installed for this user and store
+    the answer on the token row. Returns the new install_state. Only GitHub
+    has an install step today; a provider with no install_url is 'n/a'."""
+    if not cat.get("install_url"):
+        state, accounts = "n/a", []
+    elif cat["provider"] in _INSTALLATIONS_URL:
+        try:
+            r = requests.get(_INSTALLATIONS_URL[cat["provider"]],
+                             headers={"Authorization": f"Bearer {access_token}",
+                                      "Accept": "application/vnd.github+json", "User-Agent": "Kryex"}, timeout=10)
+        except Exception:
+            return tok.get("install_state") or "unknown"     # network blip: keep what we knew
+        if r.status_code != 200:
+            return tok.get("install_state") or "unknown"
+        accounts = []
+        for inst in (r.json() or {}).get("installations") or []:
+            acct = inst.get("account") or {}
+            login, kind = acct.get("login") or "", acct.get("type") or "User"
+            manage = (f"https://github.com/organizations/{login}/settings/installations/{inst.get('id')}"
+                      if kind == "Organization" else f"https://github.com/settings/installations/{inst.get('id')}")
+            accounts.append({"id": inst.get("id"), "account": login, "type": kind,
+                             "repository_selection": inst.get("repository_selection") or "",
+                             "manage_url": manage})
+        state = "installed" if accounts else "not_installed"
+    else:
+        return tok.get("install_state") or "unknown"
+    con.run("""update kryex.user_connector_tokens
+                  set install_state = :s, install_accounts = cast(:a as jsonb), install_checked_at = now()
+                where id = cast(:t as uuid)""", s=state, a=json.dumps(accounts), t=tok["id"])
+    tok["install_state"], tok["install_accounts"] = state, accounts
+    return state
+
+
+def _install_link(con, cat: dict, uid: str, org: str) -> str:
+    """The provider's install page, carrying a single-use state so the
+    redirect back after installing lands on THIS user's connection."""
+    state = _STATE_PREFIX + secrets.token_urlsafe(32)
+    con.run("""insert into kryex.connector_oauth_states (state, user_id, org_id, connector_id, code_verifier, purpose)
+               values (:s, cast(:u as uuid), cast(:o as uuid), cast(:c as uuid), '', 'install')""",
+            s=state, u=uid, o=org, c=cat["id"])
+    sep = "&" if "?" in cat["install_url"] else "?"
+    return f"{cat['install_url']}{sep}state={state}"
 
 
 def _store_token(con, user_id: str, org_id: str, connector_id: str, token: dict, account_label: str | None):
@@ -263,7 +328,8 @@ def _user_view(cat: dict, enabled: bool, denied: list, tok: dict | None, platfor
                   for t in cat["tools"]],
         "org_enabled": enabled,
         "available": enabled and platform_ready,
-        "connection": _connection_public(tok),
+        "install_required": bool(cat.get("install_url")),
+        "connection": _connection_public(tok, cat),
     }
 
 
@@ -278,19 +344,21 @@ def list_my_connectors(user: dict = Depends(license_user)):
         pol = {str(r[0]): (bool(r[1]), list(r[2] or [])) for r in con.run(
             """select connector_id, enabled, denied_tools from kryex.org_connector_policy
                 where org_id = cast(:o as uuid)""", o=org)}
-        toks = {str(r[0]): r for r in con.run(
-            """select connector_id, id, org_id, token_enc, account_label, status, last_error, connected_at, last_used_at
-                 from kryex.user_connector_tokens where user_id = cast(:u as uuid)""", u=uid)}
+        toks = {str(r[0]): _token_dict(r[1:]) for r in con.run(
+            f"""select connector_id, {_TOKEN_COLS}
+                  from kryex.user_connector_tokens where user_id = cast(:u as uuid)""", u=uid)}
         ready = {r[0] for r in con.run("select provider from kryex.oauth_platform_apps")}
-    out = []
-    for c in cats:
-        r = toks.get(c["id"])
-        tok = None if not r else {
-            "id": str(r[1]), "org_id": str(r[2]), "token_enc": r[3], "account_label": r[4], "status": r[5],
-            "last_error": r[6], "connected_at": r[7].isoformat() if r[7] else None,
-            "last_used_at": r[8].isoformat() if r[8] else None}
-        enabled, denied = pol.get(c["id"], (True, []))
-        out.append(_user_view(c, enabled, denied, tok, c["provider"] in ready))
+        out = []
+        for c in cats:
+            tok = toks.get(c["id"])
+            # First look after connecting (or after an install-required
+            # connector was added): find out whether the app is installed.
+            if tok and c.get("install_url") and tok["status"] == "active" and tok.get("install_state") == "unknown":
+                fresh = _fresh_access_token(con, c, tok)
+                if fresh["ok"]:
+                    _check_install(con, c, tok, fresh["access_token"])
+            enabled, denied = pol.get(c["id"], (True, []))
+            out.append(_user_view(c, enabled, denied, tok, c["provider"] in ready))
     return {"connectors": out}
 
 
@@ -298,7 +366,32 @@ def list_my_connectors(user: dict = Depends(license_user)):
 def my_connector_status(slug: str, user: dict = Depends(license_user)):
     with db() as con:
         cat = _published(con, slug)
-        return {"slug": slug, "connection": _connection_public(_token_row(con, user["sub"], cat["id"]))}
+        tok = _token_row(con, user["sub"], cat["id"])
+        if tok and cat.get("install_url") and tok["status"] == "active":
+            stale = (tok.get("install_state") != "installed" or not tok.get("install_checked_at")
+                     or (time.time() - tok["install_checked_at"].timestamp()) > _INSTALL_RECHECK_S)
+            if stale:
+                fresh = _fresh_access_token(con, cat, tok)
+                if fresh["ok"]:
+                    _check_install(con, cat, tok, fresh["access_token"])
+        return {"slug": slug, "connection": _connection_public(tok, cat)}
+
+
+@router.post("/v1/connectors/{slug}/install")
+def install_my_connector(slug: str, user: dict = Depends(license_user)):
+    """Link to the provider's install page (GitHub: install the Kryex app on
+    an account and choose repositories), tied to this user's connection."""
+    uid = user["sub"]
+    with db() as con:
+        cat = _published(con, slug)
+        if not cat.get("install_url"):
+            raise HTTPException(400, {"code": "no_install_step", "message": f"{cat['name']} has no install step."})
+        org = _user_org(con, uid)
+        enabled, _ = _org_policy(con, org, cat["id"])
+        if not enabled:
+            raise HTTPException(403, {"code": "connector_disabled", "message": f"Your organization has turned off {cat['name']}."})
+        url = _install_link(con, cat, uid, org)
+    return {"ok": True, "install_url": url}
 
 
 @router.post("/v1/connectors/{slug}/connect")
@@ -384,6 +477,16 @@ def call_my_connector(slug: str, body: ConnectorCallBody, user: dict = Depends(l
         if not fresh["ok"]:
             return _deny("reauth_required", f"Your {cat['name']} connection needs to be reconnected (Settings → Connectors → Reconnect).")
 
+        stale_install = (tok.get("install_state") != "installed" or not tok.get("install_checked_at")
+                         or (time.time() - tok["install_checked_at"].timestamp()) > _INSTALL_RECHECK_S)
+        if cat.get("install_url") and stale_install:
+            # Not confirmed, or confirmed a while ago (it can be installed or
+            # removed straight on the provider's site): ask the provider.
+            if _check_install(con, cat, tok, fresh["access_token"]) == "not_installed":
+                return _deny("install_required",
+                             f"{cat['name']} is signed in but the Kryex app isn't installed on any {cat['name']} account yet — "
+                             f"finish setup in Settings → Connectors → {cat['name']} (Install on {cat['name']}).")
+
         known = {t["name"]: t for t in cat["tools"]}
         if body.tool not in known:
             # The server may have added tools since the cache was filled --
@@ -410,6 +513,14 @@ def call_my_connector(slug: str, body: ConnectorCallBody, user: dict = Depends(l
             _mark_reauth(con, tok["id"], str(out.get("error"))[:300])
             return _deny("reauth_required", f"{cat['name']} rejected your saved sign-in — reconnect it in Settings → Connectors.", op_class)
 
+        # GitHub's answer when the app isn't installed where this call points:
+        # re-check right away so the user is told "finish setup", not a 403.
+        if cat.get("install_url") and "not accessible by integration" in json.dumps(out).lower():
+            if _check_install(con, cat, tok, fresh["access_token"]) == "not_installed":
+                return _deny("install_required",
+                             f"The Kryex app isn't installed on your {cat['name']} account anymore — "
+                             f"reinstall it in Settings → Connectors → {cat['name']}.", op_class)
+
         result = {"ok": out["ok"]}
         if out["ok"]:
             content = out.get("content") or []
@@ -430,30 +541,38 @@ def call_my_connector(slug: str, body: ConnectorCallBody, user: dict = Depends(l
 
 
 # ── OAuth callback (dispatched from oauth_broker's shared route) ──────────
-def handle_callback(provider: str, code: str, state: str) -> tuple[str, str, bool, int]:
-    """(title, message, ok, http_status). Called by
-    oauth_broker.oauth_connection_callback for "pc_" states."""
+def handle_callback(provider: str, code: str, state: str) -> tuple:
+    """(title, message, ok, http_status, cta) -- cta is None or
+    {"label", "url", "auto"}. Called by oauth_broker's shared callback for
+    "pc_" states. Two purposes: 'connect' (authorize with PKCE) and
+    'install' (the provider's install page redirected back with a code)."""
     with db() as con:
         row = con.run(
             """delete from kryex.connector_oauth_states
                 where state = :s and created_at > now() - make_interval(mins => :m)
-            returning user_id, org_id, connector_id, code_verifier""",
+            returning user_id, org_id, connector_id, code_verifier, purpose""",
             s=state, m=_STATE_TTL_MIN)
         if not row:
-            return ("Link expired", "This sign-in link expired or was already used. Go back to Kryex Code and click Connect again.", False, 400)
-        uid, org, cid, verifier = str(row[0][0]), str(row[0][1]), str(row[0][2]), row[0][3]
+            return ("Link expired", "This sign-in link expired or was already used. Go back to Kryex Code and click Connect again.", False, 400, None)
+        uid, org, cid, verifier, purpose = str(row[0][0]), str(row[0][1]), str(row[0][2]), row[0][3], row[0][4]
         crow = con.run(f"select {_CATALOG_COLS} from kryex.connector_catalog where id = cast(:c as uuid)", c=cid)
         if not crow:
-            return ("Connector removed", "This connector is no longer available.", False, 404)
+            return ("Connector removed", "This connector is no longer available.", False, 404, None)
         cat = _catalog_dict(crow[0])
         if cat["provider"] != provider:
-            return ("Wrong provider", "This sign-in came back from a different provider than expected.", False, 400)
+            return ("Wrong provider", "This sign-in came back from a different provider than expected.", False, 400, None)
         creds = oauth_broker._kryex_identity_creds(con, provider)
         if not creds:
-            return ("Setup error", "Kryex's app registration for this provider is not configured.", False, 500)
-        token = oauth_broker.exchange_code(provider, creds[0], creds[1], code, verifier)
+            return ("Setup error", "Kryex's app registration for this provider is not configured.", False, 500, None)
+        if purpose == "install":
+            # The provider's install page doesn't use our PKCE challenge.
+            token = oauth_broker._token_request(provider, creds[0], creds[1], {
+                "grant_type": "authorization_code", "code": code,
+                "redirect_uri": oauth_broker.redirect_uri_for(provider)})
+        else:
+            token = oauth_broker.exchange_code(provider, creds[0], creds[1], code, verifier)
         if not token["ok"]:
-            return ("Couldn't finish connecting", token["error"], False, 502)
+            return ("Couldn't finish connecting", token["error"], False, 502, None)
         label = _account_label(provider, token["access_token"])
         _store_token(con, uid, org, cid, token, label)
         # Best effort: refresh the catalog's tool list with this real sign-in
@@ -461,11 +580,25 @@ def handle_callback(provider: str, code: str, state: str) -> tuple[str, str, boo
         lst = _list_server_tools(cat, token["access_token"], token.get("token_type") or "Bearer")
         if lst["ok"]:
             _merge_tools(con, cat, lst["tools"])
+        install_state = "n/a"
+        tok = _token_row(con, uid, cid)
+        if tok and cat.get("install_url"):
+            install_state = _check_install(con, cat, tok, token["access_token"])
         email = (con.run("select email from kryex.profiles where user_id = cast(:u as uuid)", u=uid) or [[uid]])[0][0]
         policy.audit_event(con, "user", email, "connector.connected",
-                           {"connector": cat["slug"], "user_id": uid, "account_label": label}, org_id=org)
+                           {"connector": cat["slug"], "user_id": uid, "account_label": label,
+                            "purpose": purpose, "install_state": install_state}, org_id=org)
+        if install_state == "not_installed":
+            # Signed in, but the app can't reach any repositories yet --
+            # carry the user straight on to the install page.
+            link = _install_link(con, cat, uid, org)
+            return ("One more step",
+                    f"You're signed in to {cat['name']}{' as ' + label if label else ''}. Now install Kryex Code on your "
+                    f"{cat['name']} account and choose which repositories it can work with.",
+                    True, 200, {"label": f"Install on {cat['name']}", "url": link, "auto": True})
     who = f" as {label}" if label else ""
-    return ("Connected", f"{cat['name']} is connected{who}. You can close this tab and return to Kryex Code.", True, 200)
+    done = "installed and connected" if install_state == "installed" else "connected"
+    return ("All set", f"{cat['name']} is {done}{who}. You can close this tab and return to Kryex Code.", True, 200, None)
 
 
 # ── org admins: /admin/connectors ─────────────────────────────────────────
@@ -544,6 +677,7 @@ class PlatformConnectorBody(BaseModel):
     docs_url: str = ""
     support_url: str = ""
     privacy_url: str = ""
+    install_url: str = ""          # provider app install page; blank = no install step
     status: str = "draft"
 
 
@@ -566,13 +700,13 @@ def platform_upsert_connector(body: PlatformConnectorBody, admin: dict = Depends
     err = mcp_client.check_endpoint(body.endpoint, False)
     if err:
         raise HTTPException(400, err["error"])
-    for f in ("made_by_url", "docs_url", "support_url", "privacy_url"):
+    for f in ("made_by_url", "docs_url", "support_url", "privacy_url", "install_url"):
         _check_url(getattr(body, f).strip(), f)
     vals = dict(slug=slug, name=body.name.strip(), tagline=body.tagline.strip(), description=body.description.strip(),
                 provider=body.provider, endpoint=body.endpoint.strip(), scopes=body.scopes.strip(),
                 category=body.category.strip(), made_by=body.made_by.strip(), made_by_url=body.made_by_url.strip(),
                 docs_url=body.docs_url.strip(), support_url=body.support_url.strip(),
-                privacy_url=body.privacy_url.strip(), status=body.status)
+                privacy_url=body.privacy_url.strip(), install_url=body.install_url.strip(), status=body.status)
     with db() as con:
         clash = con.run("select id from kryex.connector_catalog where slug = :s", s=slug)
         if clash and str(clash[0][0]) != (body.id or ""):
@@ -583,7 +717,7 @@ def platform_upsert_connector(body: PlatformConnectorBody, admin: dict = Depends
                       set slug=:slug, name=:name, tagline=:tagline, description=:description, provider=:provider,
                           endpoint=:endpoint, scopes=:scopes, category=:category, made_by=:made_by,
                           made_by_url=:made_by_url, docs_url=:docs_url, support_url=:support_url,
-                          privacy_url=:privacy_url, status=:status, updated_at=now()
+                          privacy_url=:privacy_url, install_url=:install_url, status=:status, updated_at=now()
                     where id = cast(:id as uuid) returning id""", id=body.id, **vals)
             if not row:
                 raise HTTPException(404, "connector not found")
@@ -591,9 +725,9 @@ def platform_upsert_connector(body: PlatformConnectorBody, admin: dict = Depends
             row = con.run(
                 """insert into kryex.connector_catalog
                        (slug, name, tagline, description, provider, endpoint, scopes, category, made_by,
-                        made_by_url, docs_url, support_url, privacy_url, status, created_by)
+                        made_by_url, docs_url, support_url, privacy_url, install_url, status, created_by)
                    values (:slug, :name, :tagline, :description, :provider, :endpoint, :scopes, :category,
-                           :made_by, :made_by_url, :docs_url, :support_url, :privacy_url, :status, :by)
+                           :made_by, :made_by_url, :docs_url, :support_url, :privacy_url, :install_url, :status, :by)
                    returning id""", by=admin.get("email", "platform"), **vals)
         cid = str(row[0][0])
         cat = _catalog_dict(con.run(f"select {_CATALOG_COLS} from kryex.connector_catalog where id = cast(:c as uuid)", c=cid)[0])

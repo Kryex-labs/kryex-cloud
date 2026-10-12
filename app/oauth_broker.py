@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import os
 import secrets
 import time
@@ -425,7 +426,7 @@ def ensure_fresh_token(con, org_id: str, connection_id: str) -> dict:
 # ── Public callback (hit by the PROVIDER's redirect, never by Kryex's own
 # admin console directly -- no admin_auth here, the single-use `state` IS
 # the authentication) ───────────────────────────────────────────────────
-def _result_page(title: str, message: str, ok: bool, desktop: bool = False) -> str:
+def _result_page(title: str, message: str, ok: bool, desktop: bool = False, cta: dict | None = None) -> str:
     color = "#34C57F" if ok else "#ff7b72"
     # On success, auto-close the popup -- the admin console's own polling
     # already detects "active" and moves on, so this tab has nothing left
@@ -449,6 +450,14 @@ def _result_page(title: str, message: str, ok: bool, desktop: bool = False) -> s
     back_link = (
         '<a class="back" href="kryex://connectors">Return to Kryex Code</a>' if desktop else ""
     )
+    # A next step (e.g. "Install on GitHub") replaces the return link and,
+    # when auto, continues by itself after a moment.
+    if cta and cta.get("url"):
+        url = _html.escape(cta["url"], quote=True)
+        back_link = f'<a class="back" href="{url}">{_html.escape(cta.get("label") or "Continue")}</a>'
+        if cta.get("auto"):
+            back_link += ('<p class="hint">Taking you there in a moment…</p>'
+                          f'<script>setTimeout(function(){{location.href={json.dumps(cta["url"])};}}, 2500);</script>')
     return f"""<!DOCTYPE html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1.0">
 <title>{_html.escape(title)} — Kryex</title>
@@ -459,6 +468,7 @@ display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0
 h1{{font-size:20px;margin:0 0 10px}}
 p{{color:#9A9AA5;font-size:14px;line-height:1.6;margin:0}}
 .back{{display:inline-block;margin-top:22px;padding:9px 18px;border-radius:8px;background:#F5F5F7;color:#07070A;text-decoration:none;font-weight:600;font-size:14px}}
+.hint{{margin-top:12px;font-size:12.5px;color:#6E6E78}}
 .dot{{width:48px;height:48px;border-radius:50%;margin:0 auto 18px;display:flex;align-items:center;justify-content:center;
 background:{color}22;color:{color};font-size:24px}}
 </style></head><body><div class="card"><div class="dot">{"&#10003;" if ok else "&#10005;"}</div>
@@ -467,11 +477,19 @@ background:{color}22;color:{color};font-size:24px}}
 
 @router.get("/connectors/{provider}/callback", response_class=HTMLResponse)
 def oauth_connection_callback(provider: str, code: str = Query(default=""), state: str = Query(default=""),
-                               error: str = Query(default=""), error_description: str = Query(default="")):
+                               error: str = Query(default=""), error_description: str = Query(default=""),
+                               installation_id: str = Query(default=""), setup_action: str = Query(default="")):
     if provider not in OAUTH_PROVIDERS:
         return HTMLResponse(_result_page("Unknown provider", f"'{provider}' isn't a provider Kryex knows about.", False), status_code=400)
     if error:
         return HTMLResponse(_result_page("Connection declined", error_description or error, False))
+    if not state and (installation_id or setup_action):
+        # The app was installed (or its repositories changed) straight from
+        # the provider's own site, not from a Kryex flow -- nothing to
+        # exchange here; Kryex Code picks the install up on its next check.
+        return HTMLResponse(_result_page(
+            "Installed", "Kryex Code is installed on GitHub. Go back to Kryex Code — it updates by itself.",
+            True, desktop=True))
     if not code or not state:
         return HTMLResponse(_result_page("Missing information", "The provider didn't send back an authorization code.", False), status_code=400)
 
@@ -481,8 +499,8 @@ def oauth_connection_callback(provider: str, code: str = Query(default=""), stat
     # per connection, below) is unchanged.
     if state.startswith("pc_"):
         from . import connectors as _connectors
-        title, message, ok, status_code = _connectors.handle_callback(provider, code, state)
-        return HTMLResponse(_result_page(title, message, ok, desktop=True), status_code=status_code)
+        title, message, ok, status_code, cta = _connectors.handle_callback(provider, code, state)
+        return HTMLResponse(_result_page(title, message, ok, desktop=True, cta=cta), status_code=status_code)
 
     with db() as con:
         consumed = consume_state(con, state)
