@@ -14,6 +14,7 @@ lands — that's why tool rows exist even for the builtin type.
 """
 import hashlib
 import json
+from concurrent.futures import ThreadPoolExecutor
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
@@ -577,7 +578,24 @@ def _run_discovery(con, org_id: str, connection_id: str, skip_classify_for: set 
         return {"ok": False, "error": lt["error"]}
 
     classifier_cfg = _get_classifier_cfg(con, org_id, connection_id)
-    tools_found, tools_changed = 0, 0
+
+    # Phase 1 (cheap, sequential): figure out which tools are new or
+    # actually changed -- this is just local hash comparisons against
+    # already-fetched rows, no network calls, so there's no reason to
+    # parallelize it.
+    # ONE query for every already-stored tool's hash, not one query per
+    # discovered tool -- a real, measured bottleneck: each individual DB
+    # round-trip from kryex-cloud to Postgres costs real latency, and a
+    # per-tool query compounds that N times for an N-tool connection (46
+    # real GitHub tools = 46 round-trips here alone, before even touching
+    # classification). A single query fetching the whole connection's
+    # existing hashes, then comparing in memory, turns that into exactly 1.
+    existing_hashes = dict(con.run(
+        "select tool_name, schema_hash from kryex.connection_tools where connection_id = cast(:c as uuid)",
+        c=connection_id))
+
+    tools_found = 0
+    pending = []   # tools that need a real classification + a DB write
     for tool in lt["tools"]:
         name = tool.get("name") or ""
         if not name:
@@ -587,31 +605,50 @@ def _run_discovery(con, org_id: str, connection_id: str, skip_classify_for: set 
         new_hash = _schema_hash(schema)
         tools_found += 1
 
-        existing = con.run(
-            """select schema_hash from kryex.connection_tools
-               where connection_id = cast(:c as uuid) and tool_name = :n""",
-            c=connection_id, n=name)
-        if not existing or existing[0][0] != new_hash:
-            # New tool, OR an existing tool whose schema actually changed —
-            # both cases normally need a fresh classification (a changed
-            # schema can mean a changed, more/less dangerous tool). The ONE
-            # exception: the registration wizard already ran a real LLM
-            # classification on this exact tool moments ago (dry-run-
-            # classify) and the admin already reviewed/finalized its tier —
-            # a second real network+LLM round-trip here would just be
-            # thrown away the instant tool_tiers applies its override below,
-            # while adding real wall-clock latency to the single request the
-            # browser is waiting on (this was timing out against slower
-            # real-world servers). skip_classify_for carries exactly those
-            # tool names through from create_mcp_connection.
-            if skip_classify_for and name in skip_classify_for:
-                suggestion = {"suggested_op_class": tool_classifier.tool_floor(
-                    {"name": name, "description": descr}),
-                    "reason": "tier finalized via registration wizard"}
-            else:
-                suggestion = tool_classifier.classify_tool(
-                    classifier_cfg, {"name": name, "description": descr, "schema": schema})
-        if not existing:
+        if name not in existing_hashes or existing_hashes[name] != new_hash:
+            pending.append({"name": name, "descr": descr, "schema": schema,
+                             "hash": new_hash, "is_insert": name not in existing_hashes})
+        # else: unchanged hash -> leave status/op_class/suggestion exactly as before
+
+    # Phase 2 (the slow part, now run CONCURRENTLY): a real bug hit live —
+    # classify_tool makes a real, blocking LLM API call per tool (up to a
+    # 25s timeout each), and with a real GitHub-scale connection (46+
+    # tools) running these one at a time serially took the better part of
+    # a minute, reading as frozen even with a "still working" note. The
+    # classifier model is stateless/read-only per call (no shared mutable
+    # state between tools), so a small thread pool is safe here — this is
+    # the one piece of _run_discovery that's actually bound by an external
+    # network round-trip rather than the local DB, so it's the only piece
+    # worth parallelizing. Capped so one connection's discovery can't
+    # exhaust every worker thread if several discoveries land at once.
+    def _classify_one(item):
+        if skip_classify_for and item["name"] in skip_classify_for:
+            # The registration wizard already ran a real LLM classification
+            # on this exact tool moments ago and the admin already
+            # reviewed/finalized its tier -- a second real network+LLM
+            # round-trip here would just be thrown away the instant
+            # tool_tiers applies its override below.
+            return item["name"], {"suggested_op_class": tool_classifier.tool_floor(
+                {"name": item["name"], "description": item["descr"]}),
+                "reason": "tier finalized via registration wizard"}
+        return item["name"], tool_classifier.classify_tool(
+            classifier_cfg, {"name": item["name"], "description": item["descr"], "schema": item["schema"]})
+
+    suggestions = {}
+    if pending:
+        with ThreadPoolExecutor(max_workers=min(8, len(pending))) as pool:
+            for name, suggestion in pool.map(_classify_one, pending):
+                suggestions[name] = suggestion
+
+    # Phase 3 (fast, sequential again): the actual writes. Done back on
+    # the main thread/connection -- pg8000 connections aren't safe to
+    # share across concurrent queries, so only the classification calls
+    # above ran in parallel, never the DB access itself.
+    tools_changed = 0
+    for item in pending:
+        name, descr, schema, new_hash = item["name"], item["descr"], item["schema"], item["hash"]
+        suggestion = suggestions[name]
+        if item["is_insert"]:
             con.run(
                 """insert into kryex.connection_tools
                        (connection_id, tool_name, description, schema_json,
@@ -620,8 +657,7 @@ def _run_discovery(con, org_id: str, connection_id: str, skip_classify_for: set 
                            'unknown', 'quarantined', :h, :sug, :reason)""",
                 c=connection_id, n=name, d=descr, s=json.dumps(schema), h=new_hash,
                 sug=suggestion["suggested_op_class"], reason=suggestion["reason"])
-            tools_changed += 1
-        elif existing[0][0] != new_hash:
+        else:
             con.run(
                 """update kryex.connection_tools
                        set description = :d, schema_json = cast(:s as jsonb),
@@ -630,8 +666,7 @@ def _run_discovery(con, org_id: str, connection_id: str, skip_classify_for: set 
                    where connection_id = cast(:c as uuid) and tool_name = :n""",
                 c=connection_id, n=name, d=descr, s=json.dumps(schema), h=new_hash,
                 sug=suggestion["suggested_op_class"], reason=suggestion["reason"])
-            tools_changed += 1
-        # else: unchanged hash -> leave status/op_class/suggestion exactly as before
+        tools_changed += 1
 
     con.run(
         """update kryex.connections
@@ -714,10 +749,17 @@ def dry_run_classify_mcp_tools(body: McpDryRunClassifyBody, admin: dict = Depend
     with db() as con:
         oid = _caller_org(con, admin)
         cfg = _resolve_classifier_cfg(con, oid, body.model_key)
-        suggestions = [
-            {"name": t.get("name", ""), **tool_classifier.classify_tool(cfg, t)}
-            for t in body.tools
-        ]
+    # Classified concurrently, outside the `with db()` block (nothing here
+    # touches the DB) -- classify_tool is a blocking LLM API call per tool,
+    # and running them one at a time made this step take the better part
+    # of a minute for a real, many-tool server. Safe to parallelize: each
+    # call is independent and read-only.
+    if body.tools:
+        with ThreadPoolExecutor(max_workers=min(8, len(body.tools))) as pool:
+            results = list(pool.map(lambda t: tool_classifier.classify_tool(cfg, t), body.tools))
+        suggestions = [{"name": t.get("name", ""), **r} for t, r in zip(body.tools, results)]
+    else:
+        suggestions = []
     return {"ok": True, "classifier_used": bool(cfg), "suggestions": suggestions}
 
 
@@ -1044,16 +1086,30 @@ def reclassify_mcp_connection_tools(connection_id: str, body: McpToolsReclassify
                where connection_id = cast(:c as uuid) and status = 'quarantined'
                order by tool_name""",
             c=connection_id)
+        items = [{"id": tid, "name": name, "descr": descr,
+                  "schema": (s if isinstance(s, dict) else (json.loads(s) if s else {}))}
+                 for tid, name, descr, s in rows]
+
+        # Classify concurrently -- same real bug, same fix as _run_discovery:
+        # classify_tool is a blocking LLM API call per tool (up to 25s each),
+        # and the admin console's "Re-classify" button on a real GitHub-scale
+        # connection was taking the better part of a minute running these
+        # one at a time. A small thread pool is safe here since each call is
+        # independent and read-only (no shared mutable state between tools).
+        def _classify_one(item):
+            return item, tool_classifier.classify_tool(
+                cfg, {"name": item["name"], "description": item["descr"], "schema": item["schema"]})
+
         suggestions = []
-        for tid, name, descr, schema_raw in rows:
-            schema = schema_raw if isinstance(schema_raw, dict) else (json.loads(schema_raw) if schema_raw else {})
-            suggestion = tool_classifier.classify_tool(cfg, {"name": name, "description": descr, "schema": schema})
-            con.run(
-                """update kryex.connection_tools
-                       set suggested_op_class = :sug, classifier_reason = :reason, updated_at = now()
-                   where id = :t""",
-                sug=suggestion["suggested_op_class"], reason=suggestion["reason"], t=tid)
-            suggestions.append({"name": name, **suggestion})
+        if items:
+            with ThreadPoolExecutor(max_workers=min(8, len(items))) as pool:
+                for item, suggestion in pool.map(_classify_one, items):
+                    con.run(
+                        """update kryex.connection_tools
+                               set suggested_op_class = :sug, classifier_reason = :reason, updated_at = now()
+                           where id = :t""",
+                        sug=suggestion["suggested_op_class"], reason=suggestion["reason"], t=item["id"])
+                    suggestions.append({"name": item["name"], **suggestion})
         policy.audit_event(con, "admin", get_current_admin_email(admin), "mcp_connection.reclassified",
                            {"connection_id": connection_id, "model_key": body.model_key, "tool_count": len(suggestions)})
     return {"ok": True, "classifier_used": bool(cfg), "suggestions": suggestions}
