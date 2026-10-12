@@ -47,6 +47,28 @@ _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,39}$")
 _OP_CLASSES = ("read", "write", "admin")
 _AUTH_REJECTED = re.compile(r"HTTP 401|\bunauthori[sz]ed\b|invalid[_ ]token|bad credentials|token (?:has )?expired", re.I)
 
+# Per-provider authorize params for the personal flow. GitHub otherwise
+# skips straight through for a user who already authorized the app (no
+# chance to pick a different account); select_account always shows the
+# account picker.
+_AUTHORIZE_EXTRA = {"github": {"prompt": "select_account"}}
+
+
+def _revoke_at_provider(provider: str, client_id: str, client_secret: str, access_token: str) -> bool:
+    """Best effort: withdraw the user's authorization at the provider on
+    Disconnect, so the next Connect shows the provider's approval screen
+    again instead of silently re-using the old consent."""
+    if provider != "github":
+        return False
+    try:
+        r = requests.delete(f"https://api.github.com/applications/{client_id}/grant",
+                            auth=(client_id, client_secret), json={"access_token": access_token},
+                            headers={"Accept": "application/vnd.github+json", "User-Agent": "Kryex"}, timeout=10)
+        return r.status_code in (204, 404)
+    except Exception:
+        return False
+
+
 # Who-am-I endpoints for the "Connected as …" label. Best effort: a provider
 # missing here (or a failing lookup) just shows no label.
 _ACCOUNT_LABEL = {
@@ -299,7 +321,8 @@ def connect_my_connector(slug: str, user: dict = Depends(license_user)):
                 s=state, u=uid, o=org, c=cat["id"], v=verifier)
         policy.audit_event(con, "user", user.get("email") or uid, "connector.connect_started",
                            {"connector": slug, "user_id": uid}, org_id=org)
-    url = oauth_broker.build_authorize_url(cat["provider"], creds[0], state, challenge, cat["scopes"])
+    url = oauth_broker.build_authorize_url(cat["provider"], creds[0], state, challenge, cat["scopes"],
+                                           extra=_AUTHORIZE_EXTRA.get(cat["provider"]))
     return {"ok": True, "authorize_url": url}
 
 
@@ -308,13 +331,22 @@ def disconnect_my_connector(slug: str, user: dict = Depends(license_user)):
     uid = user["sub"]
     with db() as con:
         cat = _published(con, slug)
+        revoked = False
+        tok = _token_row(con, uid, cat["id"])
+        creds = oauth_broker._kryex_identity_creds(con, cat["provider"]) if tok else None
+        if tok and creds:
+            try:
+                secret = crypto_vault.decrypt_secret(con, tok["org_id"], tok["token_enc"])
+                revoked = _revoke_at_provider(cat["provider"], creds[0], creds[1], secret["access_token"])
+            except crypto_vault.VaultError:
+                pass
         rows = con.run("""delete from kryex.user_connector_tokens
                           where user_id = cast(:u as uuid) and connector_id = cast(:c as uuid) returning id""",
                        u=uid, c=cat["id"])
         if rows:
             policy.audit_event(con, "user", user.get("email") or uid, "connector.disconnected",
-                               {"connector": slug, "user_id": uid}, org_id=_user_org(con, uid))
-    return {"ok": True, "removed": bool(rows)}
+                               {"connector": slug, "user_id": uid, "revoked_at_provider": revoked}, org_id=_user_org(con, uid))
+    return {"ok": True, "removed": bool(rows), "revoked_at_provider": revoked}
 
 
 class ConnectorCallBody(BaseModel):
@@ -564,6 +596,15 @@ def platform_upsert_connector(body: PlatformConnectorBody, admin: dict = Depends
                            :made_by, :made_by_url, :docs_url, :support_url, :privacy_url, :status, :by)
                    returning id""", by=admin.get("email", "platform"), **vals)
         cid = str(row[0][0])
+        cat = _catalog_dict(con.run(f"select {_CATALOG_COLS} from kryex.connector_catalog where id = cast(:c as uuid)", c=cid)[0])
+        if not cat["tools"]:
+            # Public MCP servers list tools without sign-in -- fill the
+            # catalog right away. Servers that need sign-in (GitHub) get
+            # their list on the first real connect or "Refresh tools".
+            init = mcp_client.initialize(cat["endpoint"], {})
+            lt = mcp_client.list_tools(cat["endpoint"], {}, init.get("session_id")) if init["ok"] else init
+            if lt.get("ok"):
+                _merge_tools(con, cat, lt["tools"])
         policy.audit_event(con, "admin", admin.get("email", "platform"), "platform.connector.upserted",
                            {"connector_id": cid, "slug": slug, "status": body.status}, org_id=oauth_broker.PLATFORM_ORG_ID)
     return {"ok": True, "id": cid}

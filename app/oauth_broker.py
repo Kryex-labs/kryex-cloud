@@ -231,7 +231,10 @@ def consume_state(con, state: str) -> dict | None:
 
 
 # ── Authorize URL ─────────────────────────────────────────────────────────
-def build_authorize_url(provider: str, client_id: str, state: str, code_challenge: str, scopes: str) -> str:
+def build_authorize_url(provider: str, client_id: str, state: str, code_challenge: str, scopes: str,
+                        extra: dict | None = None) -> str:
+    """`extra` adds provider params for one flow only (personal connectors
+    pass GitHub's prompt=select_account); Model A callers pass nothing."""
     cfg = OAUTH_PROVIDERS[provider]
     params = {
         "client_id": client_id,
@@ -242,6 +245,7 @@ def build_authorize_url(provider: str, client_id: str, state: str, code_challeng
         "code_challenge_method": "S256",
         "scope": scopes or cfg["default_scopes"],
         **cfg["extra_authorize_params"],
+        **(extra or {}),
     }
     from urllib.parse import urlencode
     return f"{cfg['authorize_url']}?{urlencode(params)}"
