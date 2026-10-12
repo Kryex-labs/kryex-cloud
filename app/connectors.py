@@ -90,7 +90,7 @@ def _jsonv(v, default):
 
 _CATALOG_COLS = ("id, slug, name, tagline, description, provider, endpoint, transport, scopes, "
                  "category, made_by, made_by_url, docs_url, support_url, privacy_url, status, "
-                 "tools, tools_updated_at, created_by, created_at, updated_at, install_url")
+                 "tools, tools_updated_at, created_by, created_at, updated_at, install_url, logo")
 
 
 def _catalog_dict(r) -> dict:
@@ -329,6 +329,7 @@ def _user_view(cat: dict, enabled: bool, denied: list, tok: dict | None, platfor
         "org_enabled": enabled,
         "available": enabled and platform_ready,
         "install_required": bool(cat.get("install_url")),
+        "logo": cat.get("logo") or "",
         "connection": _connection_public(tok, cat),
     }
 
@@ -615,7 +616,8 @@ def admin_list_connectors(admin: dict = Depends(admin_auth)):
                 where org_id = cast(:o as uuid) group by connector_id""", o=oid)}
     return {"connectors": [{
         "id": c["id"], "slug": c["slug"], "name": c["name"], "tagline": c["tagline"], "provider": c["provider"],
-        "endpoint": c["endpoint"], "made_by": c["made_by"],
+        "endpoint": c["endpoint"], "made_by": c["made_by"], "logo": c.get("logo") or "",
+        "description": c["description"], "category": c["category"],
         "tools": [{"name": t["name"], "description": t.get("description", ""), "op_class": t.get("op_class", "admin")} for t in c["tools"]],
         "enabled": pol.get(c["id"], (True, []))[0], "denied_tools": pol.get(c["id"], (True, []))[1],
         "connected_users": users.get(c["id"], 0),
@@ -677,8 +679,30 @@ class PlatformConnectorBody(BaseModel):
     docs_url: str = ""
     support_url: str = ""
     privacy_url: str = ""
+    logo: str | None = None        # data:image/...;base64 URL; "" = remove; omitted = keep current
     install_url: str | None = None  # provider app install page; "" = no install step; omitted = keep current
     status: str = "draft"
+
+
+_LOGO_MAX = 200_000   # characters of data: URL (~150 KB image)
+_LOGO_PREFIXES = ("data:image/png;base64,", "data:image/jpeg;base64,", "data:image/webp;base64,",
+                  "data:image/svg+xml;base64,")
+
+
+def _check_logo(v: str | None):
+    """Only inline image data URLs of known types, size-capped. Shown only
+    via <img> (never inlined as markup), where SVG scripts cannot run."""
+    if not v:
+        return
+    if not v.startswith(_LOGO_PREFIXES):
+        raise HTTPException(400, "logo must be a PNG, JPEG, WebP or SVG image")
+    if len(v) > _LOGO_MAX:
+        raise HTTPException(400, "logo is too large — keep it under about 150 KB")
+    import base64 as _b64, binascii as _ba
+    try:
+        _b64.b64decode(v.split(",", 1)[1], validate=True)
+    except (_ba.Error, ValueError):
+        raise HTTPException(400, "logo data is not valid base64")
 
 
 def _check_url(u: str, field: str):
@@ -700,6 +724,7 @@ def platform_upsert_connector(body: PlatformConnectorBody, admin: dict = Depends
     err = mcp_client.check_endpoint(body.endpoint, False)
     if err:
         raise HTTPException(400, err["error"])
+    _check_logo(body.logo)
     for f in ("made_by_url", "docs_url", "support_url", "privacy_url", "install_url"):
         _check_url((getattr(body, f) or "").strip(), f)
     vals = dict(slug=slug, name=body.name.strip(), tagline=body.tagline.strip(), description=body.description.strip(),
@@ -707,7 +732,8 @@ def platform_upsert_connector(body: PlatformConnectorBody, admin: dict = Depends
                 category=body.category.strip(), made_by=body.made_by.strip(), made_by_url=body.made_by_url.strip(),
                 docs_url=body.docs_url.strip(), support_url=body.support_url.strip(),
                 privacy_url=body.privacy_url.strip(),
-                install_url=None if body.install_url is None else body.install_url.strip(), status=body.status)
+                install_url=None if body.install_url is None else body.install_url.strip(),
+                logo=body.logo, status=body.status)
     with db() as con:
         clash = con.run("select id from kryex.connector_catalog where slug = :s", s=slug)
         if clash and str(clash[0][0]) != (body.id or ""):
@@ -719,6 +745,7 @@ def platform_upsert_connector(body: PlatformConnectorBody, admin: dict = Depends
                           endpoint=:endpoint, scopes=:scopes, category=:category, made_by=:made_by,
                           made_by_url=:made_by_url, docs_url=:docs_url, support_url=:support_url,
                           privacy_url=:privacy_url, install_url=coalesce(cast(:install_url as text), install_url),
+                          logo=coalesce(cast(:logo as text), logo),
                           status=:status, updated_at=now()
                     where id = cast(:id as uuid) returning id""", id=body.id, **vals)
             if not row:
@@ -727,9 +754,10 @@ def platform_upsert_connector(body: PlatformConnectorBody, admin: dict = Depends
             row = con.run(
                 """insert into kryex.connector_catalog
                        (slug, name, tagline, description, provider, endpoint, scopes, category, made_by,
-                        made_by_url, docs_url, support_url, privacy_url, install_url, status, created_by)
+                        made_by_url, docs_url, support_url, privacy_url, install_url, logo, status, created_by)
                    values (:slug, :name, :tagline, :description, :provider, :endpoint, :scopes, :category,
-                           :made_by, :made_by_url, :docs_url, :support_url, :privacy_url, coalesce(cast(:install_url as text), ''), :status, :by)
+                           :made_by, :made_by_url, :docs_url, :support_url, :privacy_url, coalesce(cast(:install_url as text), ''),
+                           coalesce(cast(:logo as text), ''), :status, :by)
                    returning id""", by=admin.get("email", "platform"), **vals)
         cid = str(row[0][0])
         cat = _catalog_dict(con.run(f"select {_CATALOG_COLS} from kryex.connector_catalog where id = cast(:c as uuid)", c=cid)[0])
