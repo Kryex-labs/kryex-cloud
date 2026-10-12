@@ -156,8 +156,15 @@ def list_providers(con) -> list[dict]:
          # What a customer must paste into their OWN OAuth app's
          # "callback / redirect URL" field for "Use your own OAuth client"
          # to work -- the admin console shows it next to the client ID.
-         "callback_url": redirect_uri_for(key)}
+         "callback_url": redirect_uri_for(key), "kind": "provider"}
         for key, p in OAUTH_PROVIDERS.items()
+    ] + [
+        # Not real providers -- the two sign-in kinds that need no entry in
+        # the registry above (mcp_oauth.py discovers; custom is typed in).
+        {"id": "mcp", "label": "Automatic — the server's own sign-in", "default_scopes": "",
+         "kryex_identity_available": True, "callback_url": redirect_uri_for("mcp"), "kind": "mcp"},
+        {"id": "custom", "label": "Custom OAuth provider", "default_scopes": "",
+         "kryex_identity_available": False, "callback_url": redirect_uri_for("custom"), "kind": "custom"},
     ]
 
 
@@ -247,52 +254,114 @@ def consume_state(con, state: str) -> dict | None:
     return {"connection_id": str(cid), "org_id": str(oid), "admin_email": email, "code_verifier": verifier}
 
 
+# ── Sign-in configs ───────────────────────────────────────────────────────
+# Every flow below runs on a config dict, so a built-in provider, an MCP
+# server's own authorization server (mcp_oauth.py, discovered) and a custom
+# provider typed in by an admin all share ONE implementation:
+#   kind              'provider' | 'mcp' | 'custom'
+#   callback          path segment of the redirect URI (provider key, 'mcp', 'custom')
+#   authorize_url, token_url, revocation_url (optional)
+#   token_auth_style  'body' (client_secret_post) | 'basic' | 'none' (public client)
+#   default_scopes, extra_authorize_params
+#   resource          RFC 8707 resource indicator (MCP servers that publish one)
+# Only 'provider' URLs are hardcoded and trusted; the others come from an
+# admin or from a server's metadata, so their token/revoke calls go through
+# the same SSRF check as MCP calls.
+CALLBACK_KINDS = ("mcp", "custom")
+
+
+def provider_cfg(provider: str) -> dict:
+    p = OAUTH_PROVIDERS[provider]
+    return {"kind": "provider", "callback": provider, "authorize_url": p["authorize_url"],
+            "token_url": p["token_url"], "revocation_url": "", "token_auth_style": p["token_auth_style"],
+            "default_scopes": p["default_scopes"], "extra_authorize_params": dict(p["extra_authorize_params"]),
+            "resource": None}
+
+
+def custom_cfg(conf: dict) -> dict:
+    """An admin-defined provider: {authorize_url, token_url, revocation_url?, token_auth_style?}."""
+    style = conf.get("token_auth_style") or "body"
+    return {"kind": "custom", "callback": "custom", "authorize_url": conf.get("authorize_url") or "",
+            "token_url": conf.get("token_url") or "", "revocation_url": conf.get("revocation_url") or "",
+            "token_auth_style": style if style in ("body", "basic", "none") else "body",
+            "default_scopes": conf.get("default_scopes") or "", "extra_authorize_params": {}, "resource": None}
+
+
+def is_callback_key(key: str) -> bool:
+    return key in OAUTH_PROVIDERS or key in CALLBACK_KINDS
+
+
 # ── Authorize URL ─────────────────────────────────────────────────────────
-def build_authorize_url(provider: str, client_id: str, state: str, code_challenge: str, scopes: str,
-                        extra: dict | None = None) -> str:
-    """`extra` adds provider params for one flow only (personal connectors
-    pass GitHub's prompt=select_account); Model A callers pass nothing."""
-    cfg = OAUTH_PROVIDERS[provider]
+def authorize_url_cfg(cfg: dict, client_id: str, state: str, code_challenge: str, scopes: str,
+                      extra: dict | None = None) -> str:
     params = {
         "client_id": client_id,
-        "redirect_uri": redirect_uri_for(provider),
+        "redirect_uri": redirect_uri_for(cfg["callback"]),
         "response_type": "code",
         "state": state,
         "code_challenge": code_challenge,
         "code_challenge_method": "S256",
-        "scope": scopes or cfg["default_scopes"],
-        **cfg["extra_authorize_params"],
-        **(extra or {}),
     }
+    scope = scopes or cfg.get("default_scopes") or ""
+    if scope:
+        params["scope"] = scope
+    if cfg.get("resource"):
+        params["resource"] = cfg["resource"]
+    params.update(cfg.get("extra_authorize_params") or {})
+    params.update(extra or {})
     from urllib.parse import urlencode
-    return f"{cfg['authorize_url']}?{urlencode(params)}"
+    sep = "&" if "?" in cfg["authorize_url"] else "?"
+    return f"{cfg['authorize_url']}{sep}{urlencode(params)}"
+
+
+def build_authorize_url(provider: str, client_id: str, state: str, code_challenge: str, scopes: str,
+                        extra: dict | None = None) -> str:
+    """`extra` adds provider params for one flow only (personal connectors
+    pass GitHub's prompt=select_account); Model A callers pass nothing."""
+    return authorize_url_cfg(provider_cfg(provider), client_id, state, code_challenge, scopes, extra)
 
 
 # ── Token exchange / refresh ───────────────────────────────────────────────
 def _token_request(provider: str, client_id: str, client_secret: str, data: dict) -> dict:
+    return token_request_cfg(provider_cfg(provider), client_id, client_secret, data)
+
+
+def token_request_cfg(cfg: dict, client_id: str, client_secret: str, data: dict) -> dict:
     """Never raises -- returns {"ok": False, "error": ...} on any failure,
     same never-raise-across-a-governance-boundary convention mcp_client.py
-    already uses. A provider's token endpoint is one of this registry's
-    own hardcoded, trusted URLs -- no SSRF surface here."""
-    cfg = OAUTH_PROVIDERS[provider]
+    already uses. Built-in providers' token URLs are hardcoded and trusted;
+    any other token URL is SSRF-checked like an MCP endpoint."""
+    if cfg["kind"] != "provider":
+        from . import mcp_client
+        err = mcp_client.check_endpoint(cfg["token_url"], False)
+        if err:
+            return {"ok": False, "error": f"token endpoint refused: {err['error']}"}
     headers = {"Accept": "application/json"}
     body = dict(data)
+    if cfg.get("resource"):
+        body["resource"] = cfg["resource"]
     auth = None
-    if cfg["token_auth_style"] == "basic":
+    style = cfg.get("token_auth_style") or "body"
+    if style == "basic" and client_secret:
         auth = (client_id, client_secret)
     else:
         body["client_id"] = client_id
-        body["client_secret"] = client_secret
+        if client_secret and style != "none":
+            body["client_secret"] = client_secret
     try:
-        r = requests.post(cfg["token_url"], data=body, headers=headers, auth=auth, timeout=20)
+        r = requests.post(cfg["token_url"], data=body, headers=headers, auth=auth, timeout=20,
+                          allow_redirects=False)
     except requests.RequestException as e:
         return {"ok": False, "error": f"token request failed: {e}"}
     try:
         payload = r.json()
     except ValueError:
         return {"ok": False, "error": f"token endpoint returned non-JSON (HTTP {r.status_code})"}
+    if not isinstance(payload, dict):
+        return {"ok": False, "error": f"token endpoint returned an unexpected response (HTTP {r.status_code})"}
     if r.status_code >= 400 or payload.get("error"):
-        return {"ok": False, "error": payload.get("error_description") or payload.get("error") or f"HTTP {r.status_code}"}
+        return {"ok": False, "error": payload.get("error_description") or payload.get("error") or f"HTTP {r.status_code}",
+                "error_code": str(payload.get("error") or "")}
     if not payload.get("access_token"):
         return {"ok": False, "error": "token endpoint response had no access_token"}
     expires_at = None
@@ -310,20 +379,48 @@ def _token_request(provider: str, client_id: str, client_secret: str, data: dict
     }
 
 
+def exchange_code_cfg(cfg: dict, client_id: str, client_secret: str, code: str, code_verifier: str | None) -> dict:
+    data = {"grant_type": "authorization_code", "code": code, "redirect_uri": redirect_uri_for(cfg["callback"])}
+    if code_verifier:
+        data["code_verifier"] = code_verifier
+    return token_request_cfg(cfg, client_id, client_secret, data)
+
+
+def refresh_cfg(cfg: dict, client_id: str, client_secret: str, refresh_tok: str) -> dict:
+    return token_request_cfg(cfg, client_id, client_secret, {"grant_type": "refresh_token", "refresh_token": refresh_tok})
+
+
 def exchange_code(provider: str, client_id: str, client_secret: str, code: str, code_verifier: str) -> dict:
-    return _token_request(provider, client_id, client_secret, {
-        "grant_type": "authorization_code",
-        "code": code,
-        "redirect_uri": redirect_uri_for(provider),
-        "code_verifier": code_verifier,
-    })
+    return exchange_code_cfg(provider_cfg(provider), client_id, client_secret, code, code_verifier)
 
 
 def refresh_token(provider: str, client_id: str, client_secret: str, refresh_tok: str) -> dict:
-    return _token_request(provider, client_id, client_secret, {
-        "grant_type": "refresh_token",
-        "refresh_token": refresh_tok,
-    })
+    return refresh_cfg(provider_cfg(provider), client_id, client_secret, refresh_tok)
+
+
+def revoke_cfg(cfg: dict, client_id: str, client_secret: str, token: str) -> bool:
+    """RFC 7009 revocation, best effort -- only when the server published a
+    revocation endpoint (MCP / custom). GitHub has its own API (connectors.py)."""
+    url = cfg.get("revocation_url") or ""
+    if not url or not token:
+        return False
+    from . import mcp_client
+    if mcp_client.check_endpoint(url, False):
+        return False
+    body = {"token": token}
+    auth = None
+    if cfg.get("token_auth_style") == "basic" and client_secret:
+        auth = (client_id, client_secret)
+    else:
+        body["client_id"] = client_id
+        if client_secret and cfg.get("token_auth_style") != "none":
+            body["client_secret"] = client_secret
+    try:
+        r = requests.post(url, data=body, auth=auth, headers={"Accept": "application/json"}, timeout=10,
+                          allow_redirects=False)
+        return r.status_code in (200, 204)
+    except requests.RequestException:
+        return False
 
 
 # ── Storage ────────────────────────────────────────────────────────────────
@@ -342,39 +439,88 @@ def _client_secret_for(con, org_id: str, row: dict) -> str:
 
 
 def store_client(con, org_id: str, connection_id: str, provider: str, client_mode: str,
-                  client_id: str, client_secret: str, scopes: str) -> None:
+                  client_id: str, client_secret: str, scopes: str, oauth_config: dict | None = None) -> None:
     """Called at /oauth/start time -- persists which provider/app identity
     this connection will authorize against, BEFORE the admin leaves for the
     provider's consent screen, so the callback (a bare redirect with no
     other context) can look it back up by connection_id alone."""
     enc_blob, wrap_key_id = (None, None)
-    if client_mode == "own_client":
+    if client_mode == "own_client" and client_secret:
         enc_blob, wrap_key_id = crypto_vault.encrypt_secret(con, org_id, {"value": client_secret})
     con.run(
         """insert into kryex.connection_oauth
                (connection_id, provider, client_mode, client_id, client_secret_enc,
-                client_secret_wrap_key_id, scopes, status)
-           values (cast(:c as uuid), :p, :m, :cid, :b, :w, :s, 'pending')
+                client_secret_wrap_key_id, scopes, status, oauth_config)
+           values (cast(:c as uuid), :p, :m, :cid, :b, :w, :s, 'pending', cast(:oc as jsonb))
            on conflict (connection_id) do update set
                provider = excluded.provider, client_mode = excluded.client_mode,
                client_id = excluded.client_id, client_secret_enc = excluded.client_secret_enc,
                client_secret_wrap_key_id = excluded.client_secret_wrap_key_id,
-               scopes = excluded.scopes, status = 'pending', updated_at = now()""",
-        c=connection_id, p=provider, m=client_mode, cid=client_id, b=enc_blob, w=wrap_key_id, s=scopes)
+               scopes = excluded.scopes, oauth_config = excluded.oauth_config,
+               status = 'pending', updated_at = now()""",
+        c=connection_id, p=provider, m=client_mode, cid=client_id, b=enc_blob, w=wrap_key_id, s=scopes,
+        oc=json.dumps(oauth_config or {}))
 
 
 def get_oauth_row(con, connection_id: str) -> dict | None:
     row = con.run(
         """select provider, client_mode, client_id, client_secret_enc, scopes,
-                  token_enc, status, authorized_by, authorized_at, last_error
+                  token_enc, status, authorized_by, authorized_at, last_error, oauth_config
            from kryex.connection_oauth where connection_id = cast(:c as uuid)""",
         c=connection_id)
     if not row:
         return None
     r = row[0]
+    conf = r[10]
+    if isinstance(conf, str):
+        try:
+            conf = json.loads(conf)
+        except ValueError:
+            conf = {}
     return {"provider": r[0], "client_mode": r[1], "client_id": r[2], "client_secret_enc": r[3],
             "scopes": r[4], "token_enc": r[5], "status": r[6], "authorized_by": r[7],
-            "authorized_at": r[8], "last_error": r[9]}
+            "authorized_at": r[8], "last_error": r[9], "oauth_config": conf or {}}
+
+
+def resolve_row_client(con, org_id: str, row: dict) -> dict:
+    """The sign-in config + client for one Model A connection_oauth row:
+    {"ok": True, "cfg", "client_id", "client_secret"} or {"ok": False, "error"}.
+      built-in provider  Kryex's app (kryex_identity) or the admin's own (own_client)
+      'mcp'              discovered endpoints; Kryex's self-registration ('dcr')
+                         or the admin's own pre-registered client
+      'custom'           admin-entered endpoints + the admin's own client"""
+    provider = row["provider"]
+    if provider in OAUTH_PROVIDERS:
+        cfg = provider_cfg(provider)
+    elif provider == "mcp":
+        from . import mcp_oauth
+        cfg = mcp_oauth.cfg_from_config(row["oauth_config"])
+    elif provider == "custom":
+        cfg = custom_cfg(row["oauth_config"])
+    else:
+        return {"ok": False, "error": f"unknown sign-in provider '{provider}'"}
+    if not cfg.get("authorize_url") or not cfg.get("token_url"):
+        return {"ok": False, "error": "this connection's sign-in settings are incomplete -- set it up again"}
+    mode = row["client_mode"]
+    if mode == "kryex_identity":
+        creds = _kryex_identity_creds(con, provider) if provider in OAUTH_PROVIDERS else None
+        if not creds:
+            return {"ok": False, "error": f"Kryex has no registered app for '{provider}' (platform admin needs to add one)"}
+        return {"ok": True, "cfg": cfg, "client_id": creds[0], "client_secret": creds[1]}
+    if mode == "dcr":
+        from . import mcp_oauth
+        client = mcp_oauth.get_client(con, cfg.get("issuer") or "")
+        if not client:
+            return {"ok": False, "error": "Kryex's registration with this server is missing -- reconnect to register again"}
+        cfg["token_auth_style"] = client["token_auth_style"]
+        return {"ok": True, "cfg": cfg, "client_id": client["client_id"], "client_secret": client["client_secret"]}
+    try:
+        secret = crypto_vault.decrypt_secret(con, org_id, row["client_secret_enc"])["value"] if row["client_secret_enc"] else ""
+    except crypto_vault.VaultError as e:
+        return {"ok": False, "error": str(e)}
+    if not secret:
+        cfg["token_auth_style"] = "none"
+    return {"ok": True, "cfg": cfg, "client_id": row["client_id"] or "", "client_secret": secret}
 
 
 def complete_authorization(con, org_id: str, connection_id: str, admin_email: str, token: dict) -> None:
@@ -455,18 +601,10 @@ def ensure_fresh_token(con, org_id: str, connection_id: str) -> dict:
         expires_at = token.get("expires_at")
         if expires_at is None or expires_at > time.time() + _REFRESH_SKEW_S:
             return {"ok": True, "access_token": token["access_token"], "token_type": token.get("token_type") or "Bearer"}
-        try:
-            client_secret = _client_secret_for(con, org_id, oauth_row)
-        except crypto_vault.VaultError as e:
-            return {"ok": False, "error": str(e)}
-        if oauth_row["client_mode"] == "own_client":
-            client_id = oauth_row["client_id"]
-        else:
-            creds = _kryex_identity_creds(con, oauth_row["provider"])
-            if not creds:
-                return {"ok": False, "error": "Kryex's app registration for this provider is missing"}
-            client_id = creds[0]
-        result = refresh_token(oauth_row["provider"], client_id, client_secret, token["refresh_token"])
+        client = resolve_row_client(con, org_id, oauth_row)
+        if not client["ok"]:
+            return {"ok": False, "error": client["error"]}
+        result = refresh_cfg(client["cfg"], client["client_id"], client["client_secret"], token["refresh_token"])
         if not result["ok"]:
             mark_error(con, connection_id, result["error"])
             con.run("update kryex.connection_oauth set status = 'reauth_required' where connection_id = cast(:c as uuid)", c=connection_id)
@@ -536,7 +674,7 @@ background:{color}22;color:{color};font-size:24px}}
 def oauth_connection_callback(provider: str, code: str = Query(default=""), state: str = Query(default=""),
                                error: str = Query(default=""), error_description: str = Query(default=""),
                                installation_id: str = Query(default=""), setup_action: str = Query(default="")):
-    if provider not in OAUTH_PROVIDERS:
+    if not is_callback_key(provider):
         return HTMLResponse(_result_page("Unknown provider", f"'{provider}' isn't a provider Kryex knows about.", False), status_code=400)
     if error:
         return HTMLResponse(_result_page("Connection declined", error_description or error, False))
@@ -572,20 +710,21 @@ def oauth_connection_callback(provider: str, code: str = Query(default=""), stat
         if not oauth_row:
             return HTMLResponse(_result_page("Connection not found", "This connection no longer exists.", False), status_code=404)
 
-        if oauth_row["client_mode"] == "kryex_identity":
-            creds = _kryex_identity_creds(con, provider)
-            if not creds:
-                mark_error(con, connection_id, "Kryex's own app credentials were removed mid-flow")
-                return HTMLResponse(_result_page(
-                    "Setup error", "Kryex's own app registration for this provider is no longer configured.", False),
-                    status_code=500)
-            client_id, client_secret = creds
-        else:
-            client_id = oauth_row["client_id"]
-            client_secret = crypto_vault.decrypt_secret(con, org_id, oauth_row["client_secret_enc"])["value"]
+        if oauth_row["provider"] != provider:
+            mark_error(con, connection_id, "sign-in came back to the wrong callback")
+            return HTMLResponse(_result_page("Wrong provider", "This sign-in came back from a different provider than expected.", False), status_code=400)
+        client = resolve_row_client(con, org_id, oauth_row)
+        if not client["ok"]:
+            mark_error(con, connection_id, client["error"])
+            return HTMLResponse(_result_page("Setup error", client["error"], False), status_code=500)
 
-        result = exchange_code(provider, client_id, client_secret, code, verifier)
+        result = exchange_code_cfg(client["cfg"], client["client_id"], client["client_secret"], code, verifier)
         if not result["ok"]:
+            if oauth_row["client_mode"] == "dcr" and result.get("error_code") == "invalid_client":
+                # The server forgot Kryex's registration -- drop ours so the
+                # next attempt registers again instead of failing forever.
+                from . import mcp_oauth
+                mcp_oauth.forget_client(con, client["cfg"].get("issuer") or "")
             mark_error(con, connection_id, result["error"])
             return HTMLResponse(_result_page("Couldn't finish connecting", result["error"], False), status_code=502)
 

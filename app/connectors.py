@@ -15,6 +15,15 @@ one admin authorizes once for everyone). Nothing in that path is changed;
 the two coexist. The OAuth callback URL is shared (oauth_broker routes a
 "pc_"-prefixed state here) so no provider app needs re-registering.
 
+Sign-in (catalog auth_kind, migration 034):
+  provider  a built-in OAuth provider + Kryex's app for it (OAuth Apps page)
+  mcp       the MCP server's own authorization server, discovered and
+            self-registered by mcp_oauth.py (Atlassian, Linear, Sentry, ...)
+  custom    any OAuth 2.0 provider by URL, with the platform's client
+An org can plug in its own company app (org_connector_apps); its people then
+sign in through it. Each token remembers which app issued it (auth_ref), so
+refresh and revoke always use the same client.
+
 Governance: the org decides WHICH connectors and tools may be used
 (org_connector_policy, checked server-side on every call); the user's own
 account at the provider decides what data those tools can reach. Every
@@ -36,7 +45,7 @@ from .main import db
 from .gateway import license_user
 from .admin_api import admin_auth, _caller_org, get_current_admin_email
 from .platform_api import platform_admin_auth
-from . import policy, crypto_vault, mcp_client, oauth_broker, tool_classifier
+from . import policy, crypto_vault, mcp_client, oauth_broker, tool_classifier, mcp_oauth
 
 router = APIRouter()
 
@@ -90,14 +99,17 @@ def _jsonv(v, default):
 
 _CATALOG_COLS = ("id, slug, name, tagline, description, provider, endpoint, transport, scopes, "
                  "category, made_by, made_by_url, docs_url, support_url, privacy_url, status, "
-                 "tools, tools_updated_at, created_by, created_at, updated_at, install_url, logo")
+                 "tools, tools_updated_at, created_by, created_at, updated_at, install_url, logo, "
+                 "auth_kind, oauth_config, oauth_client_id, (oauth_client_secret_enc is not null) as oauth_secret_set")
+_CATALOG_KEYS = [k.strip().split(" as ")[-1] for k in _CATALOG_COLS.split(",")]
 
 
 def _catalog_dict(r) -> dict:
-    keys = [k.strip() for k in _CATALOG_COLS.split(",")]
-    d = dict(zip(keys, r))
+    d = dict(zip(_CATALOG_KEYS, r))
     d["id"] = str(d["id"])
     d["tools"] = _jsonv(d["tools"], [])
+    d["oauth_config"] = _jsonv(d.get("oauth_config"), {})
+    d["auth_kind"] = d.get("auth_kind") or "provider"
     for k in ("tools_updated_at", "created_at", "updated_at"):
         d[k] = d[k].isoformat() if d[k] else None
     return d
@@ -126,7 +138,7 @@ def _published(con, slug: str) -> dict:
 
 
 _TOKEN_COLS = ("id, org_id, token_enc, account_label, status, last_error, connected_at, last_used_at, "
-               "install_state, install_accounts, install_checked_at")
+               "install_state, install_accounts, install_checked_at, auth_ref")
 
 
 def _token_dict(r) -> dict:
@@ -135,7 +147,7 @@ def _token_dict(r) -> dict:
             "connected_at": r[6].isoformat() if r[6] else None,
             "last_used_at": r[7].isoformat() if r[7] else None,
             "install_state": r[8], "install_accounts": _jsonv(r[9], []),
-            "install_checked_at": r[10]}
+            "install_checked_at": r[10], "auth_ref": r[11] or "platform"}
 
 
 def _token_row(con, user_id: str, connector_id: str) -> dict | None:
@@ -144,6 +156,126 @@ def _token_row(con, user_id: str, connector_id: str) -> dict | None:
             where user_id = cast(:u as uuid) and connector_id = cast(:c as uuid)""",
         u=user_id, c=connector_id)
     return _token_dict(row[0]) if row else None
+
+
+# ── sign-in resolution ─────────────────────────────────────────────────────
+def _callback_key(cat: dict) -> str:
+    """Redirect URI path segment: the provider for built-in providers,
+    'mcp' / 'custom' otherwise (oauth_broker routes all of them)."""
+    return cat["auth_kind"] if cat["auth_kind"] in oauth_broker.CALLBACK_KINDS else cat["provider"]
+
+
+def _org_app(con, org_id: str, connector_id: str, with_secret: bool = False) -> dict | None:
+    row = con.run("""select client_id, client_secret_enc, scopes, install_url, updated_by, updated_at
+                       from kryex.org_connector_apps where org_id = cast(:o as uuid) and connector_id = cast(:c as uuid)""",
+                  o=org_id, c=connector_id)
+    if not row:
+        return None
+    cid, enc, scopes, install_url, by, at = row[0]
+    app = {"client_id": cid, "scopes": scopes or "", "install_url": install_url or "", "updated_by": by,
+           "updated_at": at.isoformat() if at else None}
+    if with_secret:
+        try:
+            app["client_secret"] = crypto_vault.decrypt_secret(con, org_id, enc).get("value", "")
+        except crypto_vault.VaultError:
+            return None
+    return app
+
+
+def _effective(cat: dict, org_app: dict | None) -> dict:
+    """The catalog entry as one org sees it: with a company app, the install
+    step (GitHub Apps) is the company app's own, or none."""
+    if org_app is None:
+        return cat
+    return dict(cat, install_url=org_app.get("install_url") or "")
+
+
+def _base_cfg(con, cat: dict) -> dict:
+    """{"ok", "cfg"} -- the endpoints, before choosing a client."""
+    kind = cat["auth_kind"]
+    if kind == "mcp":
+        conf = cat.get("oauth_config") or {}
+        if not conf.get("authorization_endpoint"):
+            # Saved while discovery couldn't run (server down, typo since
+            # fixed): try again now and keep the result.
+            d = mcp_oauth.discover(cat["endpoint"])
+            if not d["ok"]:
+                return {"ok": False, "error": d["error"]}
+            conf = d["config"]
+            con.run("update kryex.connector_catalog set oauth_config = cast(:j as jsonb) where id = cast(:c as uuid)",
+                    j=json.dumps(conf), c=cat["id"])
+            cat["oauth_config"] = conf
+        return {"ok": True, "cfg": mcp_oauth.cfg_from_config(conf)}
+    if kind == "custom":
+        cfg = oauth_broker.custom_cfg(cat.get("oauth_config") or {})
+        if not cfg["authorize_url"] or not cfg["token_url"]:
+            return {"ok": False, "error": "sign-in URLs are not set"}
+        return {"ok": True, "cfg": cfg}
+    if cat["provider"] not in oauth_broker.OAUTH_PROVIDERS:
+        return {"ok": False, "error": f"unknown provider '{cat['provider']}'"}
+    return {"ok": True, "cfg": oauth_broker.provider_cfg(cat["provider"])}
+
+
+def _platform_client_secret(con, cat: dict) -> str:
+    row = con.run("select oauth_client_secret_enc from kryex.connector_catalog where id = cast(:c as uuid)", c=cat["id"])
+    if not row or not row[0][0]:
+        return ""
+    try:
+        return crypto_vault.decrypt_secret(con, oauth_broker.PLATFORM_ORG_ID, row[0][0]).get("value", "")
+    except crypto_vault.VaultError:
+        return ""
+
+
+def _auth(con, cat: dict, org_id: str, ref: str | None = None) -> dict:
+    """Which app signs this user in:
+    {"ok": True, "cfg", "client_id", "client_secret", "ref", "scopes", "org_app"}
+    or {"ok": False, "code", "error"}. ref=None picks (company app first,
+    then Kryex's); ref='org'/'platform' resolves exactly the app that issued
+    an existing token."""
+    base = _base_cfg(con, cat)
+    if not base["ok"]:
+        return {"ok": False, "code": "connector_not_ready", "error": base["error"]}
+    cfg = base["cfg"]
+    org_app = _org_app(con, org_id, cat["id"], with_secret=True) if ref in (None, "org") else None
+    if ref == "org" and not org_app:
+        return {"ok": False, "code": "reauth_required", "error": "your organization's sign-in app was removed"}
+    if org_app:
+        if not org_app.get("client_secret") and cfg["kind"] != "mcp":
+            return {"ok": False, "code": "connector_not_ready", "error": "your organization's sign-in app is incomplete"}
+        if not org_app.get("client_secret"):
+            cfg["token_auth_style"] = "none"
+        return {"ok": True, "cfg": cfg, "client_id": org_app["client_id"], "client_secret": org_app["client_secret"],
+                "ref": "org", "scopes": org_app["scopes"] or cat["scopes"], "org_app": org_app}
+    if cat["auth_kind"] == "provider":
+        creds = oauth_broker._kryex_identity_creds(con, cat["provider"])
+        if not creds:
+            return {"ok": False, "code": "connector_not_ready", "error": "Kryex's app registration for this provider is missing"}
+        client_id, secret = creds
+    elif cat["auth_kind"] == "custom" or cat.get("oauth_client_id"):
+        client_id, secret = cat.get("oauth_client_id") or "", _platform_client_secret(con, cat)
+        if not client_id:
+            return {"ok": False, "code": "connector_not_ready", "error": "the sign-in client ID is not set"}
+        if not secret:
+            cfg["token_auth_style"] = "none"
+    else:
+        reg = mcp_oauth.ensure_client(con, cat["oauth_config"])
+        if not reg["ok"]:
+            return {"ok": False, "code": "connector_not_ready", "error": reg["error"]}
+        client_id, secret = reg["client"]["client_id"], reg["client"]["client_secret"]
+        cfg["token_auth_style"] = reg["client"]["token_auth_style"]
+    return {"ok": True, "cfg": cfg, "client_id": client_id, "client_secret": secret, "ref": "platform",
+            "scopes": cat["scopes"], "org_app": None}
+
+
+def _platform_ready(cat: dict, provider_apps: set) -> bool:
+    """Kryex's own side is set up (cheap -- no network)."""
+    kind = cat["auth_kind"]
+    if kind == "provider":
+        return cat["provider"] in provider_apps
+    conf = cat.get("oauth_config") or {}
+    if kind == "custom":
+        return bool(conf.get("authorize_url") and conf.get("token_url") and cat.get("oauth_client_id"))
+    return bool(conf.get("authorization_endpoint") and (conf.get("registration_endpoint") or cat.get("oauth_client_id")))
 
 
 def _connection_public(tok: dict | None, cat: dict | None = None) -> dict:
@@ -203,32 +335,37 @@ def _check_install(con, cat: dict, tok: dict, access_token: str) -> str:
     return state
 
 
-def _install_link(con, cat: dict, uid: str, org: str) -> str:
+def _install_link(con, cat: dict, uid: str, org: str, ref: str = "platform") -> str:
     """The provider's install page, carrying a single-use state so the
-    redirect back after installing lands on THIS user's connection."""
+    redirect back after installing lands on THIS user's connection. `cat`
+    is the org's effective entry (a company app has its own install page)."""
     state = _STATE_PREFIX + secrets.token_urlsafe(32)
-    con.run("""insert into kryex.connector_oauth_states (state, user_id, org_id, connector_id, code_verifier, purpose)
-               values (:s, cast(:u as uuid), cast(:o as uuid), cast(:c as uuid), '', 'install')""",
-            s=state, u=uid, o=org, c=cat["id"])
+    con.run("""insert into kryex.connector_oauth_states (state, user_id, org_id, connector_id, code_verifier, purpose, auth_ref)
+               values (:s, cast(:u as uuid), cast(:o as uuid), cast(:c as uuid), '', 'install', :r)""",
+            s=state, u=uid, o=org, c=cat["id"], r=ref)
     sep = "&" if "?" in cat["install_url"] else "?"
     return f"{cat['install_url']}{sep}state={state}"
 
 
-def _store_token(con, user_id: str, org_id: str, connector_id: str, token: dict, account_label: str | None):
+def _store_token(con, user_id: str, org_id: str, connector_id: str, token: dict, account_label: str | None,
+                 auth_ref: str | None = None):
     blob, wrap = crypto_vault.encrypt_secret(con, org_id, {
         "access_token": token["access_token"], "refresh_token": token.get("refresh_token"),
         "token_type": token.get("token_type") or "Bearer", "expires_at": token.get("expires_at")})
     con.run(
         """insert into kryex.user_connector_tokens
-               (user_id, org_id, connector_id, token_enc, token_wrap_key_id, account_label, status, last_error)
-           values (cast(:u as uuid), cast(:o as uuid), cast(:c as uuid), :b, :w, coalesce(cast(:al as text), ''), 'active', null)
+               (user_id, org_id, connector_id, token_enc, token_wrap_key_id, account_label, status, last_error, auth_ref)
+           values (cast(:u as uuid), cast(:o as uuid), cast(:c as uuid), :b, :w, coalesce(cast(:al as text), ''), 'active', null,
+                   coalesce(cast(:ar as text), 'platform'))
            on conflict (user_id, connector_id) do update
               set org_id = excluded.org_id, token_enc = excluded.token_enc,
                   token_wrap_key_id = excluded.token_wrap_key_id,
                   account_label = case when cast(:al as text) is null then kryex.user_connector_tokens.account_label
                                        else excluded.account_label end,
+                  auth_ref = case when cast(:ar as text) is null then kryex.user_connector_tokens.auth_ref
+                                  else excluded.auth_ref end,
                   status = 'active', last_error = null, updated_at = now()""",
-        u=user_id, o=org_id, c=connector_id, b=blob, w=wrap, al=account_label)
+        u=user_id, o=org_id, c=connector_id, b=blob, w=wrap, al=account_label, ar=auth_ref)
 
 
 def _mark_reauth(con, token_id: str, error: str):
@@ -268,10 +405,13 @@ def _fresh_access_token(con, cat: dict, tok: dict) -> dict:
         exp = secret.get("expires_at")
         if exp is None or float(exp) - time.time() > _REFRESH_SKEW_S:
             return {"ok": True, "access_token": secret["access_token"], "token_type": secret.get("token_type") or "Bearer"}
-        creds = oauth_broker._kryex_identity_creds(con, cat["provider"])
-        if not creds:
-            return {"ok": False, "error": "Kryex's app registration for this provider is missing"}
-        res = oauth_broker.refresh_token(cat["provider"], creds[0], creds[1], secret["refresh_token"])
+        auth = _auth(con, cat, cur["org_id"], ref=cur["auth_ref"])
+        if not auth["ok"]:
+            if auth["code"] == "reauth_required":
+                _mark_reauth(con, tok["id"], auth["error"])
+                return {"ok": False, "error": "reconnect required"}
+            return {"ok": False, "error": auth["error"]}
+        res = oauth_broker.refresh_cfg(auth["cfg"], auth["client_id"], auth["client_secret"], secret["refresh_token"])
         if not res["ok"]:
             _mark_reauth(con, tok["id"], res["error"])
             return {"ok": False, "error": "reconnect required"}
@@ -365,8 +505,12 @@ def list_my_connectors(user: dict = Depends(license_user)):
             f"""select connector_id, {_TOKEN_COLS}
                   from kryex.user_connector_tokens where user_id = cast(:u as uuid)""", u=uid)}
         ready = {r[0] for r in con.run("select provider from kryex.oauth_platform_apps")}
+        org_apps = {str(r[0]): {"install_url": r[1] or ""} for r in con.run(
+            "select connector_id, install_url from kryex.org_connector_apps where org_id = cast(:o as uuid)", o=org)}
         out = []
         for c in cats:
+            has_org_app = c["id"] in org_apps
+            c = _effective(c, org_apps.get(c["id"]))
             tok = toks.get(c["id"])
             # First look after connecting (or after an install-required
             # connector was added): find out whether the app is installed.
@@ -375,7 +519,7 @@ def list_my_connectors(user: dict = Depends(license_user)):
                 if fresh["ok"]:
                     _check_install(con, c, tok, fresh["access_token"])
             enabled, denied = pol.get(c["id"], (True, []))
-            out.append(_user_view(c, enabled, denied, tok, c["provider"] in ready))
+            out.append(_user_view(c, enabled, denied, tok, has_org_app or _platform_ready(c, ready)))
     return {"connectors": out}
 
 
@@ -383,6 +527,7 @@ def list_my_connectors(user: dict = Depends(license_user)):
 def my_connector_status(slug: str, user: dict = Depends(license_user)):
     with db() as con:
         cat = _published(con, slug)
+        cat = _effective(cat, _org_app(con, _user_org(con, user["sub"]), cat["id"]))
         tok = _token_row(con, user["sub"], cat["id"])
         if tok and cat.get("install_url") and tok["status"] == "active":
             stale = (tok.get("install_state") != "installed" or not tok.get("install_checked_at")
@@ -401,13 +546,15 @@ def install_my_connector(slug: str, user: dict = Depends(license_user)):
     uid = user["sub"]
     with db() as con:
         cat = _published(con, slug)
+        org = _user_org(con, uid)
+        org_app = _org_app(con, org, cat["id"])
+        cat = _effective(cat, org_app)
         if not cat.get("install_url"):
             raise HTTPException(400, {"code": "no_install_step", "message": f"{cat['name']} has no install step."})
-        org = _user_org(con, uid)
         enabled, _ = _org_policy(con, org, cat["id"])
         if not enabled:
             raise HTTPException(403, {"code": "connector_disabled", "message": f"Your organization has turned off {cat['name']}."})
-        url = _install_link(con, cat, uid, org)
+        url = _install_link(con, cat, uid, org, "org" if org_app else "platform")
     return {"ok": True, "install_url": url}
 
 
@@ -420,19 +567,20 @@ def connect_my_connector(slug: str, user: dict = Depends(license_user)):
         enabled, _ = _org_policy(con, org, cat["id"])
         if not enabled:
             raise HTTPException(403, {"code": "connector_disabled", "message": f"Your organization has turned off {cat['name']}."})
-        creds = oauth_broker._kryex_identity_creds(con, cat["provider"])
-        if not creds:
-            raise HTTPException(409, {"code": "connector_not_ready", "message": f"{cat['name']} isn't set up yet — contact Kryex support."})
+        auth = _auth(con, cat, org)
+        if not auth["ok"]:
+            raise HTTPException(409, {"code": "connector_not_ready",
+                                      "message": f"{cat['name']} isn't set up yet — contact your admin or Kryex support. ({auth['error']})"})
         con.run("delete from kryex.connector_oauth_states where created_at < now() - make_interval(mins => :m)", m=_STATE_TTL_MIN)
         verifier, challenge = oauth_broker._new_pkce_pair()
         state = _STATE_PREFIX + secrets.token_urlsafe(32)
-        con.run("""insert into kryex.connector_oauth_states (state, user_id, org_id, connector_id, code_verifier)
-                   values (:s, cast(:u as uuid), cast(:o as uuid), cast(:c as uuid), :v)""",
-                s=state, u=uid, o=org, c=cat["id"], v=verifier)
+        con.run("""insert into kryex.connector_oauth_states (state, user_id, org_id, connector_id, code_verifier, auth_ref)
+                   values (:s, cast(:u as uuid), cast(:o as uuid), cast(:c as uuid), :v, :r)""",
+                s=state, u=uid, o=org, c=cat["id"], v=verifier, r=auth["ref"])
         policy.audit_event(con, "user", user.get("email") or uid, "connector.connect_started",
-                           {"connector": slug, "user_id": uid}, org_id=org)
-    url = oauth_broker.build_authorize_url(cat["provider"], creds[0], state, challenge, cat["scopes"],
-                                           extra=_AUTHORIZE_EXTRA.get(cat["provider"]))
+                           {"connector": slug, "user_id": uid, "app": auth["ref"]}, org_id=org)
+    extra = _AUTHORIZE_EXTRA.get(cat["provider"]) if cat["auth_kind"] == "provider" else None
+    url = oauth_broker.authorize_url_cfg(auth["cfg"], auth["client_id"], state, challenge, auth["scopes"], extra=extra)
     return {"ok": True, "authorize_url": url}
 
 
@@ -443,11 +591,15 @@ def disconnect_my_connector(slug: str, user: dict = Depends(license_user)):
         cat = _published(con, slug)
         revoked = False
         tok = _token_row(con, uid, cat["id"])
-        creds = oauth_broker._kryex_identity_creds(con, cat["provider"]) if tok else None
-        if tok and creds:
+        auth = _auth(con, cat, tok["org_id"], ref=tok["auth_ref"]) if tok else {"ok": False}
+        if tok and auth["ok"]:
             try:
                 secret = crypto_vault.decrypt_secret(con, tok["org_id"], tok["token_enc"])
-                revoked = _revoke_at_provider(cat["provider"], creds[0], creds[1], secret["access_token"])
+                if cat["auth_kind"] == "provider":
+                    revoked = _revoke_at_provider(cat["provider"], auth["client_id"], auth["client_secret"], secret["access_token"])
+                else:
+                    revoked = oauth_broker.revoke_cfg(auth["cfg"], auth["client_id"], auth["client_secret"],
+                                                      secret.get("refresh_token") or secret["access_token"])
             except crypto_vault.VaultError:
                 pass
         rows = con.run("""delete from kryex.user_connector_tokens
@@ -476,6 +628,7 @@ def call_my_connector(slug: str, body: ConnectorCallBody, user: dict = Depends(l
     with db() as con:
         cat = _published(con, slug)
         org = _user_org(con, uid)
+        cat = _effective(cat, _org_app(con, org, cat["id"]))
 
         def _deny(code: str, reason: str, op_class: str | None = None):
             policy.audit_event(con, "user", actor, "connector.call",
@@ -567,31 +720,33 @@ def handle_callback(provider: str, code: str, state: str) -> tuple:
         row = con.run(
             """delete from kryex.connector_oauth_states
                 where state = :s and created_at > now() - make_interval(mins => :m)
-            returning user_id, org_id, connector_id, code_verifier, purpose""",
+            returning user_id, org_id, connector_id, code_verifier, purpose, auth_ref""",
             s=state, m=_STATE_TTL_MIN)
         if not row:
             return ("Link expired", "This sign-in link expired or was already used. Go back to Kryex Code and click Connect again.", False, 400, None)
         uid, org, cid, verifier, purpose = str(row[0][0]), str(row[0][1]), str(row[0][2]), row[0][3], row[0][4]
+        ref = row[0][5] or "platform"
         crow = con.run(f"select {_CATALOG_COLS} from kryex.connector_catalog where id = cast(:c as uuid)", c=cid)
         if not crow:
             return ("Connector removed", "This connector is no longer available.", False, 404, None)
         cat = _catalog_dict(crow[0])
-        if cat["provider"] != provider:
+        if _callback_key(cat) != provider:
             return ("Wrong provider", "This sign-in came back from a different provider than expected.", False, 400, None)
-        creds = oauth_broker._kryex_identity_creds(con, provider)
-        if not creds:
-            return ("Setup error", "Kryex's app registration for this provider is not configured.", False, 500, None)
-        if purpose == "install":
-            # The provider's install page doesn't use our PKCE challenge.
-            token = oauth_broker._token_request(provider, creds[0], creds[1], {
-                "grant_type": "authorization_code", "code": code,
-                "redirect_uri": oauth_broker.redirect_uri_for(provider)})
-        else:
-            token = oauth_broker.exchange_code(provider, creds[0], creds[1], code, verifier)
+        auth = _auth(con, cat, org, ref=ref)
+        if not auth["ok"]:
+            return ("Setup error", f"{cat['name']}'s sign-in isn't set up: {auth['error']}", False, 500, None)
+        cat = _effective(cat, auth["org_app"])
+        # The provider's install page (purpose 'install') doesn't use our PKCE challenge.
+        token = oauth_broker.exchange_code_cfg(auth["cfg"], auth["client_id"], auth["client_secret"], code,
+                                               None if purpose == "install" else verifier)
         if not token["ok"]:
+            if cat["auth_kind"] == "mcp" and ref == "platform" and not cat.get("oauth_client_id") \
+                    and token.get("error_code") == "invalid_client":
+                # The server forgot Kryex's registration: register again next time.
+                mcp_oauth.forget_client(con, auth["cfg"].get("issuer") or "")
             return ("Couldn't finish connecting", token["error"], False, 502, None)
-        label = _account_label(provider, token["access_token"])
-        _store_token(con, uid, org, cid, token, label)
+        label = _account_label(cat["provider"], token["access_token"]) if cat["auth_kind"] == "provider" else ""
+        _store_token(con, uid, org, cid, token, label, auth_ref=ref)
         # Best effort: refresh the catalog's tool list with this real sign-in
         # so the detail page and agent describe what the server exposes now.
         lst = _list_server_tools(cat, token["access_token"], token.get("token_type") or "Bearer")
@@ -608,7 +763,7 @@ def handle_callback(provider: str, code: str, state: str) -> tuple:
         if install_state == "not_installed":
             # Signed in, but the app can't reach any repositories yet --
             # carry the user straight on to the install page.
-            link = _install_link(con, cat, uid, org)
+            link = _install_link(con, cat, uid, org, ref)
             return ("One more step",
                     f"You're signed in to {cat['name']}{' as ' + label if label else ''}. Now install Kryex Code on your "
                     f"{cat['name']} account and choose which repositories it can work with.",
@@ -630,6 +785,7 @@ def admin_list_connectors(admin: dict = Depends(admin_auth)):
         users = {str(r[0]): r[1] for r in con.run(
             """select connector_id, count(*) from kryex.user_connector_tokens
                 where org_id = cast(:o as uuid) group by connector_id""", o=oid)}
+        apps = {c["id"]: _org_app(con, oid, c["id"]) for c in cats}
     return {"connectors": [{
         "id": c["id"], "slug": c["slug"], "name": c["name"], "tagline": c["tagline"], "provider": c["provider"],
         "endpoint": c["endpoint"], "made_by": c["made_by"], "logo": c.get("logo") or "",
@@ -637,6 +793,11 @@ def admin_list_connectors(admin: dict = Depends(admin_auth)):
         "tools": [{"name": t["name"], "description": t.get("description", ""), "op_class": t.get("op_class", "admin")} for t in c["tools"]],
         "enabled": pol.get(c["id"], (True, []))[0], "denied_tools": pol.get(c["id"], (True, []))[1],
         "connected_users": users.get(c["id"], 0),
+        "auth_kind": c["auth_kind"],
+        "install_required": bool(c.get("install_url")),
+        # What an org admin registers in their OWN OAuth app to use it here.
+        "callback_url": oauth_broker.redirect_uri_for(_callback_key(c)),
+        "company_app": apps.get(c["id"]),
     } for c in cats]}
 
 
@@ -664,6 +825,89 @@ def admin_set_connector_policy(connector_id: str, body: OrgConnectorPolicyBody, 
     return {"ok": True, "enabled": body.enabled, "denied_tools": denied}
 
 
+class CompanyAppBody(BaseModel):
+    client_id: str
+    client_secret: str | None = None    # None = keep the saved secret
+    scopes: str = ""
+    install_url: str = ""
+
+
+def _reauth_org_tokens(con, org_id: str, connector_id: str, reason: str) -> int:
+    """People signed in through the company app must sign in again when it
+    changes or is removed -- their tokens belong to the old client."""
+    rows = con.run("""update kryex.user_connector_tokens set status = 'reauth_required', last_error = :e, updated_at = now()
+                       where org_id = cast(:o as uuid) and connector_id = cast(:c as uuid) and auth_ref = 'org'
+                         and status = 'active' returning id""", e=reason, o=org_id, c=connector_id)
+    return len(rows)
+
+
+@router.post("/admin/connectors/{connector_id}/company-app")
+def admin_set_company_app(connector_id: str, body: CompanyAppBody, admin: dict = Depends(admin_auth)):
+    """Use the org's OWN OAuth app for this connector: its people then sign
+    in through it (their provider shows the company's app, and the company
+    controls it). The secret is sealed under the org's key and never returned."""
+    client_id = body.client_id.strip()
+    if not client_id or len(client_id) > 300:
+        raise HTTPException(400, "client ID is required")
+    install_url = body.install_url.strip()
+    _check_url(install_url, "install_url")
+    with db() as con:
+        oid = _caller_org(con, admin)
+        crow = con.run(f"select {_CATALOG_COLS} from kryex.connector_catalog where id = cast(:c as uuid) and status = 'published'",
+                       c=connector_id)
+        if not crow:
+            raise HTTPException(404, "connector not found")
+        cat = _catalog_dict(crow[0])
+        existing = _org_app(con, oid, connector_id)
+        secret = body.client_secret
+        if secret is not None:
+            secret = secret.strip()
+            if not secret and cat["auth_kind"] != "mcp":
+                raise HTTPException(400, "client secret is required")
+        elif not existing:
+            raise HTTPException(400, "client secret is required")
+        changed = bool(existing) and (existing["client_id"] != client_id or secret is not None)
+        if secret is not None:
+            blob, wrap = crypto_vault.encrypt_secret(con, oid, {"value": secret})
+            con.run(
+                """insert into kryex.org_connector_apps
+                       (org_id, connector_id, client_id, client_secret_enc, client_secret_wrap_key_id, scopes, install_url, updated_by)
+                   values (cast(:o as uuid), cast(:c as uuid), :cid, :b, :w, :s, :iu, :by)
+                   on conflict (org_id, connector_id) do update
+                      set client_id = excluded.client_id, client_secret_enc = excluded.client_secret_enc,
+                          client_secret_wrap_key_id = excluded.client_secret_wrap_key_id, scopes = excluded.scopes,
+                          install_url = excluded.install_url, updated_by = excluded.updated_by, updated_at = now()""",
+                o=oid, c=connector_id, cid=client_id, b=blob, w=wrap, s=body.scopes.strip(), iu=install_url,
+                by=get_current_admin_email(admin))
+        else:
+            con.run("""update kryex.org_connector_apps
+                          set client_id = :cid, scopes = :s, install_url = :iu, updated_by = :by, updated_at = now()
+                        where org_id = cast(:o as uuid) and connector_id = cast(:c as uuid)""",
+                    o=oid, c=connector_id, cid=client_id, s=body.scopes.strip(), iu=install_url,
+                    by=get_current_admin_email(admin))
+        n = _reauth_org_tokens(con, oid, connector_id, "your organization changed its sign-in app — reconnect") if changed else 0
+        policy.audit_event(con, "admin", get_current_admin_email(admin), "connector.company_app_saved",
+                           {"connector_id": connector_id, "client_id": client_id, "secret_changed": secret is not None,
+                            "reconnect_needed": n}, org_id=oid)
+        app = _org_app(con, oid, connector_id)
+    return {"ok": True, "company_app": app, "reconnect_needed": n}
+
+
+@router.post("/admin/connectors/{connector_id}/company-app/delete")
+def admin_delete_company_app(connector_id: str, admin: dict = Depends(admin_auth)):
+    with db() as con:
+        oid = _caller_org(con, admin)
+        rows = con.run("""delete from kryex.org_connector_apps
+                           where org_id = cast(:o as uuid) and connector_id = cast(:c as uuid) returning client_id""",
+                       o=oid, c=connector_id)
+        if not rows:
+            raise HTTPException(404, "no company app set for this connector")
+        n = _reauth_org_tokens(con, oid, connector_id, "your organization stopped using its own sign-in app — reconnect")
+        policy.audit_event(con, "admin", get_current_admin_email(admin), "connector.company_app_removed",
+                           {"connector_id": connector_id, "reconnect_needed": n}, org_id=oid)
+    return {"ok": True, "reconnect_needed": n}
+
+
 # ── platform admins (Kryex staff): /platform/connectors ───────────────────
 @router.get("/platform/connectors")
 def platform_list_connectors(admin: dict = Depends(platform_admin_auth)):
@@ -672,11 +916,21 @@ def platform_list_connectors(admin: dict = Depends(platform_admin_auth)):
         ready = {r[0] for r in con.run("select provider from kryex.oauth_platform_apps")}
         users = {str(r[0]): r[1] for r in con.run(
             "select connector_id, count(*) from kryex.user_connector_tokens group by connector_id")}
-    for c in cats:
-        c["provider_app_configured"] = c["provider"] in ready
-        c["connected_users"] = users.get(c["id"], 0)
-    providers = [{"id": k, "label": v["label"], "app_configured": k in ready,
+        for c in cats:
+            c["provider_app_configured"] = _platform_ready(c, ready)
+            c["connected_users"] = users.get(c["id"], 0)
+            c["callback_url"] = oauth_broker.redirect_uri_for(_callback_key(c))
+            if c["auth_kind"] == "mcp":
+                conf = c.get("oauth_config") or {}
+                c["sign_in"] = mcp_oauth.summary(conf, mcp_oauth.get_client(con, conf.get("issuer") or ""))
+    providers = [{"id": k, "label": v["label"], "kind": "provider", "app_configured": k in ready,
                   "callback_url": oauth_broker.redirect_uri_for(k)} for k, v in oauth_broker.OAUTH_PROVIDERS.items()]
+    providers += [
+        {"id": "mcp", "label": "Automatic — the MCP server's own sign-in", "kind": "mcp", "app_configured": True,
+         "callback_url": oauth_broker.redirect_uri_for("mcp")},
+        {"id": "custom", "label": "Custom OAuth provider", "kind": "custom", "app_configured": True,
+         "callback_url": oauth_broker.redirect_uri_for("custom")},
+    ]
     return {"connectors": cats, "providers": providers}
 
 
@@ -698,6 +952,13 @@ class PlatformConnectorBody(BaseModel):
     logo: str | None = None        # data:image/...;base64 URL; "" = remove; omitted = keep current
     install_url: str | None = None  # provider app install page; "" = no install step; omitted = keep current
     status: str = "draft"
+    # provider='mcp' (automatic) or 'custom' pick the other sign-in kinds.
+    oauth_authorize_url: str = ""      # custom
+    oauth_token_url: str = ""          # custom
+    oauth_revocation_url: str = ""     # custom, optional
+    oauth_token_auth: str = "body"     # custom: body | basic
+    oauth_client_id: str | None = None      # custom, or mcp without self-registration; omitted = keep
+    oauth_client_secret: str | None = None  # omitted = keep; "" = remove
 
 
 _LOGO_MAX = 200_000   # characters of data: URL (~150 KB image)
@@ -731,7 +992,8 @@ def platform_upsert_connector(body: PlatformConnectorBody, admin: dict = Depends
     slug = body.slug.strip().lower()
     if not _SLUG_RE.match(slug):
         raise HTTPException(400, "slug must be 2-40 chars: lowercase letters, digits, '-'")
-    if body.provider not in oauth_broker.OAUTH_PROVIDERS:
+    kind = body.provider if body.provider in oauth_broker.CALLBACK_KINDS else "provider"
+    if kind == "provider" and body.provider not in oauth_broker.OAUTH_PROVIDERS:
         raise HTTPException(400, f"unknown provider '{body.provider}'")
     if body.status not in ("draft", "published"):
         raise HTTPException(400, "status must be draft|published")
@@ -743,13 +1005,35 @@ def platform_upsert_connector(body: PlatformConnectorBody, admin: dict = Depends
     _check_logo(body.logo)
     for f in ("made_by_url", "docs_url", "support_url", "privacy_url", "install_url"):
         _check_url((getattr(body, f) or "").strip(), f)
+    oauth_config, sign_in = {}, None
+    if kind == "custom":
+        au, tu, ru = body.oauth_authorize_url.strip(), body.oauth_token_url.strip(), body.oauth_revocation_url.strip()
+        if not au or not tu:
+            raise HTTPException(400, "custom sign-in needs an authorize URL and a token URL")
+        for u, f in ((au, "authorize URL"), (tu, "token URL"), (ru, "revocation URL")):
+            _check_url(u, f)
+        for u, f in ((tu, "token URL"), (ru, "revocation URL")):
+            bad = mcp_client.check_endpoint(u, False) if u else None
+            if bad:
+                raise HTTPException(400, f"{f}: {bad['error']}")
+        if body.oauth_token_auth not in ("body", "basic"):
+            raise HTTPException(400, "oauth_token_auth must be body|basic")
+        oauth_config = {"authorize_url": au, "token_url": tu, "revocation_url": ru, "token_auth_style": body.oauth_token_auth}
+    elif kind == "mcp":
+        d = mcp_oauth.discover(body.endpoint.strip())
+        if d["ok"]:
+            oauth_config = d["config"]
+        else:
+            sign_in = {"ok": False, "code": d["code"], "message": d["error"]}
     vals = dict(slug=slug, name=body.name.strip(), tagline=body.tagline.strip(), description=body.description.strip(),
                 provider=body.provider, endpoint=body.endpoint.strip(), scopes=body.scopes.strip(),
                 category=body.category.strip(), made_by=body.made_by.strip(), made_by_url=body.made_by_url.strip(),
                 docs_url=body.docs_url.strip(), support_url=body.support_url.strip(),
                 privacy_url=body.privacy_url.strip(),
                 install_url=None if body.install_url is None else body.install_url.strip(),
-                logo=body.logo, status=body.status)
+                logo=body.logo, status=body.status, auth_kind=kind, oauth_config=json.dumps(oauth_config),
+                oauth_client_id=("" if kind == "provider" else
+                                 None if body.oauth_client_id is None else body.oauth_client_id.strip()))
     with db() as con:
         clash = con.run("select id from kryex.connector_catalog where slug = :s", s=slug)
         if clash and str(clash[0][0]) != (body.id or ""):
@@ -762,6 +1046,8 @@ def platform_upsert_connector(body: PlatformConnectorBody, admin: dict = Depends
                           made_by_url=:made_by_url, docs_url=:docs_url, support_url=:support_url,
                           privacy_url=:privacy_url, install_url=coalesce(cast(:install_url as text), install_url),
                           logo=coalesce(cast(:logo as text), logo),
+                          auth_kind=:auth_kind, oauth_config=cast(:oauth_config as jsonb),
+                          oauth_client_id=coalesce(cast(:oauth_client_id as text), oauth_client_id),
                           status=:status, updated_at=now()
                     where id = cast(:id as uuid) returning id""", id=body.id, **vals)
             if not row:
@@ -770,13 +1056,38 @@ def platform_upsert_connector(body: PlatformConnectorBody, admin: dict = Depends
             row = con.run(
                 """insert into kryex.connector_catalog
                        (slug, name, tagline, description, provider, endpoint, scopes, category, made_by,
-                        made_by_url, docs_url, support_url, privacy_url, install_url, logo, status, created_by)
+                        made_by_url, docs_url, support_url, privacy_url, install_url, logo, status, created_by,
+                        auth_kind, oauth_config, oauth_client_id)
                    values (:slug, :name, :tagline, :description, :provider, :endpoint, :scopes, :category,
                            :made_by, :made_by_url, :docs_url, :support_url, :privacy_url, coalesce(cast(:install_url as text), ''),
-                           coalesce(cast(:logo as text), ''), :status, :by)
+                           coalesce(cast(:logo as text), ''), :status, :by,
+                           :auth_kind, cast(:oauth_config as jsonb), coalesce(cast(:oauth_client_id as text), ''))
                    returning id""", by=admin.get("email", "platform"), **vals)
         cid = str(row[0][0])
+        if kind == "provider":
+            con.run("update kryex.connector_catalog set oauth_client_secret_enc = null, oauth_client_secret_wrap_key_id = null "
+                    "where id = cast(:c as uuid)", c=cid)
+        elif body.oauth_client_secret is not None:
+            sec = body.oauth_client_secret.strip()
+            blob, wrap = crypto_vault.encrypt_secret(con, oauth_broker.PLATFORM_ORG_ID, {"value": sec}) if sec else (None, None)
+            con.run("update kryex.connector_catalog set oauth_client_secret_enc = :b, oauth_client_secret_wrap_key_id = :w "
+                    "where id = cast(:c as uuid)", b=blob, w=wrap, c=cid)
         cat = _catalog_dict(con.run(f"select {_CATALOG_COLS} from kryex.connector_catalog where id = cast(:c as uuid)", c=cid)[0])
+        if kind == "custom" and not cat.get("oauth_client_id"):
+            sign_in = {"ok": False, "code": "no_client", "message": "Enter the client ID of the app you registered with the provider."}
+        if kind == "mcp" and oauth_config:
+            if cat.get("oauth_client_id"):
+                sign_in = {"ok": True, "message": "Sign-in found — using the client you entered.",
+                           **mcp_oauth.summary(oauth_config)}
+            else:
+                # Register Kryex with the server now, so the first person to
+                # click Connect doesn't wait for it (and problems show here).
+                reg = mcp_oauth.ensure_client(con, oauth_config)
+                sign_in = ({"ok": True, "message": ("Kryex registered with " if reg["registered"] else "Kryex is registered with ")
+                            + (oauth_config.get("issuer") or "the server") + ".",
+                            **mcp_oauth.summary(oauth_config, reg["client"])} if reg["ok"]
+                           else {"ok": False, "code": reg["code"], "message": reg["error"],
+                                 **mcp_oauth.summary(oauth_config)})
         if not cat["tools"]:
             # Public MCP servers list tools without sign-in -- fill the
             # catalog right away. Servers that need sign-in (GitHub) get
@@ -786,8 +1097,25 @@ def platform_upsert_connector(body: PlatformConnectorBody, admin: dict = Depends
             if lt.get("ok"):
                 _merge_tools(con, cat, lt["tools"])
         policy.audit_event(con, "admin", admin.get("email", "platform"), "platform.connector.upserted",
-                           {"connector_id": cid, "slug": slug, "status": body.status}, org_id=oauth_broker.PLATFORM_ORG_ID)
-    return {"ok": True, "id": cid}
+                           {"connector_id": cid, "slug": slug, "status": body.status, "auth_kind": kind},
+                           org_id=oauth_broker.PLATFORM_ORG_ID)
+    return {"ok": True, "id": cid, "sign_in": sign_in}
+
+
+class DiscoverBody(BaseModel):
+    endpoint: str
+
+
+@router.post("/platform/connectors/discover")
+def platform_discover_sign_in(body: DiscoverBody, admin: dict = Depends(platform_admin_auth)):
+    """'Check sign-in' in the catalog editor: what the MCP server publishes,
+    without saving or registering anything."""
+    d = mcp_oauth.discover(body.endpoint)
+    if not d["ok"]:
+        return {"ok": False, "code": d["code"], "message": d["error"]}
+    with db() as con:
+        client = mcp_oauth.get_client(con, d["config"]["issuer"])
+    return {"ok": True, **mcp_oauth.summary(d["config"], client)}
 
 
 @router.post("/platform/connectors/{connector_id}/delete")

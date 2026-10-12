@@ -946,11 +946,14 @@ def oauth_providers(admin: dict = Depends(admin_auth)):
 
 
 class McpOAuthStartBody(BaseModel):
-    provider: str
-    client_mode: str = "kryex_identity"   # 'kryex_identity' | 'own_client'
+    provider: str                         # a built-in provider, 'mcp' (automatic) or 'custom'
+    client_mode: str = "kryex_identity"   # 'kryex_identity' | 'own_client' ('mcp': kryex_identity = self-register)
     client_id: str = ""                   # required when client_mode='own_client'
-    client_secret: str = ""               # required when client_mode='own_client'
+    client_secret: str = ""               # required when client_mode='own_client' (optional for 'mcp')
     scopes: str = ""                      # blank = provider's default_scopes
+    authorize_url: str = ""               # 'custom' only
+    token_url: str = ""                   # 'custom' only
+    token_auth: str = "body"              # 'custom' only: body | basic
 
 
 @router.post("/mcp-connections/{connection_id}/oauth/start")
@@ -962,34 +965,73 @@ def start_mcp_oauth(connection_id: str, body: McpOAuthStartBody, admin: dict = D
     (Kryex's own, from server config, or the admin's own, encrypted here)
     is never sent to the browser at any point in this flow, only used
     server-side at /connectors/{provider}/callback."""
-    if body.provider not in oauth_broker.OAUTH_PROVIDERS:
-        raise HTTPException(400, f"unknown provider '{body.provider}'")
+    from . import mcp_oauth
+    provider = body.provider
+    if provider not in oauth_broker.OAUTH_PROVIDERS and provider not in oauth_broker.CALLBACK_KINDS:
+        raise HTTPException(400, f"unknown provider '{provider}'")
     if body.client_mode not in ("kryex_identity", "own_client"):
         raise HTTPException(400, "client_mode must be kryex_identity|own_client")
-    if body.client_mode == "own_client" and not (body.client_id and body.client_secret):
+    if provider == "custom" and body.client_mode != "own_client":
+        raise HTTPException(400, "a custom OAuth provider needs your own client ID and secret")
+    if body.client_mode == "own_client" and not body.client_id.strip():
+        raise HTTPException(400, "client_id is required for 'Use your own OAuth client'")
+    if body.client_mode == "own_client" and provider != "mcp" and not body.client_secret:
         raise HTTPException(400, "client_id and client_secret are required for 'Use your own OAuth client'")
+
+    oauth_config = {}
+    if provider == "custom":
+        au, tu = body.authorize_url.strip(), body.token_url.strip()
+        if not (au.lower().startswith("https://") and tu.lower().startswith("https://")):
+            raise HTTPException(400, "a custom OAuth provider needs https:// authorize and token URLs")
+        bad = mcp_client.check_endpoint(tu, False)
+        if bad:
+            raise HTTPException(400, f"token URL: {bad['error']}")
+        if body.token_auth not in ("body", "basic"):
+            raise HTTPException(400, "token_auth must be body|basic")
+        oauth_config = {"authorize_url": au, "token_url": tu, "token_auth_style": body.token_auth}
 
     with db() as con:
         oid = _caller_org(con, admin)
         owned = con.run(
-            """select 1 from kryex.connections
+            """select endpoint from kryex.connections
                where id = cast(:c as uuid) and org_id = cast(:o as uuid) and type = 'generic_mcp'""",
             c=connection_id, o=oid)
         if not owned:
             raise HTTPException(404, "connection not found")
 
-        if body.client_mode == "kryex_identity":
-            platform_creds = oauth_broker._kryex_identity_creds(con, body.provider)
+        client_mode = body.client_mode
+        if provider == "mcp":
+            # Ask the MCP server itself how to sign in; with no client given,
+            # Kryex registers itself there (once per server).
+            d = mcp_oauth.discover(owned[0][0])
+            if not d["ok"]:
+                raise HTTPException(400, d["error"])
+            oauth_config = d["config"]
+            if client_mode == "kryex_identity":
+                reg = mcp_oauth.ensure_client(con, oauth_config)
+                if not reg["ok"]:
+                    raise HTTPException(400, reg["error"] + (" Choose 'Use your own OAuth client' instead."
+                                                             if reg["code"] == "no_registration" else ""))
+                client_mode, client_id = "dcr", reg["client"]["client_id"]
+            else:
+                client_id = body.client_id.strip()
+        elif client_mode == "kryex_identity":
+            platform_creds = oauth_broker._kryex_identity_creds(con, provider)
             if not platform_creds:
-                raise HTTPException(400, f"Kryex doesn't have its own registered app for '{body.provider}' yet -- use 'Use your own OAuth client' instead")
-        client_id = body.client_id if body.client_mode == "own_client" else oauth_broker._kryex_identity_creds(con, body.provider)[0]
-        oauth_broker.store_client(con, oid, connection_id, body.provider, body.client_mode,
-                                   client_id, body.client_secret, body.scopes)
+                raise HTTPException(400, f"Kryex doesn't have its own registered app for '{provider}' yet -- use 'Use your own OAuth client' instead")
+            client_id = platform_creds[0]
+        else:
+            client_id = body.client_id.strip()
+        oauth_broker.store_client(con, oid, connection_id, provider, client_mode,
+                                   client_id, body.client_secret, body.scopes, oauth_config=oauth_config)
         con.run("update kryex.connections set auth_mode = 'oauth' where id = cast(:c as uuid)", c=connection_id)
         state, challenge = oauth_broker.create_state(con, connection_id, oid, get_current_admin_email(admin))
         policy.audit_event(con, "admin", get_current_admin_email(admin), "mcp_connection.oauth_start",
-                           {"connection_id": connection_id, "provider": body.provider, "client_mode": body.client_mode})
-    authorize_url = oauth_broker.build_authorize_url(body.provider, client_id, state, challenge, body.scopes)
+                           {"connection_id": connection_id, "provider": provider, "client_mode": client_mode})
+        client = oauth_broker.resolve_row_client(con, oid, oauth_broker.get_oauth_row(con, connection_id))
+        if not client["ok"]:
+            raise HTTPException(400, client["error"])
+    authorize_url = oauth_broker.authorize_url_cfg(client["cfg"], client["client_id"], state, challenge, body.scopes)
     return {"ok": True, "authorize_url": authorize_url}
 
 
