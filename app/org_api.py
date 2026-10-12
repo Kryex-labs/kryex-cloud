@@ -322,7 +322,10 @@ def list_connections(admin: dict = Depends(admin_auth)):
                                 and g.resource_id in (
                                   select cast(ct.id as text) from kryex.connection_tools ct
                                    where ct.connection_id = c.id))))     as grants,
-                      c.classifier_model_key
+                      c.classifier_model_key,
+                      c.auth_mode,
+                      (select co.status from kryex.connection_oauth co
+                        where co.connection_id = c.id)                as oauth_status
                  from kryex.connections c
                 where c.org_id = cast(:org as uuid)
                 order by c.name""", org=oid)
@@ -336,7 +339,13 @@ def list_connections(admin: dict = Depends(admin_auth)):
              "last_introspected_at": str(r[6]) if r[6] else None,
              "credentials": _safe_creds(r[3], r[7] or {}),
              "tools": r[8], "grants": r[9],
-             "classifier_model_key": r[10] or ""} for r in rows]
+             "classifier_model_key": r[10] or "",
+             # OAuth servers: whether sign-in actually finished. A row is
+             # created before the admin leaves for the provider's consent
+             # screen, so a declined/abandoned sign-in leaves one behind --
+             # the console shows it as "sign-in not finished" with Remove.
+             "auth_mode": r[11] or "headers",
+             "oauth_status": r[12]} for r in rows]
 
 
 class ConnUpdateBody(BaseModel):
