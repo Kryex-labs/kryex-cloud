@@ -677,7 +677,7 @@ class PlatformConnectorBody(BaseModel):
     docs_url: str = ""
     support_url: str = ""
     privacy_url: str = ""
-    install_url: str = ""          # provider app install page; blank = no install step
+    install_url: str | None = None  # provider app install page; "" = no install step; omitted = keep current
     status: str = "draft"
 
 
@@ -701,12 +701,13 @@ def platform_upsert_connector(body: PlatformConnectorBody, admin: dict = Depends
     if err:
         raise HTTPException(400, err["error"])
     for f in ("made_by_url", "docs_url", "support_url", "privacy_url", "install_url"):
-        _check_url(getattr(body, f).strip(), f)
+        _check_url((getattr(body, f) or "").strip(), f)
     vals = dict(slug=slug, name=body.name.strip(), tagline=body.tagline.strip(), description=body.description.strip(),
                 provider=body.provider, endpoint=body.endpoint.strip(), scopes=body.scopes.strip(),
                 category=body.category.strip(), made_by=body.made_by.strip(), made_by_url=body.made_by_url.strip(),
                 docs_url=body.docs_url.strip(), support_url=body.support_url.strip(),
-                privacy_url=body.privacy_url.strip(), install_url=body.install_url.strip(), status=body.status)
+                privacy_url=body.privacy_url.strip(),
+                install_url=None if body.install_url is None else body.install_url.strip(), status=body.status)
     with db() as con:
         clash = con.run("select id from kryex.connector_catalog where slug = :s", s=slug)
         if clash and str(clash[0][0]) != (body.id or ""):
@@ -717,7 +718,8 @@ def platform_upsert_connector(body: PlatformConnectorBody, admin: dict = Depends
                       set slug=:slug, name=:name, tagline=:tagline, description=:description, provider=:provider,
                           endpoint=:endpoint, scopes=:scopes, category=:category, made_by=:made_by,
                           made_by_url=:made_by_url, docs_url=:docs_url, support_url=:support_url,
-                          privacy_url=:privacy_url, install_url=:install_url, status=:status, updated_at=now()
+                          privacy_url=:privacy_url, install_url=coalesce(cast(:install_url as text), install_url),
+                          status=:status, updated_at=now()
                     where id = cast(:id as uuid) returning id""", id=body.id, **vals)
             if not row:
                 raise HTTPException(404, "connector not found")
@@ -727,7 +729,7 @@ def platform_upsert_connector(body: PlatformConnectorBody, admin: dict = Depends
                        (slug, name, tagline, description, provider, endpoint, scopes, category, made_by,
                         made_by_url, docs_url, support_url, privacy_url, install_url, status, created_by)
                    values (:slug, :name, :tagline, :description, :provider, :endpoint, :scopes, :category,
-                           :made_by, :made_by_url, :docs_url, :support_url, :privacy_url, :install_url, :status, :by)
+                           :made_by, :made_by_url, :docs_url, :support_url, :privacy_url, coalesce(cast(:install_url as text), ''), :status, :by)
                    returning id""", by=admin.get("email", "platform"), **vals)
         cid = str(row[0][0])
         cat = _catalog_dict(con.run(f"select {_CATALOG_COLS} from kryex.connector_catalog where id = cast(:c as uuid)", c=cid)[0])
