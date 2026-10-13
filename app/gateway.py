@@ -13,6 +13,7 @@ Anthropic-style upstreams) → record usage + bump quota counter.
 import base64
 import hashlib
 import json
+import logging
 import os
 import queue
 import threading
@@ -27,6 +28,8 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from .main import PUB_KEY_PEM, db, decode_license
 from . import quota as _quota
 from . import notify as _notify
+
+log = logging.getLogger("kryex.gateway")
 
 router = APIRouter()
 
@@ -348,12 +351,24 @@ def _cached_tokens(u):
         return None
 
 
-def _record(user_id, model_key, tin, tout, t0, status="ok", bd=None, cached=None):
+def _record(user_id, model_key, tin, tout, t0, status="ok", bd=None, cached=None, cache_write=None):
     try:
         with db() as con:
             ms = int((time.time()-t0)*1000)
             done = False
-            if cached is not None:
+            if cache_write is not None:
+                try:
+                    con.run("""insert into kryex.gateway_usage
+                                 (user_id, model, tokens_in, tokens_out, duration_ms, status,
+                                  sys_prompt_tokens, sys_tools_tokens, mcp_tools_tokens, tokens_cached, tokens_cache_write)
+                               values (:u,:m,:i,:o,:ms,:s,:sp,:st,:mt,:tc,:tw)""",
+                            u=user_id, m=model_key, i=tin, o=tout, ms=ms, s=status,
+                            sp=(bd or {}).get("sys"), st=(bd or {}).get("tools"), mt=(bd or {}).get("mcp"),
+                            tc=cached or 0, tw=cache_write)
+                    done = True
+                except Exception:
+                    pass   # migration 038 not applied yet: record without the write count below
+            if not done and cached is not None:
                 try:
                     con.run("""insert into kryex.gateway_usage
                                  (user_id, model, tokens_in, tokens_out, duration_ms, status,
@@ -648,22 +663,31 @@ def _openai_messages_to_anthropic(messages):
 # repeated once without it, so an upstream that does not support it degrades to exactly the old behaviour.
 ANTHROPIC_PROMPT_CACHE = os.environ.get("KRYEX_ANTHROPIC_CACHE", "1") != "0"
 _CACHE_MARK = {"type": "ephemeral"}
+# Lifetime of the STABLE prefix (tools + system prompt) on Anthropic's own API. The default 5 minutes is refreshed on every
+# hit, but an agent session routinely pauses longer than that (the user reads a diff, answers an approval, goes for tea),
+# and every pause then re-writes the whole ~20k-token prefix at 1.25x. A 1-hour write costs 2x once and survives those
+# pauses. The moving tail (the last message) stays on the cheaper 5-minute TTL: it changes every call anyway. Anthropic
+# requires longer-TTL breakpoints before shorter ones, which tools -> system -> messages already satisfies.
+# KRYEX_ANTHROPIC_PREFIX_TTL=5m restores the old behaviour without a release.
+ANTHROPIC_PREFIX_TTL = (os.environ.get("KRYEX_ANTHROPIC_PREFIX_TTL", "1h") or "").strip().lower()
 
 
-def _with_prompt_cache(up: dict) -> dict:
-    """A copy of an Anthropic Messages request with cache breakpoints added. The input is never modified."""
+def _with_prompt_cache(up: dict, prefix_ttl: str | None = None) -> dict:
+    """A copy of an Anthropic Messages request with cache breakpoints added. The input is never modified.
+    prefix_ttl ("1h") applies to the tools and system breakpoints only; None keeps the default 5-minute lifetime."""
     out = dict(up)
+    pmark = dict(_CACHE_MARK, ttl=prefix_ttl) if prefix_ttl and prefix_ttl != "5m" else dict(_CACHE_MARK)
     tools = out.get("tools")
     if isinstance(tools, list) and tools and isinstance(tools[-1], dict):
         tools = list(tools)
-        tools[-1] = dict(tools[-1], cache_control=dict(_CACHE_MARK))
+        tools[-1] = dict(tools[-1], cache_control=dict(pmark))
         out["tools"] = tools
     system = out.get("system")
     if isinstance(system, str) and system.strip():
-        out["system"] = [{"type": "text", "text": system, "cache_control": dict(_CACHE_MARK)}]
+        out["system"] = [{"type": "text", "text": system, "cache_control": dict(pmark)}]
     elif isinstance(system, list) and system and isinstance(system[-1], dict) and system[-1].get("type") == "text" and system[-1].get("text"):
         system = list(system)
-        system[-1] = dict(system[-1], cache_control=dict(_CACHE_MARK))
+        system[-1] = dict(system[-1], cache_control=dict(pmark))
         out["system"] = system
     msgs = out.get("messages")
     if isinstance(msgs, list) and msgs and isinstance(msgs[-1], dict):
@@ -701,6 +725,47 @@ def _anthropic_usage(u: dict):
     return fresh + read + wrote, int(u.get("output_tokens") or 0), read
 
 
+def _anthropic_cache_write(u: dict) -> int:
+    """Tokens WRITTEN to the cache in this call (1.25x base price at 5 minutes, 2x at 1 hour): needed to know real spend."""
+    u = u or {}
+    return int(u.get("cache_creation_input_tokens") or 0)
+
+
+def _log_anthropic_cache(model_key: str, total: int, cached: int, wrote: int, out_tokens: int) -> None:
+    """One line per Claude call so cache behaviour can be checked from the server log (grep "anthropic-cache:")."""
+    try:
+        fresh = max(0, total - cached - wrote)
+        hit = (100.0 * cached / total) if total else 0.0
+        log.info("anthropic-cache: model=%s prompt=%d read=%d written=%d fresh=%d hit=%.0f%% out=%d",
+                 model_key, total, cached, wrote, fresh, hit, out_tokens)
+    except Exception:
+        pass
+
+
+_RETRYABLE_STATUS = (429, 529)      # rate limited / overloaded: one shared key serves every user
+_MAX_UPSTREAM_RETRIES = 2
+
+
+def _post_with_backoff(url, headers, payload, stream):
+    """POST to the upstream, retrying 429/529 up to twice with the server's retry-after (capped at 8s). Everything
+    else is returned as-is; a request that never got an answer raises like a plain requests.post."""
+    for attempt in range(_MAX_UPSTREAM_RETRIES + 1):
+        r = requests.post(url, headers=headers, json=payload, stream=stream, timeout=_UPSTREAM_TIMEOUT)
+        if r.status_code not in _RETRYABLE_STATUS or attempt == _MAX_UPSTREAM_RETRIES:
+            return r
+        try:
+            wait = float((getattr(r, "headers", None) or {}).get("retry-after") or 0)
+        except (TypeError, ValueError):
+            wait = 0.0
+        wait = min(8.0, max(1.0, wait or (2.0 * (attempt + 1))))
+        try:
+            r.close()
+        except Exception:
+            pass
+        time.sleep(wait)
+    return r
+
+
 def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
                      user_id, model_key, t0, quota_info=None, extra_headers=None, breakdown=None):
     msgs, system = _openai_messages_to_anthropic(body.get("messages"))
@@ -734,14 +799,18 @@ def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
             url = f"{url}?api-version={api_version}"
     headers.update(extra_headers or {})      # custom headers (APIM, corporate gateways)
 
-    payload = _with_prompt_cache(up) if ANTHROPIC_PROMPT_CACHE else up
+    # The 1-hour prefix only on Anthropic's own API (Azure/Bedrock deployments keep the default until verified there).
+    prefix_ttl = ANTHROPIC_PREFIX_TTL if ("anthropic.com" in url and ANTHROPIC_PREFIX_TTL == "1h") else None
+    payload = _with_prompt_cache(up, prefix_ttl) if ANTHROPIC_PROMPT_CACHE else up
     try:
-        r = requests.post(url, headers=headers, json=payload,
-                          stream=up["stream"], timeout=_UPSTREAM_TIMEOUT)
+        r = _post_with_backoff(url, headers, payload, up["stream"])
+        if r.status_code == 400 and payload is not up and prefix_ttl and "ttl" in (r.text or "").lower():
+            # The longer lifetime is refused: keep caching, default lifetime.
+            payload = _with_prompt_cache(up)
+            r = _post_with_backoff(url, headers, payload, up["stream"])
         if r.status_code == 400 and payload is not up and "cache" in (r.text or "").lower():
             # This upstream refuses cache breakpoints: send the plain request, exactly as before caching existed.
-            r = requests.post(url, headers=headers, json=up,
-                              stream=up["stream"], timeout=_UPSTREAM_TIMEOUT)
+            r = _post_with_backoff(url, headers, up, up["stream"])
     except requests.RequestException as e:
         _record(user_id, model_key, 0, 0, t0, "upstream_error", bd=breakdown)
         raise HTTPException(502, f"Upstream unreachable: {e.__class__.__name__}")
@@ -768,7 +837,9 @@ def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
             "function": {"name": b.get("name") or "", "arguments": json.dumps(b.get("input") or {})},
         } for b in data.get("content", []) if b.get("type") == "tool_use"]
         tin, tout, cached = _anthropic_usage(data.get("usage"))
-        _record(user_id, model_key, tin, tout, t0, bd=breakdown, cached=cached)
+        wrote = _anthropic_cache_write(data.get("usage"))
+        _record(user_id, model_key, tin, tout, t0, bd=breakdown, cached=cached, cache_write=wrote)
+        _log_anthropic_cache(model_key, tin, cached, wrote, tout)
         message = {"role": "assistant", "content": text}
         if tool_calls:
             message["tool_calls"] = tool_calls
@@ -792,7 +863,7 @@ def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
         ) + "\n\n").encode()
 
     def pump():
-        tin = tout = cached = 0
+        tin = tout = cached = wrote = 0
         stop_reason = "end_turn"
         # index (Anthropic's content-block index) -> {"tool_call_index": N}.
         # Anthropic emits potentially several content blocks (text and/or
@@ -837,7 +908,9 @@ def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
                         if txt:
                             yield chunk({"content": txt})
                 elif et == "message_start":
-                    tin, _o, cached = _anthropic_usage((ev.get("message") or {}).get("usage"))
+                    _mu = (ev.get("message") or {}).get("usage")
+                    tin, _o, cached = _anthropic_usage(_mu)
+                    wrote = _anthropic_cache_write(_mu)
                 elif et == "message_delta":
                     _du = ev.get("usage") or {}
                     tout = int(_du.get("output_tokens") or tout)
@@ -845,6 +918,7 @@ def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
                         _t2, _o2, _c2 = _anthropic_usage(_du)        # the final, cumulative numbers, when the upstream sends them
                         if _t2:
                             tin, cached = _t2, _c2
+                            wrote = _anthropic_cache_write(_du) or wrote
                     sr = (ev.get("delta") or {}).get("stop_reason")
                     if sr:
                         stop_reason = sr
@@ -855,7 +929,8 @@ def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
                 yield ("data: " + json.dumps({"kryex_quota": quota_info}) + "\n\n").encode()
             yield b"data: [DONE]\n\n"
         finally:
-            _record(user_id, model_key, tin, tout, t0, bd=breakdown, cached=cached)
+            _record(user_id, model_key, tin, tout, t0, bd=breakdown, cached=cached, cache_write=wrote)
+            _log_anthropic_cache(model_key, tin, cached, wrote, tout)
     return StreamingResponse(pump(), media_type="text/event-stream")
 
 
