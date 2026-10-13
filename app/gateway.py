@@ -24,7 +24,7 @@ import requests
 from fastapi import APIRouter, Depends, HTTPException, Header, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from .main import PUB_KEY_PEM, db
+from .main import PUB_KEY_PEM, db, decode_license
 from . import quota as _quota
 from . import notify as _notify
 
@@ -42,7 +42,7 @@ def license_user(authorization: str = Header(...)) -> dict:
     if not authorization.startswith("Bearer "):
         raise HTTPException(401, "Bearer license required")
     try:
-        claims = jwt.decode(authorization[7:], PUB_KEY_PEM, algorithms=["RS256"])
+        claims = decode_license(authorization[7:])
     except jwt.ExpiredSignatureError:
         raise HTTPException(401, "License expired — sign in again")
     except Exception:

@@ -47,6 +47,60 @@ def _load_pem(env_name: str, path_name: str, default_path: str) -> str:
 PRIV_KEY_PEM   = _load_pem("JWT_PRIVATE_KEY_PEM", "JWT_PRIVATE_KEY_PATH", "keys/jwt_private.pem")
 PUB_KEY_PEM    = _load_pem("JWT_PUBLIC_KEY_PEM", "JWT_PUBLIC_KEY_PATH", "keys/jwt_public.pem")
 
+
+# ── License signing key ring ───────────────────────────────────────────────
+# Every license carries a `kid` (key id = first 16 hex chars of the SHA-256
+# of the public key PEM), so the signing key can be ROTATED without signing
+# anyone out: set the new pair as JWT_PRIVATE/PUBLIC_KEY_PEM, move the old
+# public key to JWT_PREVIOUS_PUBLIC_KEY_PEM, and set
+# JWT_PREVIOUS_KEY_VALID_UNTIL (unix seconds, ~25 h ahead = one license
+# lifetime + slack). Licenses signed with the old key keep working until
+# then and are replaced by the client's normal renewal; after it, the old
+# key is refused. Only PUBLIC keys are kept for verification.
+def _kid(pub_pem: str) -> str:
+    import hashlib as _hashlib
+    return _hashlib.sha256(pub_pem.strip().encode()).hexdigest()[:16]
+
+
+LICENSE_KID = _kid(PUB_KEY_PEM)
+_PREV_PUB_PEM = os.environ.get("JWT_PREVIOUS_PUBLIC_KEY_PEM", "").strip()
+try:
+    _PREV_UNTIL = float(os.environ.get("JWT_PREVIOUS_KEY_VALID_UNTIL", "0") or 0)
+except ValueError:
+    _PREV_UNTIL = 0.0
+
+
+def license_verification_keys() -> list:
+    """[(kid, public_pem)] currently accepted: the signing key, plus the
+    previous key until its cutoff."""
+    keys = [(LICENSE_KID, PUB_KEY_PEM)]
+    if _PREV_PUB_PEM and time.time() < _PREV_UNTIL:
+        keys.append((_kid(_PREV_PUB_PEM), _PREV_PUB_PEM))
+    return keys
+
+
+def decode_license(token: str) -> dict:
+    """Verify a license JWT against the key ring (RS256 only). A token with a
+    kid must match an accepted key; a token without one (issued before key
+    ids existed) is tried against every accepted key. Raises jwt errors."""
+    keys = license_verification_keys()
+    try:
+        kid = jwt.get_unverified_header(token).get("kid")
+    except jwt.PyJWTError:
+        raise jwt.InvalidTokenError("malformed license")
+    candidates = [pem for k, pem in keys if k == kid] if kid else [pem for _, pem in keys]
+    if not candidates:
+        raise jwt.InvalidTokenError("license signed with a key that is no longer accepted")
+    last = None
+    for pem in candidates:
+        try:
+            return jwt.decode(token, pem, algorithms=["RS256"])
+        except jwt.ExpiredSignatureError:
+            raise
+        except jwt.PyJWTError as e:
+            last = e
+    raise last or jwt.InvalidTokenError("invalid license")
+
 LICENSE_TTL_HOURS = 24          # extension refreshes daily; 72 h offline grace is client-side
 DEFAULT_TIER      = "free"
 
@@ -284,7 +338,7 @@ def issue_license(user_id: str, email: str, tier: str,
         claims["device_id"] = device_id
     if org_id:
         claims["org_id"] = str(org_id)
-    return jwt.encode(claims, PRIV_KEY_PEM, algorithm="RS256")
+    return jwt.encode(claims, PRIV_KEY_PEM, algorithm="RS256", headers={"kid": LICENSE_KID})
 
 
 def _register_device(con, user_id: str, device_id: str, meta: dict, ip: str) -> None:
@@ -335,7 +389,10 @@ def health():
 
 @app.get("/license/public-key")
 def public_key():
-    return {"alg": "RS256", "pem": PUB_KEY_PEM}
+    """The current signing key (`pem`, `kid`) plus every key still accepted
+    (`keys`), so clients can verify licenses and pin keys by id."""
+    return {"alg": "RS256", "pem": PUB_KEY_PEM, "kid": LICENSE_KID,
+            "keys": [{"kid": k, "pem": p} for k, p in license_verification_keys()]}
 
 
 class SignupRequestBody(BaseModel):
