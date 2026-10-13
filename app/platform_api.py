@@ -136,6 +136,29 @@ def signup_detail(user_id: str):
     return d
 
 
+@router.get("/model-health", dependencies=[Depends(platform_admin_auth)])
+def model_health_overview(hours: int = 24):
+    """Every model's calls, failures and prompt-cache hit rate over the window,
+    plus open and recently resolved model incidents (app/model_health.py)."""
+    from . import model_health
+    hours = max(1, min(int(hours or 24), 24 * 30))
+    with db() as con:
+        return model_health.overview(con, hours)
+
+
+@router.post("/model-health/{incident_id}/resolve")
+def model_health_resolve(incident_id: int, admin: dict = Depends(platform_admin_auth)):
+    from . import model_health
+    with db() as con:
+        ok = model_health.resolve(con, incident_id, by=admin.get("email") or "platform")
+        if ok:
+            policy.audit_event(con, "admin", admin.get("email") or "platform", "platform.model_incident.resolved",
+                               {"incident_id": incident_id}, org_id=policy.DEFAULT_ORG)
+    if not ok:
+        raise HTTPException(404, "No open incident with that id")
+    return {"ok": True}
+
+
 class OnboardTenantBody(BaseModel):
     org_name: str
     admin_email: str

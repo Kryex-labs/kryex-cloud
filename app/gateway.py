@@ -28,6 +28,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from .main import PUB_KEY_PEM, db, decode_license
 from . import quota as _quota
 from . import notify as _notify
+from . import model_health as _model_health
 
 log = logging.getLogger("kryex.gateway")
 
@@ -351,6 +352,13 @@ def _cached_tokens(u):
         return None
 
 
+def _upstream_failed(user_id, model_key, t0, breakdown, status, text):
+    """Book a failed upstream call and let the model-call doctor classify it
+    (incidents + staff alerts for Kryex-managed models; app/model_health.py)."""
+    _record(user_id, model_key, 0, 0, t0, "upstream_error", bd=breakdown)
+    _model_health.note_failure(db, model_key, user_id, status, text)
+
+
 def _record(user_id, model_key, tin, tout, t0, status="ok", bd=None, cached=None, cache_write=None):
     try:
         with db() as con:
@@ -403,6 +411,8 @@ def _record(user_id, model_key, tin, tout, t0, status="ok", bd=None, cached=None
             _quota.charge(con, user_id, model_key, tin + tout)
     except Exception:
         pass   # accounting must never break a completion
+    if status == "ok":
+        _model_health.note_success(db, model_key)
 
 
 def _est(txt) -> int:
@@ -498,10 +508,10 @@ def _proxy_openai(body, base_url, upstream_model, api_key, user_id, model_key, t
         r = requests.post(url, headers=headers,
                           json=up_body, stream=stream, timeout=_UPSTREAM_TIMEOUT)
     except requests.RequestException as e:
-        _record(user_id, model_key, 0, 0, t0, "upstream_error", bd=breakdown)
+        _upstream_failed(user_id, model_key, t0, breakdown, 0, f"unreachable: {e.__class__.__name__}: {e}")
         raise HTTPException(502, f"Upstream unreachable: {e.__class__.__name__}")
     if r.status_code != 200:
-        _record(user_id, model_key, 0, 0, t0, "upstream_error", bd=breakdown)
+        _upstream_failed(user_id, model_key, t0, breakdown, r.status_code, r.text or "")
         raise _upstream_error(r)
 
     if not stream:
@@ -875,10 +885,10 @@ def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
             # This upstream refuses cache breakpoints: send the plain request, exactly as before caching existed.
             r = _post_with_backoff(url, headers, up, up["stream"])
     except requests.RequestException as e:
-        _record(user_id, model_key, 0, 0, t0, "upstream_error", bd=breakdown)
+        _upstream_failed(user_id, model_key, t0, breakdown, 0, f"unreachable: {e.__class__.__name__}: {e}")
         raise HTTPException(502, f"Upstream unreachable: {e.__class__.__name__}")
     if r.status_code != 200:
-        _record(user_id, model_key, 0, 0, t0, "upstream_error", bd=breakdown)
+        _upstream_failed(user_id, model_key, t0, breakdown, r.status_code, r.text or "")
         raise _upstream_error(r)
 
     created = int(datetime.now(timezone.utc).timestamp())
@@ -1166,10 +1176,10 @@ def _proxy_gemini(body, base_url, upstream_model, api_key, user_id, model_key, t
         r = requests.post(url, headers={"Content-Type": "application/json", **(extra_headers or {})}, json=up,
                           stream=stream, timeout=_UPSTREAM_TIMEOUT)
     except requests.RequestException as e:
-        _record(user_id, model_key, 0, 0, t0, "upstream_error", bd=breakdown)
+        _upstream_failed(user_id, model_key, t0, breakdown, 0, f"unreachable: {e.__class__.__name__}: {e}")
         raise HTTPException(502, f"Upstream unreachable: {e.__class__.__name__}")
     if r.status_code != 200:
-        _record(user_id, model_key, 0, 0, t0, "upstream_error", bd=breakdown)
+        _upstream_failed(user_id, model_key, t0, breakdown, r.status_code, r.text or "")
         raise _upstream_error(r)
 
     created = int(datetime.now(timezone.utc).timestamp())
