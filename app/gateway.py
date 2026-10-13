@@ -1171,16 +1171,23 @@ def _approval_org(con, cid) -> str:
     return _policy.DEFAULT_ORG
 
 
-def _find_connection(con, ref: str):
-    """Accept a connection by name or uuid; active only."""
+def _user_org(con, user_id: str) -> str:
+    row = con.run("select org_id from kryex.profiles where user_id = cast(:u as uuid)", u=user_id)
+    return str(row[0][0]) if row and row[0][0] else _policy.DEFAULT_ORG
+
+
+def _find_connection(con, ref: str, user_id: str):
+    """Accept a connection by name or uuid; active only; the caller's org only
+    (the same set their manifest lists -- see _find_connection_and_tool)."""
     rows = con.run(
         """select id, name, credentials, type from kryex.connections
             where status = 'active'
-              and (name = :ref or cast(id as text) = :ref)""", ref=ref)
+              and (name = :ref or cast(id as text) = :ref)
+              and org_id = cast(:o as uuid)""", ref=ref, o=_user_org(con, user_id))
     return rows[0] if rows else None
 
 
-def _find_connection_and_tool(con, ref: str, tool: str):
+def _find_connection_and_tool(con, ref: str, tool: str, user_id: str):
     """tool_call()'s hot-path lookup, merged into one round-trip instead of
     two (find_connection, then a separate connection_tools query) — one of
     several such merges made after real production timing showed the
@@ -1192,15 +1199,22 @@ def _find_connection_and_tool(con, ref: str, tool: str):
     'tool doesn't exist on this connection' can still be told apart from a
     single row (tool columns come back NULL in the former case) — same
     distinction the two-query version made via two separate 404s."""
+    # Only the CALLER'S org's connections -- the same set their manifest
+    # lists. Before, a name was matched across every tenant and the first
+    # row won (access still needed the caller's own grant, but another
+    # org's same-named connection could shadow theirs). Still one round trip.
     rows = con.run(
         """select c.id, c.name, c.credentials, c.type,
-                  ct.id, ct.status, ct.op_class
+                  ct.id, ct.status, ct.op_class, c.org_id
              from kryex.connections c
              left join kryex.connection_tools ct
                on ct.connection_id = c.id and ct.tool_name = :tool
             where c.status = 'active'
-              and (c.name = :ref or cast(c.id as text) = :ref)""",
-        ref=ref, tool=tool)
+              and (c.name = :ref or cast(c.id as text) = :ref)
+              and c.org_id = coalesce((select p.org_id from kryex.profiles p
+                                        where p.user_id = cast(:u as uuid)),
+                                      cast(:default_org as uuid))""",
+        ref=ref, tool=tool, u=user_id, default_org=_policy.DEFAULT_ORG)
     return rows[0] if rows else None
 
 
@@ -1635,11 +1649,13 @@ def tool_call(body: dict, user: dict = Depends(license_user)):
         raise HTTPException(400, "connection and tool required")
 
     with db() as con:
-        row = _find_connection_and_tool(con, ref, tool)
+        row = _find_connection_and_tool(con, ref, tool, user["sub"])
         if not row:
             raise HTTPException(404, f"unknown connection '{ref}'")
-        cid, cname, creds, ctype, tool_id, tool_status, tool_op_class = row
+        cid, cname, creds, ctype, tool_id, tool_status, tool_op_class, conn_org = row
         cid = str(cid)
+        # Every decision audited below belongs to the caller's org.
+        _policy.set_audit_org(conn_org)
         if tool_id is None:
             raise HTTPException(404, f"unknown tool '{tool}' on '{cname}'")
         if tool_status != "active":
@@ -1761,7 +1777,8 @@ def tool_access_request(body: dict, user: dict = Depends(license_user)):
     if capability not in _policy.CAP:
         raise HTTPException(400, "bad capability")
     with db() as con:
-        row = _find_connection(con, ref)
+        _policy.set_audit_org(_user_org(con, user["sub"]))
+        row = _find_connection(con, ref, user["sub"])
         if not row:
             raise HTTPException(404, f"unknown connection '{ref}'")
         cid, cname = str(row[0]), row[1]
@@ -1828,6 +1845,7 @@ def local_tool_denied(body: dict, user: dict = Depends(license_user)):
     if not tool:
         raise HTTPException(400, "tool required")
     with db() as con:
+        _policy.set_audit_org(_user_org(con, user["sub"]))
         _policy.audit_event(
             con, "agent", user.get("email", user["sub"]), "tool.decision",
             {"tool": tool, "decision": "deny", "reason": reason,

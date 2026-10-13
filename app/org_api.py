@@ -1035,6 +1035,43 @@ def start_mcp_oauth(connection_id: str, body: McpOAuthStartBody, admin: dict = D
     return {"ok": True, "authorize_url": authorize_url}
 
 
+@router.post("/mcp-connections/{connection_id}/oauth/reconnect")
+def reconnect_mcp_oauth(connection_id: str, admin: dict = Depends(admin_auth)):
+    """Sign in again on an EXISTING OAuth server with the same sign-in setup
+    (provider, client, scopes) -- for an expired or revoked shared sign-in,
+    or a sign-in that was never finished. The current token keeps working
+    (if it still does) until the new sign-in replaces it."""
+    from . import mcp_oauth
+    with db() as con:
+        oid = _caller_org(con, admin)
+        owned = con.run(
+            """select 1 from kryex.connections
+               where id = cast(:c as uuid) and org_id = cast(:o as uuid) and type = 'generic_mcp'""",
+            c=connection_id, o=oid)
+        if not owned:
+            raise HTTPException(404, "connection not found")
+        row = oauth_broker.get_oauth_row(con, connection_id)
+        if not row:
+            raise HTTPException(400, "This server doesn't use a sign-in — nothing to reconnect.")
+        if row["client_mode"] == "dcr":
+            # The server may have forgotten Kryex's registration since.
+            reg = mcp_oauth.ensure_client(con, row["oauth_config"])
+            if not reg["ok"]:
+                raise HTTPException(400, reg["error"])
+            if reg["client"]["client_id"] != row["client_id"]:
+                con.run("update kryex.connection_oauth set client_id = :c where connection_id = cast(:i as uuid)",
+                        c=reg["client"]["client_id"], i=connection_id)
+                row = oauth_broker.get_oauth_row(con, connection_id)
+        client = oauth_broker.resolve_row_client(con, oid, row)
+        if not client["ok"]:
+            raise HTTPException(400, client["error"])
+        state, challenge = oauth_broker.create_state(con, connection_id, oid, get_current_admin_email(admin))
+        policy.audit_event(con, "admin", get_current_admin_email(admin), "mcp_connection.oauth_reconnect_started",
+                           {"connection_id": connection_id, "provider": row["provider"]})
+    url = oauth_broker.authorize_url_cfg(client["cfg"], client["client_id"], state, challenge, row["scopes"])
+    return {"ok": True, "authorize_url": url}
+
+
 @router.get("/mcp-connections/{connection_id}/oauth/status")
 def mcp_oauth_status(connection_id: str, admin: dict = Depends(admin_auth)):
     with db() as con:

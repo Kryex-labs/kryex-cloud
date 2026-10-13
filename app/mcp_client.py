@@ -143,8 +143,32 @@ def _rpc(endpoint: str, headers: dict, body: dict, session_id: str | None,
     if session_id:
         req_headers["Mcp-Session-Id"] = session_id
 
+    # Redirects are never followed blindly: an MCP server could otherwise
+    # bounce Kryex to an internal address (cloud metadata, a private
+    # network) AFTER the SSRF check above passed. Only method-preserving
+    # 307/308 redirects to the SAME origin are followed (a trailing-slash
+    # move, say), each hop re-checked; anything else is reported so the
+    # admin can fix the URL. Credentials therefore never leave the origin
+    # the admin registered.
+    url = endpoint
     try:
-        resp = _HTTP.post(endpoint, headers=req_headers, json=body, timeout=timeout)
+        for _hop in range(4):
+            resp = _HTTP.post(url, headers=req_headers, json=body, timeout=timeout, allow_redirects=False)
+            if resp.status_code not in (301, 302, 303, 307, 308):
+                break
+            from urllib.parse import urljoin, urlparse
+            target = urljoin(url, resp.headers.get("Location", ""))
+            same_origin = urlparse(target)[:2] == urlparse(endpoint)[:2]
+            if resp.status_code not in (307, 308) or not same_origin:
+                return {"ok": False, "error": f"HTTP {resp.status_code}: the server redirected to {target[:200]} — "
+                                              "update the endpoint URL to that address (Kryex doesn't follow redirects "
+                                              "to other addresses)"}
+            err = check_endpoint(target, allow_insecure)
+            if err:
+                return err
+            url = target
+        else:
+            return {"ok": False, "error": "too many redirects"}
     except requests.exceptions.RequestException as e:
         return {"ok": False, "error": f"unreachable: {e}"}
 

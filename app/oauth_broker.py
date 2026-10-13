@@ -746,5 +746,9 @@ def oauth_connection_callback(provider: str, code: str = Query(default=""), stat
             return HTMLResponse(_result_page("Couldn't finish connecting", result["error"], False), status_code=502)
 
         complete_authorization(con, org_id, connection_id, admin_email, result)
+        from . import policy as _policy
+        _policy.audit_event(con, "admin", admin_email, "mcp_connection.oauth_connected",
+                            {"connection_id": connection_id, "provider": provider,
+                             "client_mode": oauth_row["client_mode"]}, org_id=org_id)
 
     return HTMLResponse(_result_page("Connected", "You can close this tab and return to Kryex — the connection is ready.", True))

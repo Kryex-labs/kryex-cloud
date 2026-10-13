@@ -114,9 +114,11 @@ def _caller_org(con, admin: dict | None) -> str:
     no identity behind it cannot be scoped any more precisely than that,
     which is exactly why every admin action taken through it is also
     attributed to the literal "admin" rather than a real person."""
-    if admin and admin.get("org_id"):
-        return admin["org_id"]
-    return _default_org(con)
+    org = admin["org_id"] if admin and admin.get("org_id") else _default_org(con)
+    # Audit events written later in this same endpoint body belong to this
+    # org (policy.set_audit_org explains why this one is safe).
+    _model_policy.set_audit_org(org)
+    return org
 
 
 # Every profiles-backed query in this file scopes through this ONE fragment.

@@ -17,6 +17,7 @@ Design invariants (see migrations/006):
   * every decision is audit-able: resolve() returns the grant that fired and
     a human-readable reason, and audit_event() hash-chains it per session
 """
+import contextvars
 import hashlib
 import json
 
@@ -225,7 +226,7 @@ def _explain_mcp_failure(con, cid: str, error) -> str:
         kind = _ch.classify(err)
         if kind == "auth":
             hint = (f"{name} rejected the shared sign-in. A Kryex admin needs to reconnect it in the admin console "
-                    f"(MCP Servers → {name}). The user can't fix this themselves; do not retry."
+                    f"(MCP Servers → {name} → Reconnect sign-in). The user can't fix this themselves; do not retry."
                     if mode == "oauth" else
                     f"{name} rejected the credentials configured for it. A Kryex admin needs to update them in the "
                     f"admin console (MCP Servers → {name}). The user can't fix this themselves; do not retry.")
@@ -962,11 +963,30 @@ def notify_manifest_changed(user_id: str) -> None:
 
 
 # â”€â”€ Audit â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# The org an audit event belongs to when the caller doesn't pass one.
+# Set by admin_api._caller_org and the gateway's tool-call path INSIDE the
+# endpoint body, then read by audit_event later in the SAME body -- the
+# same copied context, so it works under FastAPI's threadpool dispatch
+# (unlike a ContextVar set inside a Depends() and read in the body, the
+# LIVE INCIDENT documented in admin_api.py). Each request runs in its own
+# copied context, so nothing leaks between requests. Before this, every
+# Model A admin event and agent tool decision was written under
+# DEFAULT_ORG, so another tenant's Audit log page couldn't see them.
+_AUDIT_ORG = contextvars.ContextVar("kryex_audit_org", default=None)
+
+
+def set_audit_org(org_id) -> None:
+    _AUDIT_ORG.set(str(org_id) if org_id else None)
+
+
 def audit_event(con, actor_kind: str, actor_id: str, kind: str,
-                payload: dict, org_id: str = DEFAULT_ORG,
+                payload: dict, org_id: str = None,
                 session_id: str = None, scope_id: str = None):
     """Append one hash-chained event. Chain key = session_id when present,
-    else the org (admin/policy events chain org-wide)."""
+    else the org (admin/policy events chain org-wide). org_id defaults to
+    the org the current request resolved (set_audit_org), else DEFAULT_ORG."""
+    if not org_id:
+        org_id = _AUDIT_ORG.get() or DEFAULT_ORG
     if session_id:
         prev = con.run(
             """select hash from kryex.audit_events

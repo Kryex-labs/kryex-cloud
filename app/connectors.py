@@ -666,8 +666,11 @@ class ConnectorCallBody(BaseModel):
 @router.post("/v1/connectors/{slug}/call")
 def call_my_connector(slug: str, body: ConnectorCallBody, user: dict = Depends(license_user)):
     """Runs one tool as the calling user. Decision order (fail closed):
-    published -> org enabled -> user connected -> tool exists -> tool not
-    blocked by the org -> fresh token -> execute. Every outcome is audited."""
+    published -> org enabled -> user connected -> fresh token -> app
+    installed (GitHub Apps) -> tool exists (re-listed once if new) -> tool
+    not blocked by the org -> execute (one refresh-and-retry if the provider
+    rejects the token; failures diagnosed by connector_health). Every
+    outcome is audited under the user's org."""
     uid = user["sub"]
     actor = user.get("email") or uid
     args_hash = hashlib.sha256(json.dumps(body.arguments, sort_keys=True, default=str).encode()).hexdigest()[:16]
