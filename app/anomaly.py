@@ -3,7 +3,7 @@ Anomaly detection over kryex.audit_events + kryex.devices.
 
 WHAT THIS IS
 ------------
-Five heuristics that surface access patterns worth a human looking at. Every
+Six heuristics that surface access patterns worth a human looking at. Every
 one of them is a QUESTION, not a VERDICT — "does this look like one person,"
 answered from timing and device/IP shape, never a definitive "this is an
 attacker." Framed and labelled that way throughout, because the device
@@ -256,6 +256,31 @@ def revoked_device_retry(con, org_id: str, hours: int) -> list:
     ]
 
 
+def license_tamper(con, org_id: str, hours: int) -> list:
+    """A desktop reported that its license failed the local signature check
+    (POST /license/tamper). Always HIGH: an edited or forged license only
+    happens on purpose, or because something on that machine rewrote it.
+    """
+    rows = con.run(
+        """select actor_id, payload->>'device_id', payload->>'summary',
+                  payload->>'reason', ts
+             from kryex.audit_events
+            where org_id = cast(:org as uuid)
+              and kind = 'license.tamper_detected'
+              and ts > now() - make_interval(hours => :hrs)
+            order by ts desc""",
+        org=org_id, hrs=hours)
+    return [
+        _finding(
+            "license_tamper", SEVERITY_HIGH, None, actor_id,
+            "License tampering detected",
+            f"{summary or 'The license failed its signature check'} "
+            f"(device {(device_id or 'unknown')[:12]}…).",
+            {"device_id": device_id, "reason": reason, "ts": str(ts)})
+        for actor_id, device_id, summary, reason, ts in rows
+    ]
+
+
 # ── Detector 5 — denial spike ────────────────────────────────────────────────
 def denial_spike(con, org_id: str, hours: int) -> list:
     """One person accumulating an unusually high number of policy DENIALS in
@@ -300,7 +325,7 @@ def denial_spike(con, org_id: str, hours: int) -> list:
 
 _DETECTORS = [
     concurrent_devices, ip_churn, new_device_burst,
-    revoked_device_retry, denial_spike,
+    revoked_device_retry, denial_spike, license_tamper,
 ]
 
 

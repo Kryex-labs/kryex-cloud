@@ -636,6 +636,73 @@ def license_status(request: Request):
     }
 
 
+# ── License tamper alerts ────────────────────────────────────────────────────
+# The desktop verifies the license signature locally (kryex_license.py). When
+# a stored license fails that check (edited, forged, or signed by a key the
+# org didn't pin) it reports here. Each report becomes an append-only audit
+# event in the user's org, shows on the console's Security page, and emails
+# the org's active admins. Authenticated with the Supabase session, not the
+# license, because the license is the thing that failed.
+TAMPER_KINDS = {
+    "license_signature_invalid": "The license stored on the device failed its signature check",
+    "license_expiry_edited": "The license expiry stored on the device was edited",
+    "license_rejected_at_sign_in": "The device refused a license that wasn't signed by a trusted key",
+}
+_TAMPER_DAILY_LIMIT = 20
+
+
+class TamperBody(BaseModel):
+    kind: str
+    detail: str = ""
+    kid: str = ""
+    device_id: str = ""
+    app_version: str = ""
+    observed_at: int = 0
+
+
+@app.post("/license/tamper")
+def license_tamper(body: TamperBody, request: Request = None,
+                   authorization: str = Header(...)):
+    if not authorization.lower().startswith("bearer "):
+        raise HTTPException(401, "Missing bearer token")
+    user = verify_supabase_bearer(authorization[7:])
+    if body.kind not in TAMPER_KINDS:
+        raise HTTPException(422, "Unknown report kind")
+    ip = ""
+    try:
+        ip = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip() \
+             or (request.client.host if request and request.client else "")
+    except Exception:
+        pass
+    payload = {"reason": body.kind, "summary": TAMPER_KINDS[body.kind],
+               "detail": (body.detail or "")[:200], "kid": (body.kid or "")[:32],
+               "device_id": (body.device_id or "")[:128], "app_version": (body.app_version or "")[:32],
+               "observed_at": int(body.observed_at or 0), "ip": ip}
+    from . import policy as _policy
+    with db() as con:
+        r = con.run("select org_id::text from kryex.profiles where user_id = :u",
+                    u=user["user_id"])
+        org_id = (r[0][0] if r and r[0][0] else "") or _policy.DEFAULT_ORG
+        n = con.run("""select count(*) from kryex.audit_events
+                        where kind = 'license.tamper_detected' and actor_id = :a
+                          and ts > now() - interval '24 hours'""", a=user["email"])[0][0]
+        if n >= _TAMPER_DAILY_LIMIT:
+            return {"ok": True, "recorded": False}
+        _policy.audit_event(con, "user", user["email"], "license.tamper_detected",
+                            payload, org_id=org_id)
+        try:
+            from . import notify as _notify
+            day = time.strftime("%Y-%m-%d", time.gmtime())
+            for addr in _notify.admins_of(con, org_id):
+                _notify.send_async("license_tamper", addr, {
+                    "user_email": user["email"], "summary": TAMPER_KINDS[body.kind],
+                    "device_label": payload["device_id"][:12], "app_version": payload["app_version"],
+                }, ref=f"tamper-{user['user_id']}-{payload['device_id'][:40]}-{body.kind}-{day}")
+        except Exception:
+            pass
+    return {"ok": True, "recorded": True}
+
+
 class RedeemBody(BaseModel):
     code: str
 
