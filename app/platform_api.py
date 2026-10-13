@@ -111,6 +111,31 @@ def list_tenants():
         for r in rows]}
 
 
+@router.get("/signups", dependencies=[Depends(platform_admin_auth)])
+def list_signups():
+    """Every account across every org (Supabase auth.users), with what Kryex
+    knows about each: devices, activity, org, stage. See app/signups.py."""
+    from . import signups
+    with db() as con:
+        rows = signups.list_signups(con)
+    return {"signups": rows, "generated_at": __import__("time").time()}
+
+
+@router.get("/signups/{user_id}", dependencies=[Depends(platform_admin_auth)])
+def signup_detail(user_id: str):
+    from . import signups
+    import uuid as _uuid
+    try:
+        _uuid.UUID(user_id)
+    except ValueError:
+        raise HTTPException(404, "No such account")
+    with db() as con:
+        d = signups.signup_detail(con, user_id)
+    if not d:
+        raise HTTPException(404, "No such account")
+    return d
+
+
 class OnboardTenantBody(BaseModel):
     org_name: str
     admin_email: str

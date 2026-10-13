@@ -794,6 +794,11 @@ from . import connector_health as _connector_health  # noqa: E402
 # KRYEX_CONNECTOR_HEALTH=1); one worker at a time via an advisory lock.
 _connector_health.start()
 
+from . import signups as _signups  # noqa: E402
+# Staff email for every new account: same rules (Railway only, or
+# KRYEX_SIGNUP_NOTIFY=1; one worker at a time).
+_signups.start()
+
 # CORS: the admin panel (Vercel) calls /admin/* from the browser.
 app.add_middleware(
     CORSMiddleware,

@@ -1,0 +1,295 @@
+"""Sign-ups: everyone who registered, across every org, for Kryex Labs staff.
+
+Registration happens in Supabase Auth (email + password, Google, GitHub), not
+in this service, so nothing here is called at sign-up time. Instead:
+
+  list_signups(con)        every account in auth.users, joined with what Kryex
+                           knows about it: org, profile status, devices
+                           (machine, OS, app version, IP), model calls, tool
+                           calls, feedback. Powers the console's Sign-ups page.
+  signup_detail(con, uid)  one person in depth: devices, recent sign-ins,
+                           daily activity, models and connections used.
+  notify_new_signups(con)  emails Kryex staff once per new account. The email
+                           log's (recipient, kind, ref) uniqueness makes it
+                           exactly-once even across restarts and replicas.
+  start()                  the background loop for the notifier: every 2 min,
+                           one worker at a time, only on Railway (or when
+                           KRYEX_SIGNUP_NOTIFY=1).
+
+Test accounts (.invalid / example.com addresses) are flagged, never emailed.
+Read-only apart from the email log. Nothing here raises into a request path.
+"""
+from __future__ import annotations
+
+import logging
+import os
+import threading
+import time
+
+log = logging.getLogger("kryex.signups")
+
+NOTIFY_EVERY_S = 120
+NOTIFY_LOOKBACK_HOURS = 24          # only accounts this recent are emailed
+ACTIVE_DAYS = 7
+_LIST_LIMIT = 5000
+
+
+def _iso(v):
+    """UTC as 'YYYY-MM-DDTHH:MM:SSZ' -- the shape the console's ago() expects."""
+    if hasattr(v, "astimezone"):
+        from datetime import timezone
+        return v.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return v
+
+
+def _method(app_meta: dict) -> str:
+    app_meta = app_meta if isinstance(app_meta, dict) else {}
+    p = (app_meta.get("provider") or "email").lower()
+    return {"email": "email", "google": "google", "github": "github"}.get(p, p)
+
+
+def _name(user_meta: dict) -> str:
+    m = user_meta if isinstance(user_meta, dict) else {}
+    for k in ("full_name", "name", "user_name", "preferred_username"):
+        v = m.get(k)
+        if isinstance(v, str) and v.strip():
+            return v.strip()[:120]
+    return ""
+
+
+def _avatar(user_meta: dict) -> str:
+    m = user_meta if isinstance(user_meta, dict) else {}
+    v = m.get("avatar_url") or m.get("picture") or ""
+    return v if isinstance(v, str) and v.startswith("https://") else ""
+
+
+def is_test_address(email: str) -> bool:
+    from . import notify
+    a = (email or "").strip().lower()
+    if "@" not in a:
+        return True
+    dom = a.rsplit("@", 1)[1]
+    return dom in notify._TEST_DOMAINS or dom.endswith(notify._TEST_SUFFIXES)
+
+
+def _stage(r: dict) -> str:
+    """Where this person is, in one word the page can colour:
+    deleted | suspended | unconfirmed | not_started | active | idle."""
+    if r["deleted_at"]:
+        return "deleted"
+    if r["profile_status"] == "suspended":
+        return "suspended"
+    if r["method"] == "email" and not r["email_confirmed_at"]:
+        return "unconfirmed"
+    if not r["has_profile"] and not r["devices"]:
+        return "not_started"            # account exists, Kryex Code never signed in
+    last = r["last_active_ts"]
+    if last and time.time() - last < ACTIVE_DAYS * 86400:
+        return "active"
+    return "idle"
+
+
+_LIST_SQL = """
+select u.id::text, u.email, u.created_at, u.email_confirmed_at, u.last_sign_in_at, u.deleted_at,
+       u.raw_app_meta_data, u.raw_user_meta_data,
+       p.user_id is not null, p.status, p.org_id::text, o.name,
+       d.n, d.label, d.platform, d.app_version, d.last_seen, d.last_ip,
+       g.calls_7d, g.calls_total, g.last_call,
+       t.tools_7d, t.tools_30d, t.last_tool,
+       f.n_feedback
+  from auth.users u
+  left join kryex.profiles p on p.user_id = u.id
+  left join kryex.orgs o on o.id = p.org_id
+  left join lateral (
+        select count(*) as n,
+               (array_agg(label order by last_seen_at desc nulls last))[1] as label,
+               (array_agg(platform order by last_seen_at desc nulls last))[1] as platform,
+               (array_agg(app_version order by last_seen_at desc nulls last))[1] as app_version,
+               max(last_seen_at) as last_seen,
+               (array_agg(last_ip order by last_seen_at desc nulls last))[1] as last_ip
+          from kryex.devices dv where dv.user_id = u.id) d on true
+  left join lateral (
+        select count(*) filter (where ts > now() - interval '7 days') as calls_7d,
+               count(*) as calls_total, max(ts) as last_call
+          from kryex.gateway_usage gu where gu.user_id = u.id) g on true
+  left join lateral (
+        select count(*) filter (where ts > now() - interval '7 days') as tools_7d,
+               count(*) as tools_30d, max(ts) as last_tool
+          from kryex.audit_events ae
+         where ae.kind = 'tool.decision' and ae.actor_id = u.email
+           and ae.ts > now() - interval '30 days') t on true
+  left join lateral (
+        select count(*) as n_feedback from kryex.feedback fb where fb.user_id = u.id) f on true
+ order by u.created_at desc
+ limit :lim
+"""
+
+
+def _ts(v) -> float | None:
+    return v.timestamp() if hasattr(v, "timestamp") else None
+
+
+def list_signups(con) -> list:
+    out = []
+    for (uid, email, created, confirmed, last_signin, deleted, app_meta, user_meta,
+         has_profile, pstatus, org_id, org_name,
+         n_dev, dlabel, dplat, dver, dlast, dip,
+         calls_7d, calls_total, last_call, tools_7d, tools_30d, last_tool, n_fb) in con.run(_LIST_SQL, lim=_LIST_LIMIT):
+        last_active = max([t for t in (_ts(last_signin), _ts(dlast), _ts(last_call), _ts(last_tool)) if t] or [0]) or None
+        r = {
+            "user_id": uid, "email": email or "", "name": _name(user_meta), "avatar_url": _avatar(user_meta),
+            "method": _method(app_meta),
+            "providers": (app_meta or {}).get("providers") or [],
+            "created_at": _iso(created), "email_confirmed_at": _iso(confirmed),
+            "last_sign_in_at": _iso(last_signin), "deleted_at": _iso(deleted),
+            "has_profile": bool(has_profile), "profile_status": pstatus or "",
+            "org_id": org_id or "", "org_name": org_name or "",
+            "devices": int(n_dev or 0),
+            "device": ({"label": dlabel or "", "platform": dplat or "", "app_version": dver or "",
+                        "last_seen_at": _iso(dlast), "last_ip": dip or ""} if n_dev else None),
+            "model_calls_7d": int(calls_7d or 0), "model_calls_total": int(calls_total or 0),
+            "tool_calls_7d": int(tools_7d or 0), "tool_calls_30d": int(tools_30d or 0),
+            "feedback": int(n_fb or 0),
+            "last_active_at": (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(last_active)) if last_active else None),
+            "last_active_ts": last_active,
+            "test": is_test_address(email),
+        }
+        r["stage"] = _stage(r)
+        r.pop("last_active_ts")
+        out.append(r)
+    return out
+
+
+def signup_detail(con, user_id: str) -> dict | None:
+    rows = con.run("""select id::text, email, created_at, email_confirmed_at, last_sign_in_at, deleted_at,
+                             raw_app_meta_data, raw_user_meta_data
+                        from auth.users where id = cast(:u as uuid)""", u=user_id)
+    if not rows:
+        return None
+    uid, email, created, confirmed, last_signin, deleted, app_meta, user_meta = rows[0]
+    prof = con.run("""select p.status, p.org_id::text, o.name, p.created_at
+                        from kryex.profiles p left join kryex.orgs o on o.id = p.org_id
+                       where p.user_id = cast(:u as uuid)""", u=uid)
+    devices = [{"device_id": r[0], "label": r[1] or "", "platform": r[2] or "", "app_version": r[3] or "",
+                "first_seen_at": _iso(r[4]), "last_seen_at": _iso(r[5]), "last_ip": r[6] or "",
+                "revoked": r[7] is not None}
+               for r in con.run("""select device_id, label, platform, app_version, first_seen_at, last_seen_at,
+                                          last_ip, revoked_at
+                                     from kryex.devices where user_id = cast(:u as uuid)
+                                    order by last_seen_at desc nulls last""", u=uid)]
+    signins = [{"ts": _iso(r[0]), "kind": r[1], "ip": r[2] or "", "device_id": r[3] or "", "label": r[4] or ""}
+               for r in con.run("""select ts, kind, payload->>'ip', payload->>'device_id', payload->>'label'
+                                     from kryex.audit_events
+                                    where kind in ('auth.token_issued', 'auth.token_issued.blocked')
+                                      and actor_id = :e
+                                    order by ts desc limit 15""", e=email or "")]
+    days = {}
+    for d, n in con.run("""select to_char(date_trunc('day', ts), 'YYYY-MM-DD'), count(*) from kryex.gateway_usage
+                            where user_id = cast(:u as uuid) and ts > now() - interval '30 days'
+                            group by 1""", u=uid):
+        days.setdefault(d, {"model_calls": 0, "tool_calls": 0})["model_calls"] = int(n)
+    for d, n in con.run("""select to_char(date_trunc('day', ts), 'YYYY-MM-DD'), count(*) from kryex.audit_events
+                            where kind = 'tool.decision' and actor_id = :e and ts > now() - interval '30 days'
+                            group by 1""", e=email or ""):
+        days.setdefault(d, {"model_calls": 0, "tool_calls": 0})["tool_calls"] = int(n)
+    models = [{"model": r[0], "calls": int(r[1]), "tokens": int(r[2] or 0)}
+              for r in con.run("""select model, count(*), sum(coalesce(tokens_in,0) + coalesce(tokens_out,0))
+                                    from kryex.gateway_usage
+                                   where user_id = cast(:u as uuid) and ts > now() - interval '30 days'
+                                   group by 1 order by 2 desc limit 10""", u=uid)]
+    connections = [{"connection": r[0] or "?", "calls": int(r[1]), "denied": int(r[2])}
+                   for r in con.run("""select payload->>'connection', count(*),
+                                              count(*) filter (where payload->>'decision' = 'deny')
+                                         from kryex.audit_events
+                                        where kind = 'tool.decision' and actor_id = :e
+                                          and ts > now() - interval '30 days'
+                                        group by 1 order by 2 desc limit 10""", e=email or "")]
+    feedback = [{"id": int(r[0]), "created_at": _iso(r[1]), "kind": r[2], "message": (r[3] or "")[:240],
+                 "status": r[4] or ""}
+                for r in con.run("""select id, created_at, kind, message, status from kryex.feedback
+                                     where user_id = cast(:u as uuid) order by created_at desc limit 5""", u=uid)]
+    return {
+        "user_id": uid, "email": email or "", "name": _name(user_meta), "avatar_url": _avatar(user_meta),
+        "method": _method(app_meta), "providers": (app_meta or {}).get("providers") or [],
+        "created_at": _iso(created), "email_confirmed_at": _iso(confirmed),
+        "last_sign_in_at": _iso(last_signin), "deleted_at": _iso(deleted),
+        "profile": ({"status": prof[0][0], "org_id": prof[0][1] or "", "org_name": prof[0][2] or "",
+                     "first_app_sign_in": _iso(prof[0][3])} if prof else None),
+        "devices": devices, "signins": signins,
+        "activity": [{"day": d, **v} for d, v in sorted(days.items())],
+        "models": models, "connections": connections, "feedback": feedback,
+        "test": is_test_address(email),
+    }
+
+
+# ── staff email on every new account ─────────────────────────────────────────
+def recipients() -> list:
+    raw = (os.environ.get("SIGNUP_NOTIFY_TO") or os.environ.get("FEEDBACK_NOTIFY_TO")
+           or "deepak@kryexlabs.com")
+    return [a.strip().lower() for a in raw.split(",") if a.strip()]
+
+
+def notify_new_signups(con) -> int:
+    """Email staff about accounts created in the last NOTIFY_LOOKBACK_HOURS
+    that haven't been announced yet. Returns how many emails went out."""
+    from . import notify
+    rows = con.run("""select id::text, email, created_at, email_confirmed_at, raw_app_meta_data, raw_user_meta_data
+                        from auth.users
+                       where created_at > now() - make_interval(hours => :h) and deleted_at is null
+                       order by created_at""", h=NOTIFY_LOOKBACK_HOURS)
+    if not rows:
+        return 0
+    totals = con.run("""select count(*) filter (where created_at > now() - interval '24 hours'),
+                               count(*) filter (where created_at > now() - interval '7 days'),
+                               count(*)
+                          from auth.users where deleted_at is null""")[0]
+    sent = 0
+    for uid, email, created, confirmed, app_meta, user_meta in rows:
+        if is_test_address(email):
+            continue
+        method = _method(app_meta)
+        data = {"email": email or "", "name": _name(user_meta), "method": method,
+                "confirmed": bool(confirmed) or method != "email",
+                "created_at": _iso(created), "user_id": uid,
+                "today": int(totals[0] or 0), "week": int(totals[1] or 0), "total": int(totals[2] or 0)}
+        for addr in recipients():
+            if notify.send("new_signup", addr, data, ref=f"signup-{uid}") == notify.SENT:
+                sent += 1
+    return sent
+
+
+_started = False
+
+
+def _enabled() -> bool:
+    flag = os.environ.get("KRYEX_SIGNUP_NOTIFY")
+    if flag is not None:
+        return flag == "1"
+    return bool(os.environ.get("RAILWAY_ENVIRONMENT") or os.environ.get("RAILWAY_PROJECT_ID"))
+
+
+def _loop():
+    from .main import db
+    time.sleep(20)
+    while True:
+        try:
+            with db() as con:
+                got = con.run("select pg_try_advisory_lock(hashtext('kryex-signup-notify'))")[0][0]
+                if got:
+                    try:
+                        n = notify_new_signups(con)
+                        if n:
+                            log.info("sign-up notifications sent: %s", n)
+                    finally:
+                        con.run("select pg_advisory_unlock(hashtext('kryex-signup-notify'))")
+        except Exception as e:
+            log.warning("sign-up notifier skipped: %s", e)
+        time.sleep(NOTIFY_EVERY_S)
+
+
+def start():
+    global _started
+    if _started or not _enabled():
+        return
+    _started = True
+    threading.Thread(target=_loop, daemon=True, name="kryex-signup-notify").start()
