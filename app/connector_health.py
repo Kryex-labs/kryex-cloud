@@ -199,11 +199,28 @@ def check_connector(con, cat: dict, provider_apps: set, token: dict | None = Non
                                    "Open the connector and save it again so Kryex registers with the new sign-in server."))
             else:
                 steps.append(_step("Sign-in found", True, f"Signs in through {new_issuer}."))
-            registered = bool(cat.get("oauth_client_id")) or bool(mcp_oauth.get_client(con, conf.get("issuer") or new_issuer))
-            steps.append(_step("Kryex registered", registered,
-                               "Using the entered client." if cat.get("oauth_client_id") else
-                               ("Kryex is registered with the sign-in server." if registered else "Kryex isn't registered yet."),
-                               "" if registered else "Save the connector to register Kryex."))
+            issuer = conf.get("issuer") or new_issuer
+            registered = bool(cat.get("oauth_client_id")) or bool(mcp_oauth.get_client(con, issuer))
+            unreadable = False
+            if not registered:
+                # A stored registration this server can't open is a server
+                # configuration problem (a different master key or redirect
+                # base on this instance), not a missing registration.
+                try:
+                    unreadable = bool(con.run("select 1 from kryex.oauth_dcr_clients where issuer = :i", i=issuer))
+                except Exception:
+                    unreadable = False
+            if unreadable:
+                steps.append(_step("Kryex registered", False,
+                                   "Kryex is registered, but " + (f"this server ({_instance()})" if _instance() != "this server" else "this server")
+                                   + " can't read the registration.",
+                                   "Make KRYEX_MASTER_KEY_B64 and OAUTH_REDIRECT_BASE_URL the same on every server "
+                                   "that runs Kryex. Don't save the connector again."))
+            else:
+                steps.append(_step("Kryex registered", registered,
+                                   "Using the entered client." if cat.get("oauth_client_id") else
+                                   ("Kryex is registered with the sign-in server." if registered else "Kryex isn't registered yet."),
+                                   "" if registered else "Save the connector to register Kryex."))
 
     if token:
         hdr = {"Authorization": f"{oauth_broker.auth_scheme(token.get('token_type'))} {token['access_token']}"}
@@ -259,13 +276,20 @@ def run_scheduled_checks(con, force: bool = False) -> int:
             resolve_incidents(con, c["id"], ("health_check_failed",))
         else:
             record_incident(con, c, "health_check_failed", f"{c['name']}: automatic check failed",
-                            "; ".join(res["problems"]))
+                            "; ".join(res["problems"]) + f" (reported by {_instance()})")
         n += 1
     return n
 
 
 # ── background scheduler ──────────────────────────────────────────────────
 _started = False
+
+
+def _instance() -> str:
+    """Which deployment is speaking, for incident details (Railway sets these)."""
+    parts = [os.environ.get("RAILWAY_PROJECT_NAME", ""), os.environ.get("RAILWAY_SERVICE_NAME", "")]
+    name = " / ".join(p for p in parts if p)
+    return name or os.environ.get("RAILWAY_PUBLIC_DOMAIN", "") or "this server"
 
 
 def _enabled() -> bool:
