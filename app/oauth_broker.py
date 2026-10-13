@@ -321,6 +321,17 @@ def build_authorize_url(provider: str, client_id: str, state: str, code_challeng
     return authorize_url_cfg(provider_cfg(provider), client_id, state, code_challenge, scopes, extra)
 
 
+def auth_scheme(token_type: str | None) -> str:
+    """The Authorization scheme to SEND. Many token endpoints answer
+    token_type "bearer" (lowercase -- Cloudflare's OAuth provider, which
+    Atlassian's remote MCP runs on, does), but some resource servers only
+    accept the exact "Bearer " prefix and reject anything else as "Missing
+    or invalid access token" (RFC 6750 says case-insensitive; they don't).
+    Always send the canonical spelling."""
+    t = (token_type or "").strip()
+    return "Bearer" if not t or t.lower() == "bearer" else t
+
+
 # ── Token exchange / refresh ───────────────────────────────────────────────
 def _token_request(provider: str, client_id: str, client_secret: str, data: dict) -> dict:
     return token_request_cfg(provider_cfg(provider), client_id, client_secret, data)
@@ -374,7 +385,7 @@ def token_request_cfg(cfg: dict, client_id: str, client_secret: str, data: dict)
         "ok": True,
         "access_token": payload["access_token"],
         "refresh_token": payload.get("refresh_token"),
-        "token_type": payload.get("token_type") or "Bearer",
+        "token_type": auth_scheme(payload.get("token_type")),
         "expires_at": expires_at,
     }
 

@@ -175,7 +175,7 @@ def build_mcp_headers(con, org_id: str, cid: str) -> tuple[dict, list]:
         if not result["ok"]:
             return {}, []
         token = result["access_token"]
-        return {"Authorization": f"{result['token_type']} {token}".strip()}, [token]
+        return {"Authorization": f"{_oauth_broker.auth_scheme(result['token_type'])} {token}".strip()}, [token]
 
     rows = con.run(
         """select enc_blob, auth_header_name, auth_scheme

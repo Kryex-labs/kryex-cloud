@@ -438,7 +438,7 @@ def _account_label(provider: str, access_token: str) -> str:
 
 
 def _list_server_tools(cat: dict, access_token: str, token_type: str = "Bearer") -> dict:
-    headers = {"Authorization": f"{token_type} {access_token}"}
+    headers = {"Authorization": f"{oauth_broker.auth_scheme(token_type)} {access_token}"}
     init = mcp_client.initialize(cat["endpoint"], headers)
     if not init["ok"]:
         return {"ok": False, "error": init["error"]}
@@ -670,7 +670,7 @@ def call_my_connector(slug: str, body: ConnectorCallBody, user: dict = Depends(l
         if body.tool in set(denied):
             return _deny("tool_blocked", f"Your organization has blocked '{body.tool}' on {cat['name']}.", op_class)
 
-        headers = {"Authorization": f"{fresh['token_type']} {fresh['access_token']}"}
+        headers = {"Authorization": f"{oauth_broker.auth_scheme(fresh['token_type'])} {fresh['access_token']}"}
         started = time.time()
         init = mcp_client.initialize(cat["endpoint"], headers)
         out = (mcp_client.call_tool(cat["endpoint"], headers, init.get("session_id"), body.tool, body.arguments)
