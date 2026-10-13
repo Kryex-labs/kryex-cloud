@@ -230,7 +230,7 @@ def _org_name_for_signup(email: str) -> str:
     return email or "New Organization"
 
 
-def verify_supabase_user(authorization: str = Header(...)) -> dict:
+def verify_supabase_user(authorization: str = Header(...), request: Request = None) -> dict:
     """FastAPI dependency: Authorization: Bearer <supabase access token>.
     Engineer-facing — this is the one that upserts kryex.profiles; the admin
     path in admin_api.py calls verify_supabase_bearer directly instead,
@@ -257,6 +257,18 @@ def verify_supabase_user(authorization: str = Header(...)) -> dict:
         raise HTTPException(401, "Bearer token required")
     ident = verify_supabase_bearer(authorization[7:])
     user_id, email = ident["user_id"], ident["email"]
+    # Blocked by Kryex Labs (email, or the IP this sign-in comes from): refused
+    # before a profile is even created, so a deleted-and-blocked person signing
+    # up again with the same email gets nothing. See app/user_admin.py.
+    from . import user_admin
+    ip = ""
+    try:
+        ip = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip() \
+             or (request.client.host if request.client else "")
+    except Exception:
+        pass
+    if user_admin.is_blocked(db, email, ip):
+        raise HTTPException(403, "This account has been blocked. Contact Kryex Labs if you think this is a mistake.")
     with db() as con:
         existing = con.run(
             "select 1 from kryex.profiles where user_id = :uid", uid=user_id)

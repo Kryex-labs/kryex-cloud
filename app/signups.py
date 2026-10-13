@@ -131,6 +131,7 @@ def _ts(v) -> float | None:
 
 def list_signups(con) -> list:
     out = []
+    blocked = {r[0] for r in con.run("select lower(value) from kryex.blocked_identities where kind = 'email'")}
     for (uid, email, created, confirmed, last_signin, deleted, app_meta, user_meta,
          has_profile, pstatus, org_id, org_name,
          n_dev, dlabel, dplat, dver, dlast, dip,
@@ -153,6 +154,7 @@ def list_signups(con) -> list:
             "last_active_at": (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(last_active)) if last_active else None),
             "last_active_ts": last_active,
             "test": is_test_address(email),
+            "blocked": (email or "").lower() in blocked,
         }
         r["stage"] = _stage(r)
         r.pop("last_active_ts")
@@ -219,7 +221,26 @@ def signup_detail(con, user_id: str) -> dict | None:
         "activity": [{"day": d, **v} for d, v in sorted(days.items())],
         "models": models, "connections": connections, "feedback": feedback,
         "test": is_test_address(email),
+        "account": _account_state(con, uid, email or ""),
     }
+
+
+def _account_state(con, uid: str, email: str) -> dict:
+    """What the Account actions panel needs: blocked, sign-in banned, and
+    whether this person is an admin (who can't be blocked or deleted)."""
+    banned = con.run("select banned_until from auth.users where id = cast(:u as uuid)", u=uid)
+    blocks = [{"id": int(r[0]), "kind": r[1], "value": r[2]} for r in con.run(
+        """select id, kind, value from kryex.blocked_identities
+            where (kind = 'email' and lower(value) = :e)
+               or (kind = 'ip' and value in (select last_ip from kryex.devices where user_id = cast(:u as uuid)))""",
+        e=email.lower(), u=uid)]
+    admin = bool(con.run("""select 1 from kryex.platform_admins where user_id = cast(:u as uuid) and status <> 'revoked'
+                            union all
+                            select 1 from kryex.admins where (user_id = cast(:u as uuid) or lower(email) = :e) and status = 'active'""",
+                         u=uid, e=email.lower()))
+    b = banned[0][0] if banned else None
+    return {"blocked": any(x["kind"] == "email" for x in blocks), "blocks": blocks,
+            "sign_in_banned": bool(b and b.timestamp() > time.time()), "is_admin": admin}
 
 
 # ── staff email on every new account ─────────────────────────────────────────

@@ -136,6 +136,88 @@ def signup_detail(user_id: str):
     return d
 
 
+# ── Account control (app/user_admin.py) ────────────────────────────────────
+class AccountActionBody(BaseModel):
+    reason: str = ""
+    block_ip: bool = False           # block: also block the last IP they used
+    confirm_email: str = ""          # delete: must equal the account's email
+    also_block: bool = False         # delete: keep the email from signing up again
+
+
+def _account_target(user_id: str, admin: dict) -> str:
+    import uuid as _uuid
+    try:
+        _uuid.UUID(user_id)
+    except ValueError:
+        raise HTTPException(404, "No such account")
+    if admin.get("user_id") and str(admin["user_id"]) == user_id:
+        raise HTTPException(409, "You can't do this to your own account.")
+    return user_id
+
+
+@router.post("/accounts/{user_id}/{action}")
+def account_action(user_id: str, action: str, body: AccountActionBody | None = None,
+                   admin: dict = Depends(platform_admin_auth)):
+    """suspend | reactivate | revoke-access | block | unblock | delete."""
+    from . import user_admin
+    b = body or AccountActionBody()
+    uid = _account_target(user_id, admin)
+    actor = admin.get("email") or "platform"
+    with db() as con:
+        if action == "suspend":
+            return user_admin.set_suspended(con, uid, True, actor)
+        if action == "reactivate":
+            return user_admin.set_suspended(con, uid, False, actor)
+        if action == "revoke-access":
+            return user_admin.revoke_access(con, uid, actor, b.reason)
+        if action == "block":
+            return user_admin.block(con, uid, actor, b.reason, b.block_ip)
+        if action == "unblock":
+            return user_admin.unblock(con, uid, actor)
+        if action == "delete":
+            return user_admin.delete_account(con, uid, actor, b.confirm_email, b.also_block, b.reason)
+    raise HTTPException(404, "Unknown action")
+
+
+class BlockBody(BaseModel):
+    kind: str
+    value: str
+    reason: str = ""
+
+
+@router.get("/blocks", dependencies=[Depends(platform_admin_auth)])
+def list_blocks():
+    from . import user_admin
+    with db() as con:
+        return {"blocks": user_admin.list_blocks(con)}
+
+
+@router.post("/blocks")
+def add_block(body: BlockBody, admin: dict = Depends(platform_admin_auth)):
+    from . import user_admin
+    actor = admin.get("email") or "platform"
+    with db() as con:
+        user_admin.add_block(con, body.kind, body.value, body.reason, actor)
+        policy.audit_event(con, "admin", actor, "platform.block.added",
+                           {"kind": body.kind, "value": body.value.strip().lower(), "reason": body.reason[:300]},
+                           org_id=policy.DEFAULT_ORG)
+    return {"ok": True}
+
+
+@router.delete("/blocks/{block_id}")
+def remove_block(block_id: int, admin: dict = Depends(platform_admin_auth)):
+    from . import user_admin
+    actor = admin.get("email") or "platform"
+    with db() as con:
+        ok = user_admin.remove_block(con, block_id)
+        if ok:
+            policy.audit_event(con, "admin", actor, "platform.block.removed", {"id": block_id},
+                               org_id=policy.DEFAULT_ORG)
+    if not ok:
+        raise HTTPException(404, "No such block")
+    return {"ok": True}
+
+
 @router.get("/model-health", dependencies=[Depends(platform_admin_auth)])
 def model_health_overview(hours: int = 24):
     """Every model's calls, failures and prompt-cache hit rate over the window,

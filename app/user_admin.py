@@ -1,0 +1,226 @@
+"""Account control for Kryex Labs staff: revoke, block, delete, unblock.
+
+  revoke_access(...)   suspend + sign out every device + revoke every connector
+                       sign-in at the provider. Reversible (Reactivate).
+  block(...)           revoke_access + ban the sign-in in Supabase (the login
+                       itself is refused) + put the email (and optionally the
+                       last IP) on kryex.blocked_identities, so even a fresh
+                       signup with that email gets nothing from Kryex.
+  unblock(...)         lift all of that (the account stays suspended until
+                       reactivated; data was never touched).
+  delete_account(...)  permanent: connector sign-ins revoked at the providers,
+                       every Kryex row about the person removed (most cascade
+                       from kryex.profiles; grants, role bindings and feedback
+                       are handled here), then the Supabase account deleted.
+                       Optionally blocks the email first. The audit log is
+                       append-only by design, so its history stays.
+
+  is_blocked(email, ip) is what sign-in (/license/exchange) and every governed
+  call (gateway.license_user) consult. The whole block list is small and cached
+  for 60 s, so the check costs nothing on the hot path.
+
+Admins (console or platform) can't be blocked or deleted from here: remove the
+admin role first. That keeps anyone from locking Kryex staff out by accident.
+"""
+from __future__ import annotations
+
+import logging
+import threading
+import time
+
+import requests
+from fastapi import HTTPException
+
+log = logging.getLogger("kryex.user_admin")
+BAN_DURATION = "876000h"            # ~100 years: Supabase's "banned until"
+
+# ── block list cache ───────────────────────────────────────────────────────
+_CACHE = {"at": 0.0, "emails": set(), "ips": set()}
+_LOCK = threading.Lock()
+_TTL = 60.0
+
+
+def _load(con) -> None:
+    rows = con.run("select kind, lower(value) from kryex.blocked_identities")
+    with _LOCK:
+        _CACHE["emails"] = {v for k, v in rows if k == "email"}
+        _CACHE["ips"] = {v for k, v in rows if k == "ip"}
+        _CACHE["at"] = time.time()
+
+
+def invalidate() -> None:
+    with _LOCK:
+        _CACHE["at"] = 0.0
+
+
+def is_blocked(db, email: str | None = None, ip: str | None = None) -> bool:
+    """True when the email or IP is on the block list. Never raises (fails open
+    only if the database itself is unreachable, which fails the request anyway)."""
+    try:
+        if time.time() - _CACHE["at"] > _TTL:
+            with db() as con:
+                _load(con)
+        with _LOCK:
+            if email and email.strip().lower() in _CACHE["emails"]:
+                return True
+            if ip and ip.strip().lower() in _CACHE["ips"]:
+                return True
+    except Exception as e:
+        log.warning("block list check skipped: %s", e)
+    return False
+
+
+# ── Supabase admin calls (replaced in tests) ───────────────────────────────
+def _sb(method: str, path: str, json=None) -> requests.Response:
+    from .main import SUPABASE_URL
+    from .admin_api import _supabase_admin_headers
+    return requests.request(method, f"{SUPABASE_URL}/auth/v1/admin{path}", headers=_supabase_admin_headers(),
+                            json=json, timeout=15)
+
+
+def _sb_ban(user_id: str, banned: bool) -> bool:
+    try:
+        r = _sb("PUT", f"/users/{user_id}", {"ban_duration": BAN_DURATION if banned else "none"})
+        return r.status_code in (200, 201)
+    except Exception as e:
+        log.warning("supabase ban(%s)=%s failed: %s", user_id, banned, e)
+        return False
+
+
+def _sb_delete(user_id: str) -> tuple[bool, str]:
+    try:
+        r = _sb("DELETE", f"/users/{user_id}")
+        if r.status_code in (200, 204, 404):            # 404: already gone
+            return True, ""
+        return False, f"{r.status_code}: {(r.text or '')[:200]}"
+    except Exception as e:
+        return False, str(e)[:200]
+
+
+# ── helpers ────────────────────────────────────────────────────────────────
+def _person(con, user_id: str) -> dict:
+    row = con.run("""select p.user_id::text, coalesce(p.email, u.email), p.status, p.org_id::text
+                       from auth.users u left join kryex.profiles p on p.user_id = u.id
+                      where u.id = cast(:u as uuid)""", u=user_id)
+    if not row:
+        raise HTTPException(404, "No such account")
+    uid, email, status, org = row[0]
+    return {"user_id": user_id, "has_profile": uid is not None, "email": (email or "").lower(),
+            "status": status or "", "org_id": org or ""}
+
+
+def _refuse_admins(con, p: dict) -> None:
+    if con.run("select 1 from kryex.platform_admins where user_id = cast(:u as uuid) and status <> 'revoked'", u=p["user_id"]):
+        raise HTTPException(409, "This is a Kryex Labs platform admin. Remove that role first.")
+    if con.run("select 1 from kryex.admins where (user_id = cast(:u as uuid) or lower(email) = :e) and status = 'active'",
+               u=p["user_id"], e=p["email"]):
+        raise HTTPException(409, "This person is a console admin of an organization. Remove their admin role first.")
+
+
+def _audit(con, actor: str, kind: str, p: dict, extra: dict) -> None:
+    from . import policy
+    policy.audit_event(con, "admin", actor, kind, {"user_id": p["user_id"], "email": p["email"], **extra},
+                       org_id=p["org_id"] or policy.DEFAULT_ORG)
+
+
+def _add_block(con, kind: str, value: str, reason: str, actor: str) -> None:
+    if not value:
+        return
+    con.run("""insert into kryex.blocked_identities (kind, value, reason, created_by)
+               values (:k, :v, :r, :by) on conflict (kind, lower(value)) do nothing""",
+            k=kind, v=value.strip().lower(), r=reason[:300], by=actor)
+
+
+# ── actions ────────────────────────────────────────────────────────────────
+def set_suspended(con, user_id: str, suspended: bool, actor: str) -> dict:
+    p = _person(con, user_id)
+    if not p["has_profile"]:
+        raise HTTPException(409, "This account never signed in to Kryex Code, so there is nothing to suspend.")
+    con.run("update kryex.profiles set status = :s where user_id = cast(:u as uuid)",
+            s="suspended" if suspended else "active", u=user_id)
+    _audit(con, actor, "platform.account.suspended" if suspended else "platform.account.reactivated", p, {})
+    return {"ok": True, "status": "suspended" if suspended else "active"}
+
+
+def revoke_access(con, user_id: str, actor: str, reason: str = "") -> dict:
+    from . import connectors
+    p = _person(con, user_id)
+    devices = 0
+    if p["has_profile"]:
+        con.run("update kryex.profiles set status = 'suspended' where user_id = cast(:u as uuid)", u=user_id)
+        devices = len(con.run("""update kryex.devices set revoked_at = now(), revoked_by = :by
+                                  where user_id = cast(:u as uuid) and revoked_at is null returning id""",
+                              u=user_id, by=actor))
+    conns = connectors.revoke_all_connections(con, user_id, "admin", actor, reason or "access revoked") if p["has_profile"] else 0
+    _audit(con, actor, "platform.account.access_revoked", p, {"devices": devices, "connectors": conns, "reason": reason[:300]})
+    return {"ok": True, "status": "suspended", "devices_revoked": devices, "connectors_revoked": conns}
+
+
+def block(con, user_id: str, actor: str, reason: str = "", block_ip: bool = False) -> dict:
+    p = _person(con, user_id)
+    _refuse_admins(con, p)
+    out = revoke_access(con, user_id, actor, reason or "blocked")
+    _add_block(con, "email", p["email"], reason, actor)
+    ip = ""
+    if block_ip:
+        row = con.run("""select last_ip from kryex.devices where user_id = cast(:u as uuid) and last_ip <> ''
+                          order by last_seen_at desc nulls last limit 1""", u=user_id)
+        ip = row[0][0] if row else ""
+        _add_block(con, "ip", ip, reason, actor)
+    banned = _sb_ban(user_id, True)
+    invalidate()
+    _audit(con, actor, "platform.account.blocked", p, {"ip": ip, "sign_in_banned": banned, "reason": reason[:300]})
+    return {**out, "blocked_email": p["email"], "blocked_ip": ip, "sign_in_banned": banned}
+
+
+def unblock(con, user_id: str, actor: str) -> dict:
+    p = _person(con, user_id)
+    con.run("delete from kryex.blocked_identities where kind = 'email' and lower(value) = :e", e=p["email"])
+    ips = [r[0] for r in con.run("select last_ip from kryex.devices where user_id = cast(:u as uuid) and last_ip <> ''", u=user_id)]
+    if ips:
+        con.run("delete from kryex.blocked_identities where kind = 'ip' and lower(value) = any(:ips)", ips=[i.lower() for i in ips])
+    unbanned = _sb_ban(user_id, False)
+    invalidate()
+    _audit(con, actor, "platform.account.unblocked", p, {"sign_in_unbanned": unbanned})
+    return {"ok": True, "sign_in_unbanned": unbanned,
+            "note": "Still suspended: use Reactivate to let them use Kryex again."}
+
+
+def delete_account(con, user_id: str, actor: str, confirm_email: str, also_block: bool = False, reason: str = "") -> dict:
+    from . import connectors
+    p = _person(con, user_id)
+    _refuse_admins(con, p)
+    if (confirm_email or "").strip().lower() != p["email"]:
+        raise HTTPException(422, "Type the person's email exactly to confirm a permanent delete.")
+    conns = connectors.revoke_all_connections(con, user_id, "admin", actor, "account deleted") if p["has_profile"] else 0
+    if also_block:
+        _add_block(con, "email", p["email"], reason or "deleted and blocked", actor)
+    # Rows not covered by the profiles cascade.
+    con.run("delete from kryex.grants where principal_kind = 'user' and principal_id = cast(:u as uuid)", u=user_id)
+    con.run("delete from kryex.role_bindings where principal_id = cast(:u as uuid)", u=user_id)
+    con.run("update kryex.feedback set user_id = null, email = '' where user_id = cast(:u as uuid)", u=user_id)
+    con.run("delete from kryex.profiles where user_id = cast(:u as uuid)", u=user_id)    # cascades the rest
+    _audit(con, actor, "platform.account.deleted", p, {"connectors": conns, "blocked": bool(also_block), "reason": reason[:300]})
+    ok, err = _sb_delete(user_id)
+    invalidate()
+    return {"ok": True, "kryex_data_deleted": True, "sign_in_account_deleted": ok,
+            "sign_in_error": err, "connectors_revoked": conns, "blocked": bool(also_block)}
+
+
+def list_blocks(con) -> list:
+    return [{"id": int(r[0]), "kind": r[1], "value": r[2], "reason": r[3], "created_by": r[4],
+             "created_at": r[5].isoformat()} for r in con.run(
+        "select id, kind, value, reason, created_by, created_at from kryex.blocked_identities order by created_at desc")]
+
+
+def add_block(con, kind: str, value: str, reason: str, actor: str) -> None:
+    if kind not in ("email", "ip") or not (value or "").strip():
+        raise HTTPException(422, "kind must be email or ip, with a value")
+    _add_block(con, kind, value, reason, actor)
+    invalidate()
+
+
+def remove_block(con, block_id: int) -> bool:
+    rows = con.run("delete from kryex.blocked_identities where id = :i returning id", i=block_id)
+    invalidate()
+    return bool(rows)

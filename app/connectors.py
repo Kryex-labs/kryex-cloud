@@ -132,6 +132,69 @@ def _org_policy(con, org_id: str, connector_id: str) -> tuple[bool, list]:
     return bool(row[0][0]), list(row[0][1] or [])
 
 
+def _access(con, org_id: str, user_id: str, connector_id: str) -> dict:
+    """What this person may do with this connector: the org-wide policy
+    (org_connector_policy) combined with their own (user_connector_policy,
+    set by an admin). The stricter always wins: off for the org or off for
+    them = off; blocked tools = the union of both lists."""
+    org_enabled, org_denied = _org_policy(con, org_id, connector_id)
+    row = con.run("""select blocked, blocked_tools from kryex.user_connector_policy
+                      where user_id = cast(:u as uuid) and connector_id = cast(:c as uuid)""",
+                  u=user_id, c=connector_id)
+    user_blocked = bool(row and row[0][0])
+    user_tools = list(row[0][1] or []) if row else []
+    return {"org_enabled": org_enabled, "user_blocked": user_blocked,
+            "enabled": org_enabled and not user_blocked,
+            "org_denied": org_denied, "user_denied": user_tools,
+            "denied": sorted(set(org_denied) | set(user_tools))}
+
+
+def _off_message(cat: dict, acc: dict) -> str:
+    if not acc["org_enabled"]:
+        return f"Your organization has turned off {cat['name']}."
+    return f"An admin has turned off {cat['name']} for your account."
+
+
+def revoke_connection(con, cat: dict, user_id: str, actor_kind: str, actor: str, reason: str = "") -> dict:
+    """Remove one person's connection to one connector: revoke the token at the
+    provider where it supports that (GitHub, Atlassian...), then delete it from
+    Kryex. Used by the person (Disconnect), by an org admin (Revoke) and by
+    account revoke/delete. Audited. {removed, revoked_at_provider}."""
+    revoked = False
+    tok = _token_row(con, user_id, cat["id"])
+    auth = _auth(con, cat, tok["org_id"], ref=tok["auth_ref"]) if tok else {"ok": False}
+    if tok and auth["ok"]:
+        try:
+            secret = crypto_vault.decrypt_secret(con, tok["org_id"], tok["token_enc"])
+            if cat["auth_kind"] == "provider":
+                revoked = _revoke_at_provider(cat["provider"], auth["client_id"], auth["client_secret"], secret["access_token"])
+            else:
+                revoked = oauth_broker.revoke_cfg(auth["cfg"], auth["client_id"], auth["client_secret"],
+                                                  secret.get("refresh_token") or secret["access_token"])
+        except Exception:
+            pass
+    rows = con.run("""delete from kryex.user_connector_tokens
+                      where user_id = cast(:u as uuid) and connector_id = cast(:c as uuid) returning id""",
+                   u=user_id, c=cat["id"])
+    if rows:
+        kind = "connector.disconnected" if actor_kind == "user" else "connector.revoked_by_admin"
+        policy.audit_event(con, actor_kind, actor, kind,
+                           {"connector": cat["slug"], "user_id": user_id, "revoked_at_provider": revoked,
+                            "reason": reason[:200]}, org_id=_user_org(con, user_id))
+    return {"removed": bool(rows), "revoked_at_provider": revoked}
+
+
+def revoke_all_connections(con, user_id: str, actor_kind: str, actor: str, reason: str = "") -> int:
+    """Every connector connection this person has. Returns how many were removed."""
+    n = 0
+    for (cid,) in con.run("select connector_id::text from kryex.user_connector_tokens where user_id = cast(:u as uuid)",
+                          u=user_id):
+        row = con.run(f"select {_CATALOG_COLS} from kryex.connector_catalog where id = cast(:c as uuid)", c=cid)
+        if row:
+            n += 1 if revoke_connection(con, _catalog_dict(row[0]), user_id, actor_kind, actor, reason)["removed"] else 0
+    return n
+
+
 def _published(con, slug: str) -> dict:
     row = con.run(f"select {_CATALOG_COLS} from kryex.connector_catalog where slug = :s and status = 'published'", s=slug)
     if not row:
@@ -542,6 +605,9 @@ def list_my_connectors(user: dict = Depends(license_user)):
         toks = {str(r[0]): _token_dict(r[1:]) for r in con.run(
             f"""select connector_id, {_TOKEN_COLS}
                   from kryex.user_connector_tokens where user_id = cast(:u as uuid)""", u=uid)}
+        upol = {str(r[0]): (bool(r[1]), list(r[2] or [])) for r in con.run(
+            """select connector_id, blocked, blocked_tools from kryex.user_connector_policy
+                where user_id = cast(:u as uuid)""", u=uid)}
         ready = {r[0] for r in con.run("select provider from kryex.oauth_platform_apps")}
         org_apps = {str(r[0]): {"install_url": r[1] or ""} for r in con.run(
             "select connector_id, install_url from kryex.org_connector_apps where org_id = cast(:o as uuid)", o=org)}
@@ -557,7 +623,13 @@ def list_my_connectors(user: dict = Depends(license_user)):
                 if fresh["ok"]:
                     _check_install(con, c, tok, fresh["access_token"])
             enabled, denied = pol.get(c["id"], (True, []))
-            out.append(_user_view(c, enabled, denied, tok, has_org_app or _platform_ready(c, ready)))
+            mine = upol.get(c["id"])
+            if mine:
+                enabled = enabled and not mine[0]
+                denied = sorted(set(denied) | set(mine[1]))
+            view = _user_view(c, enabled, denied, tok, has_org_app or _platform_ready(c, ready))
+            view["blocked_for_user"] = bool(mine and mine[0])     # off for this person by an admin
+            out.append(view)
     return {"connectors": out}
 
 
@@ -595,9 +667,9 @@ def install_my_connector(slug: str, user: dict = Depends(license_user)):
         cat = _effective(cat, org_app)
         if not cat.get("install_url"):
             raise HTTPException(400, {"code": "no_install_step", "message": f"{cat['name']} has no install step."})
-        enabled, _ = _org_policy(con, org, cat["id"])
-        if not enabled:
-            raise HTTPException(403, {"code": "connector_disabled", "message": f"Your organization has turned off {cat['name']}."})
+        acc = _access(con, org, uid, cat["id"])
+        if not acc["enabled"]:
+            raise HTTPException(403, {"code": "connector_disabled", "message": _off_message(cat, acc)})
         url = _install_link(con, cat, uid, org, "org" if org_app else "platform")
     return {"ok": True, "install_url": url}
 
@@ -608,9 +680,9 @@ def connect_my_connector(slug: str, user: dict = Depends(license_user)):
     with db() as con:
         cat = _published(con, slug)
         org = _user_org(con, uid)
-        enabled, _ = _org_policy(con, org, cat["id"])
-        if not enabled:
-            raise HTTPException(403, {"code": "connector_disabled", "message": f"Your organization has turned off {cat['name']}."})
+        acc = _access(con, org, uid, cat["id"])
+        if not acc["enabled"]:
+            raise HTTPException(403, {"code": "connector_disabled", "message": _off_message(cat, acc)})
         auth = _auth(con, cat, org)
         if not auth["ok"]:
             raise HTTPException(409, {"code": "connector_not_ready",
@@ -635,26 +707,8 @@ def disconnect_my_connector(slug: str, user: dict = Depends(license_user)):
     uid = user["sub"]
     with db() as con:
         cat = _published(con, slug)
-        revoked = False
-        tok = _token_row(con, uid, cat["id"])
-        auth = _auth(con, cat, tok["org_id"], ref=tok["auth_ref"]) if tok else {"ok": False}
-        if tok and auth["ok"]:
-            try:
-                secret = crypto_vault.decrypt_secret(con, tok["org_id"], tok["token_enc"])
-                if cat["auth_kind"] == "provider":
-                    revoked = _revoke_at_provider(cat["provider"], auth["client_id"], auth["client_secret"], secret["access_token"])
-                else:
-                    revoked = oauth_broker.revoke_cfg(auth["cfg"], auth["client_id"], auth["client_secret"],
-                                                      secret.get("refresh_token") or secret["access_token"])
-            except crypto_vault.VaultError:
-                pass
-        rows = con.run("""delete from kryex.user_connector_tokens
-                          where user_id = cast(:u as uuid) and connector_id = cast(:c as uuid) returning id""",
-                       u=uid, c=cat["id"])
-        if rows:
-            policy.audit_event(con, "user", user.get("email") or uid, "connector.disconnected",
-                               {"connector": slug, "user_id": uid, "revoked_at_provider": revoked}, org_id=_user_org(con, uid))
-    return {"ok": True, "removed": bool(rows), "revoked_at_provider": revoked}
+        r = revoke_connection(con, cat, uid, "user", user.get("email") or uid)
+    return {"ok": True, **r}
 
 
 class ConnectorCallBody(BaseModel):
@@ -686,9 +740,10 @@ def call_my_connector(slug: str, body: ConnectorCallBody, user: dict = Depends(l
                                org_id=org, session_id=body.session_id)
             return {"decision": "denied", "code": code, "reason": reason}
 
-        enabled, denied = _org_policy(con, org, cat["id"])
+        acc = _access(con, org, uid, cat["id"])
+        enabled, denied = acc["enabled"], acc["denied"]
         if not enabled:
-            return _deny("connector_disabled", f"Your organization has turned off {cat['name']}.")
+            return _deny("connector_disabled" if not acc["org_enabled"] else "connector_blocked_for_user", _off_message(cat, acc))
         tok = _token_row(con, uid, cat["id"])
         if not tok:
             return _deny("not_connected", f"You haven't connected {cat['name']} yet — open Settings → Connectors in Kryex Code and click Connect.")
@@ -717,7 +772,8 @@ def call_my_connector(slug: str, body: ConnectorCallBody, user: dict = Depends(l
             return _deny("unknown_tool", f"{cat['name']} has no tool named '{body.tool}'.")
         op_class = known[body.tool].get("op_class", "admin")
         if body.tool in set(denied):
-            return _deny("tool_blocked", f"Your organization has blocked '{body.tool}' on {cat['name']}.", op_class)
+            who = "Your organization has" if body.tool in set(acc["org_denied"]) else "An admin has, for your account,"
+            return _deny("tool_blocked", f"{who} blocked '{body.tool}' on {cat['name']}.", op_class)
 
         headers = {"Authorization": f"{oauth_broker.auth_scheme(fresh['token_type'])} {fresh['access_token']}"}
         started = time.time()
@@ -939,6 +995,94 @@ def admin_list_connectors(admin: dict = Depends(admin_auth)):
 
 class SetupDoneBody(BaseModel):
     done: bool = True
+
+
+@router.get("/admin/connectors/{connector_id}/people")
+def connector_people(connector_id: str, admin: dict = Depends(admin_auth)):
+    """Everyone in the admin's org who connected this connector or has a
+    per-person rule for it: account, status, last use, and their rule."""
+    with db() as con:
+        oid = _caller_org(con, admin)
+        row = con.run(f"select {_CATALOG_COLS} from kryex.connector_catalog where id = cast(:c as uuid)", c=connector_id)
+        if not row:
+            raise HTTPException(404, "connector not found")
+        cat = _catalog_dict(row[0])
+        rows = con.run(
+            """select p.user_id::text, p.email, p.status,
+                      t.account_label, t.status, t.connected_at, t.last_used_at, t.last_error,
+                      coalesce(u.blocked, false), coalesce(u.blocked_tools, '{}'), u.updated_by, u.updated_at
+                 from kryex.profiles p
+                 left join kryex.user_connector_tokens t on t.user_id = p.user_id and t.connector_id = cast(:c as uuid)
+                 left join kryex.user_connector_policy u on u.user_id = p.user_id and u.connector_id = cast(:c as uuid)
+                where p.org_id = cast(:o as uuid) and (t.id is not null or u.user_id is not null)
+                order by t.last_used_at desc nulls last, p.email""", c=connector_id, o=oid)
+        org_enabled, org_denied = _org_policy(con, oid, connector_id)
+    iso = lambda v: v.isoformat() if hasattr(v, "isoformat") else v
+    return {"connector": {"id": cat["id"], "slug": cat["slug"], "name": cat["name"],
+                          "tools": [t["name"] for t in cat["tools"]], "org_enabled": org_enabled, "org_denied": org_denied},
+            "people": [{"user_id": r[0], "email": r[1], "account_status": r[2],
+                        "connected": r[3] is not None or r[5] is not None, "account_label": r[3] or "",
+                        "connection_status": r[4] or "", "connected_at": iso(r[5]), "last_used_at": iso(r[6]),
+                        "last_error": r[7] or "", "blocked": bool(r[8]), "blocked_tools": list(r[9] or []),
+                        "rule_by": r[10] or "", "rule_at": iso(r[11])} for r in rows]}
+
+
+def _org_member(con, oid: str, user_id: str) -> str:
+    row = con.run("select email from kryex.profiles where user_id = cast(:u as uuid) and org_id = cast(:o as uuid)",
+                  u=user_id, o=oid)
+    if not row:
+        raise HTTPException(404, "No such person in your organization")
+    return row[0][0] or user_id
+
+
+@router.post("/admin/connectors/{connector_id}/people/{user_id}/revoke")
+def connector_revoke_person(connector_id: str, user_id: str, admin: dict = Depends(admin_auth)):
+    """Revoke one person's connection (at the provider too, where supported)."""
+    with db() as con:
+        oid = _caller_org(con, admin)
+        _org_member(con, oid, user_id)
+        row = con.run(f"select {_CATALOG_COLS} from kryex.connector_catalog where id = cast(:c as uuid)", c=connector_id)
+        if not row:
+            raise HTTPException(404, "connector not found")
+        r = revoke_connection(con, _catalog_dict(row[0]), user_id, "admin", admin.get("email") or "admin")
+    return {"ok": True, **r}
+
+
+class PersonConnectorRule(BaseModel):
+    blocked: bool = False
+    blocked_tools: list[str] = []
+    revoke: bool = False             # also remove their current connection
+
+
+@router.post("/admin/connectors/{connector_id}/people/{user_id}/rule")
+def connector_person_rule(connector_id: str, user_id: str, body: PersonConnectorRule, admin: dict = Depends(admin_auth)):
+    """Turn this connector off for one person, and/or block specific tools for
+    them. An empty rule (not blocked, no tools) removes it."""
+    with db() as con:
+        oid = _caller_org(con, admin)
+        email = _org_member(con, oid, user_id)
+        row = con.run(f"select {_CATALOG_COLS} from kryex.connector_catalog where id = cast(:c as uuid)", c=connector_id)
+        if not row:
+            raise HTTPException(404, "connector not found")
+        cat = _catalog_dict(row[0])
+        known = {t["name"] for t in cat["tools"]}
+        tools = sorted({t for t in body.blocked_tools if t in known})
+        if not body.blocked and not tools:
+            con.run("""delete from kryex.user_connector_policy
+                        where user_id = cast(:u as uuid) and connector_id = cast(:c as uuid)""", u=user_id, c=connector_id)
+        else:
+            con.run("""insert into kryex.user_connector_policy (user_id, connector_id, blocked, blocked_tools, updated_by)
+                       values (cast(:u as uuid), cast(:c as uuid), :b, :t, :by)
+                       on conflict (user_id, connector_id) do update
+                          set blocked = excluded.blocked, blocked_tools = excluded.blocked_tools,
+                              updated_by = excluded.updated_by, updated_at = now()""",
+                    u=user_id, c=connector_id, b=bool(body.blocked), t=tools, by=admin.get("email") or "admin")
+        policy.audit_event(con, "admin", admin.get("email") or "admin", "connector.person_rule",
+                           {"connector": cat["slug"], "user_id": user_id, "user": email,
+                            "blocked": bool(body.blocked), "blocked_tools": tools}, org_id=oid)
+        revoked = revoke_connection(con, cat, user_id, "admin", admin.get("email") or "admin",
+                                    reason="blocked by admin") if body.revoke else {"removed": False, "revoked_at_provider": False}
+    return {"ok": True, "blocked": bool(body.blocked), "blocked_tools": tools, **revoked}
 
 
 @router.post("/admin/connectors/{connector_id}/setup-done")

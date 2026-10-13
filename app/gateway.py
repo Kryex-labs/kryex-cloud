@@ -85,6 +85,9 @@ def license_user(authorization: str = Header(...)) -> dict:
                 uid=claims["sub"])
     if not rows or rows[0][0] != "active":
         raise HTTPException(403, "Account suspended")
+    from . import user_admin
+    if user_admin.is_blocked(db, claims.get("email")):
+        raise HTTPException(403, "This account has been blocked.")
     if rows[0][1] is not None:
         raise HTTPException(401, "This device's access has been revoked. "
                                  "Sign in again on an approved device.")
