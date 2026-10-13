@@ -869,6 +869,8 @@ def create_mcp_connection(body: McpConnectionBody, admin: dict = Depends(admin_a
                 rows = con.run(
                     """update kryex.connection_tools
                            set op_class = :op, status = 'active',
+                               org_policy = case when :op = 'admin' and status = 'quarantined' and org_policy = 'allowed'
+                                                 then 'approval' else org_policy end,
                                approved_by = :by, approved_at = now(), updated_at = now()
                        where connection_id = cast(:c as uuid) and tool_name = :n
                        returning id""",
@@ -1105,7 +1107,7 @@ def list_mcp_connection_tools(connection_id: str, admin: dict = Depends(admin_au
             raise HTTPException(404, "connection not found")
         rows = con.run(
             """select id, tool_name, description, schema_hash, op_class, status,
-                      suggested_op_class, classifier_reason, approved_by, approved_at
+                      suggested_op_class, classifier_reason, approved_by, approved_at, org_policy
                from kryex.connection_tools
                where connection_id = cast(:c as uuid)
                order by tool_name""",
@@ -1114,9 +1116,182 @@ def list_mcp_connection_tools(connection_id: str, admin: dict = Depends(admin_au
         {"id": r[0], "name": r[1], "description": r[2], "schema_hash": r[3],
          "op_class": r[4], "status": r[5], "suggested_op_class": r[6],
          "classifier_reason": r[7], "approved_by": r[8],
-         "approved_at": r[9].isoformat() if r[9] else None}
+         "approved_at": r[9].isoformat() if r[9] else None,
+         "org_policy": r[10] or "allowed"}
         for r in rows
     ]}
+
+
+class McpToolPolicyBody(BaseModel):
+    tool_ids: list[int]
+    policy: str   # allowed | approval | blocked
+
+
+@router.post("/mcp-connections/{connection_id}/tools/policy")
+def set_mcp_tool_policy(connection_id: str, body: McpToolPolicyBody, admin: dict = Depends(admin_auth)):
+    """Org-wide ceiling per tool: 'allowed' (grants decide), 'approval'
+    (every call held for an admin), 'blocked' (nobody, whatever their grants
+    say). Applies to everyone in the org on their next call."""
+    if body.policy not in ("allowed", "approval", "blocked"):
+        raise HTTPException(400, "policy must be allowed|approval|blocked")
+    with db() as con:
+        oid = _caller_org(con, admin)
+        owned = con.run(
+            """select 1 from kryex.connections
+               where id = cast(:c as uuid) and org_id = cast(:o as uuid) and type = 'generic_mcp'""",
+            c=connection_id, o=oid)
+        if not owned:
+            raise HTTPException(404, "connection not found")
+        rows = con.run(
+            """update kryex.connection_tools set org_policy = :p, updated_at = now()
+                where connection_id = cast(:c as uuid) and id = any(:ids) and org_policy <> :p
+            returning id, tool_name""",
+            p=body.policy, c=connection_id, ids=[int(t) for t in body.tool_ids])
+        if rows:
+            policy.audit_event(con, "admin", get_current_admin_email(admin), "mcp_tool.policy_changed",
+                               {"connection_id": connection_id, "policy": body.policy,
+                                "tools": [r[1] for r in rows]})
+            _bump_org_manifests(con, oid)
+    return {"ok": True, "changed": len(rows)}
+
+
+def _bump_org_manifests(con, oid: str):
+    """Every active user of ONE org picks a change up on their next turn."""
+    for (uid,) in con.run(
+            """select user_id from kryex.profiles
+                where status = 'active'
+                  and (org_id = cast(:o as uuid) or (org_id is null and cast(:o as uuid) = cast(:d as uuid)))""",
+            o=oid, d=DEFAULT_ORG):
+        policy.bump_manifest(con, str(uid))
+
+
+# ── Groups ──────────────────────────────────────────────────────────────────
+# Local groups (kryex.groups / group_members, migration 006). The policy
+# engine already resolves a user's grants through their groups
+# (policy._grants_for); these endpoints let an admin manage them. Rules
+# (unchanged engine): the most specific grant wins; at equal specificity an
+# explicit deny wins; otherwise a person's own and their groups' grants add
+# up. The org-wide per-tool policy is a ceiling over all of it.
+class GroupBody(BaseModel):
+    name: str
+
+
+class GroupMembersBody(BaseModel):
+    add: list[str] = []
+    remove: list[str] = []
+
+
+def _owned_group(con, oid: str, group_id: str):
+    row = con.run("select id, name from kryex.groups where id = cast(:g as uuid) and org_id = cast(:o as uuid)",
+                  g=group_id, o=oid)
+    if not row:
+        raise HTTPException(404, "group not found")
+    return row[0]
+
+
+def _group_member_ids(con, group_id: str) -> list:
+    return [str(r[0]) for r in con.run("select user_id from kryex.group_members where group_id = cast(:g as uuid)",
+                                       g=group_id)]
+
+
+@router.get("/groups")
+def list_groups(admin: dict = Depends(admin_auth)):
+    with db() as con:
+        oid = _caller_org(con, admin)
+        groups = con.run(
+            """select g.id, g.name, g.source, g.created_at,
+                      (select count(*) from kryex.grants gr where gr.principal_kind = 'group'
+                          and gr.principal_id = g.id and gr.revoked_at is null)
+                 from kryex.groups g where g.org_id = cast(:o as uuid) order by lower(g.name)""", o=oid)
+        members = con.run(
+            """select gm.group_id, gm.user_id, p.email from kryex.group_members gm
+                 join kryex.groups g on g.id = gm.group_id
+                 join kryex.profiles p on p.user_id = gm.user_id
+                where g.org_id = cast(:o as uuid) order by p.email""", o=oid)
+    by = {}
+    for gid, uid, email in members:
+        by.setdefault(str(gid), []).append({"user_id": str(uid), "email": email})
+    return {"groups": [{"id": str(r[0]), "name": r[1], "source": r[2],
+                        "created_at": r[3].isoformat() if r[3] else None, "grants": r[4],
+                        "members": by.get(str(r[0]), [])} for r in groups]}
+
+
+@router.post("/groups")
+def create_group(body: GroupBody, admin: dict = Depends(admin_auth)):
+    name = body.name.strip()
+    if not name or len(name) > 80:
+        raise HTTPException(400, "group name is required (max 80 characters)")
+    with db() as con:
+        oid = _caller_org(con, admin)
+        if con.run("select 1 from kryex.groups where org_id = cast(:o as uuid) and lower(name) = lower(:n)", o=oid, n=name):
+            raise HTTPException(409, f"a group named '{name}' already exists")
+        gid = str(con.run("""insert into kryex.groups (org_id, source, name) values (cast(:o as uuid), 'local', :n)
+                              returning id""", o=oid, n=name)[0][0])
+        policy.audit_event(con, "admin", get_current_admin_email(admin), "group.created", {"group_id": gid, "name": name})
+    return {"ok": True, "id": gid}
+
+
+@router.post("/groups/{group_id}/rename")
+def rename_group(group_id: str, body: GroupBody, admin: dict = Depends(admin_auth)):
+    name = body.name.strip()
+    if not name or len(name) > 80:
+        raise HTTPException(400, "group name is required (max 80 characters)")
+    with db() as con:
+        oid = _caller_org(con, admin)
+        _, old = _owned_group(con, oid, group_id)
+        if con.run("""select 1 from kryex.groups where org_id = cast(:o as uuid) and lower(name) = lower(:n)
+                       and id <> cast(:g as uuid)""", o=oid, n=name, g=group_id):
+            raise HTTPException(409, f"a group named '{name}' already exists")
+        con.run("update kryex.groups set name = :n where id = cast(:g as uuid)", n=name, g=group_id)
+        policy.audit_event(con, "admin", get_current_admin_email(admin), "group.renamed",
+                           {"group_id": group_id, "from": old, "to": name})
+    return {"ok": True}
+
+
+@router.post("/groups/{group_id}/members")
+def update_group_members(group_id: str, body: GroupMembersBody, admin: dict = Depends(admin_auth)):
+    with db() as con:
+        oid = _caller_org(con, admin)
+        _owned_group(con, oid, group_id)
+        ids = list({*body.add, *body.remove})
+        valid = {str(r[0]) for r in con.run(
+            """select user_id from kryex.profiles
+                where user_id = any(cast(:u as uuid[]))
+                  and (org_id = cast(:o as uuid) or (org_id is null and cast(:o as uuid) = cast(:d as uuid)))""",
+            u=ids, o=oid, d=DEFAULT_ORG)} if ids else set()
+        bad = [u for u in ids if u not in valid]
+        if bad:
+            raise HTTPException(404, "user not found in this organization")
+        added = [u for u in body.add if con.run(
+            """insert into kryex.group_members (group_id, user_id) values (cast(:g as uuid), cast(:u as uuid))
+               on conflict do nothing returning user_id""", g=group_id, u=u)]
+        removed = [u for u in body.remove if con.run(
+            """delete from kryex.group_members where group_id = cast(:g as uuid) and user_id = cast(:u as uuid)
+               returning user_id""", g=group_id, u=u)]
+        if added or removed:
+            policy.audit_event(con, "admin", get_current_admin_email(admin), "group.members_updated",
+                               {"group_id": group_id, "added": added, "removed": removed})
+            for u in added + removed:
+                policy.bump_manifest(con, u)
+    return {"ok": True, "added": added, "removed": removed}
+
+
+@router.post("/groups/{group_id}/delete")
+def delete_group(group_id: str, admin: dict = Depends(admin_auth)):
+    with db() as con:
+        oid = _caller_org(con, admin)
+        _, name = _owned_group(con, oid, group_id)
+        members = _group_member_ids(con, group_id)
+        revoked = con.run(
+            """update kryex.grants set revoked_at = now(), revoked_by = 'admin (group deleted)'
+                where principal_kind = 'group' and principal_id = cast(:g as uuid) and revoked_at is null
+            returning id""", g=group_id)
+        con.run("delete from kryex.groups where id = cast(:g as uuid)", g=group_id)
+        policy.audit_event(con, "admin", get_current_admin_email(admin), "group.deleted",
+                           {"group_id": group_id, "name": name, "members": len(members), "grants_revoked": len(revoked)})
+        for u in members:
+            policy.bump_manifest(con, u)
+    return {"ok": True, "grants_revoked": len(revoked)}
 
 
 class McpToolApproveBody(BaseModel):
@@ -1139,6 +1314,8 @@ def approve_mcp_tool(connection_id: str, tool_id: int, body: McpToolApproveBody,
         rows = con.run(
             """update kryex.connection_tools
                    set op_class = :op, status = 'active',
+                       org_policy = case when :op = 'admin' and status = 'quarantined' and org_policy = 'allowed'
+                                         then 'approval' else org_policy end,
                        approved_by = :by, approved_at = now(), updated_at = now()
                where id = :t and connection_id = cast(:c as uuid)
                returning id""",
@@ -1327,6 +1504,8 @@ def approve_mcp_tools_bulk(connection_id: str, body: McpToolsApproveBulkBody,
             rows = con.run(
                 """update kryex.connection_tools
                        set op_class = :op, status = 'active',
+                           org_policy = case when :op = 'admin' and status = 'quarantined' and org_policy = 'allowed'
+                                             then 'approval' else org_policy end,
                            approved_by = :by, approved_at = now(), updated_at = now()
                    where connection_id = cast(:c as uuid) and tool_name = :n and status = 'quarantined'
                    returning id""",
@@ -1520,7 +1699,8 @@ def grant_mcp_tier(connection_id: str, body: McpGrantTierBody, admin: dict = Dep
 
 
 class McpUserToolsBody(BaseModel):
-    user_id: str
+    user_id: str = ""             # exactly one of user_id / group_id
+    group_id: str = ""
     grant: list[dict] = []        # [{"tool_id": int, "approve_first": bool}]
     revoke: list[int] = []        # tool ids whose active grant for this user is removed
 
@@ -1546,16 +1726,23 @@ def set_mcp_user_tools(connection_id: str, body: McpUserToolsBody, admin: dict =
             c=connection_id, o=oid)
         if not owned:
             raise HTTPException(404, "connection not found")
-        # Same org rule as /admin/users (_ORG_SCOPE): legacy profiles with a
-        # NULL org_id belong to DEFAULT_ORG.
-        in_org = con.run(
-            """select 1 from kryex.profiles
-                where user_id = cast(:u as uuid)
-                  and (org_id = cast(:o as uuid)
-                       or (org_id is null and cast(:o as uuid) = cast(:d as uuid)))""",
-            u=body.user_id, o=oid, d=DEFAULT_ORG)
-        if not in_org:
-            raise HTTPException(404, "user not found")
+        if bool(body.user_id) == bool(body.group_id):
+            raise HTTPException(400, "give exactly one of user_id or group_id")
+        kind = "group" if body.group_id else "user"
+        pid = body.group_id or body.user_id
+        if kind == "group":
+            _owned_group(con, oid, pid)
+        else:
+            # Same org rule as /admin/users (_ORG_SCOPE): legacy profiles with a
+            # NULL org_id belong to DEFAULT_ORG.
+            in_org = con.run(
+                """select 1 from kryex.profiles
+                    where user_id = cast(:u as uuid)
+                      and (org_id = cast(:o as uuid)
+                           or (org_id is null and cast(:o as uuid) = cast(:d as uuid)))""",
+                u=pid, o=oid, d=DEFAULT_ORG)
+            if not in_org:
+                raise HTTPException(404, "user not found")
         tools = {int(tid): (op, st) for tid, op, st in con.run(
             """select id, op_class, status from kryex.connection_tools
                where connection_id = cast(:c as uuid)""", c=connection_id)}
@@ -1564,10 +1751,10 @@ def set_mcp_user_tools(connection_id: str, body: McpUserToolsBody, admin: dict =
             return len(con.run(
                 """update kryex.grants
                       set revoked_at = now(), revoked_by = :by
-                    where principal_kind = 'user' and principal_id = cast(:uid as uuid)
+                    where principal_kind = :pk and principal_id = cast(:uid as uuid)
                       and resource_kind = 'tool' and resource_id = :rid and revoked_at is null
                    returning id""",
-                by=by, uid=body.user_id, rid=str(tid)))
+                by=by, pk=kind, uid=pid, rid=str(tid)))
 
         granted, revoked, skipped = [], [], []
         for item in body.grant:
@@ -1583,9 +1770,9 @@ def set_mcp_user_tools(connection_id: str, body: McpUserToolsBody, admin: dict =
                 """insert into kryex.grants
                        (org_id, principal_kind, principal_id, resource_kind,
                         resource_id, capability, approve_first, scope_id, created_by)
-                   values (cast(:org as uuid), 'user', cast(:uid as uuid),
+                   values (cast(:org as uuid), :pk, cast(:uid as uuid),
                            'tool', :rid, :cap, :appr, cast(:scope as uuid), 'admin')""",
-                org=oid, uid=body.user_id, rid=str(tid), cap=tools[tid][0],
+                org=oid, pk=kind, uid=pid, rid=str(tid), cap=tools[tid][0],
                 appr=bool(item.get("approve_first")), scope=_caller_root_scope(con, oid))
             granted.append({"tool_id": tid, "capability": tools[tid][0]})
         for tid in body.revoke:
@@ -1594,10 +1781,12 @@ def set_mcp_user_tools(connection_id: str, body: McpUserToolsBody, admin: dict =
                 revoked.append(tid)
 
         if granted or revoked:
-            policy.audit_event(con, "admin", get_current_admin_email(admin), "mcp_user_tools.updated",
-                               {"connection_id": connection_id, "user_id": body.user_id,
+            policy.audit_event(con, "admin", get_current_admin_email(admin),
+                               "mcp_group_tools.updated" if kind == "group" else "mcp_user_tools.updated",
+                               {"connection_id": connection_id, f"{kind}_id": pid,
                                 "granted": granted, "revoked_tool_ids": revoked})
-            policy.bump_manifest(con, body.user_id)
+            for u in (_group_member_ids(con, pid) if kind == "group" else [pid]):
+                policy.bump_manifest(con, u)
     return {"ok": True, "granted": granted, "revoked": revoked, "skipped": skipped}
 
 
@@ -1622,6 +1811,25 @@ def revoke_grant(body: RevokeBody, admin: dict = Depends(admin_auth)):
                            {"grant_id": body.grant_id})
         policy.bump_manifest(con, str(row[0][0]))
     return {"ok": True}
+
+
+@router.get("/grants/groups")
+def list_group_grants(resource_kind: str = "tool", admin: dict = Depends(admin_auth)):
+    """Active grants held by GROUPS (the user list endpoint below stays
+    people-only, so existing pages are unchanged)."""
+    with db() as con:
+        oid = _caller_org(con, admin)
+        rows = con.run(
+            """select g.id, g.principal_id, gr.name, g.resource_kind, g.resource_id, ct.tool_name,
+                      g.capability, g.approve_first, g.created_at
+                 from kryex.grants g
+                 join kryex.groups gr on gr.id = g.principal_id
+                 left join kryex.connection_tools ct on g.resource_kind = 'tool' and cast(ct.id as text) = g.resource_id
+                where g.revoked_at is null and g.principal_kind = 'group' and g.org_id = cast(:o as uuid)
+                  and g.resource_kind = :rk
+                order by gr.name""", o=oid, rk=resource_kind)
+    return [{"grant_id": r[0], "group_id": str(r[1]), "group": r[2], "resource_kind": r[3], "resource_id": r[4],
+             "tool_name": r[5], "capability": r[6], "approve_first": r[7], "created_at": str(r[8])} for r in rows]
 
 
 @router.get("/grants")

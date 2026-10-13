@@ -1205,7 +1205,7 @@ def _find_connection_and_tool(con, ref: str, tool: str, user_id: str):
     # org's same-named connection could shadow theirs). Still one round trip.
     rows = con.run(
         """select c.id, c.name, c.credentials, c.type,
-                  ct.id, ct.status, ct.op_class, c.org_id
+                  ct.id, ct.status, ct.op_class, c.org_id, ct.org_policy
              from kryex.connections c
              left join kryex.connection_tools ct
                on ct.connection_id = c.id and ct.tool_name = :tool
@@ -1517,7 +1517,7 @@ def _mcp_semaphore(cid: str) -> threading.Semaphore:
 
 def _generic_mcp_tool_call(con, user: dict, cid: str, cname: str, tool: str,
                            args: dict, tool_row_id, required: str,
-                           session_id: str | None) -> dict:
+                           session_id: str | None, org_policy: str = "allowed") -> dict:
     """Generic-MCP counterpart of the SQL/browser/web_research paths above.
     One real structural difference from all three: `required` here is the
     tool's PRE-APPROVED op_class (an admin decided it once, during
@@ -1529,8 +1529,27 @@ def _generic_mcp_tool_call(con, user: dict, cid: str, cname: str, tool: str,
     answered once, deliberately, by a human."""
     args_hash = hashlib.sha256(json.dumps(args, sort_keys=True).encode("utf-8")).hexdigest()[:16]
     d = _policy.resolve(con, user["sub"], cid, required, tool_row_id=tool_row_id)
+    # The org-wide policy for this tool is a CEILING over every grant:
+    # 'blocked' denies everyone; 'approval' holds every otherwise-allowed call
+    # for an admin. Grants can only narrow it further, never lift it.
+    blocked = org_policy == "blocked"
+    if blocked:
+        d = {"decision": "deny", "capability": d["capability"], "grant_id": d.get("grant_id"),
+             "reason": "this tool is blocked for everyone by your organization's policy"}
+    elif org_policy == "approval" and d["decision"] == "allow":
+        d = dict(d, decision="approve", approve_first=True,
+                 reason=f"{d['capability'].upper()} allowed — your organization requires an admin "
+                        "to approve every call to this tool")
     base = {"connection": cname, "tool": tool, "op_class": required,
             "capability": d["capability"], "reason": d["reason"]}
+
+    if d["decision"] == "deny" and blocked:
+        _policy.audit_event(
+            con, "agent", user.get("email", user["sub"]), "tool.decision",
+            dict(base, decision="deny", args_hash=args_hash, org_policy="blocked",
+                 grant_id=d.get("grant_id")), session_id=session_id)
+        return dict(base, decision="denied",
+                    hint="blocked organization-wide by an admin; don't request access or try another way")
 
     if d["decision"] == "deny":
         _policy.audit_event(
@@ -1652,7 +1671,7 @@ def tool_call(body: dict, user: dict = Depends(license_user)):
         row = _find_connection_and_tool(con, ref, tool, user["sub"])
         if not row:
             raise HTTPException(404, f"unknown connection '{ref}'")
-        cid, cname, creds, ctype, tool_id, tool_status, tool_op_class, conn_org = row
+        cid, cname, creds, ctype, tool_id, tool_status, tool_op_class, conn_org, tool_org_policy = row
         cid = str(cid)
         # Every decision audited below belongs to the caller's org.
         _policy.set_audit_org(conn_org)
@@ -1673,7 +1692,8 @@ def tool_call(body: dict, user: dict = Depends(license_user)):
 
         if ctype == "generic_mcp":
             return _generic_mcp_tool_call(con, user, cid, cname, tool, args,
-                                          tool_id, tool_op_class, session_id)
+                                          tool_id, tool_op_class, session_id,
+                                          org_policy=tool_org_policy or "allowed")
 
         sql = str(args.get("sql") or "")
         required = _policy.classify_sql(sql) if tool == "query" else "admin"

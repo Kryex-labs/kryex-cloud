@@ -668,9 +668,10 @@ def _all_grants_and_tools(con, user_id: str, connection_ids: list):
               and principal_id = any(cast(:pids as uuid[]))""",
         pids=pids)
     tools = con.run(
-        """select id, connection_id, tool_name, description, schema_json, op_class
+        """select id, connection_id, tool_name, description, schema_json, op_class, org_policy
              from kryex.connection_tools
             where connection_id = any(cast(:cids as uuid[])) and status = 'active'
+              and org_policy <> 'blocked'
             order by tool_name""",
         cids=[str(c) for c in connection_ids]) if connection_ids else []
     tool_to_conn = {str(t[0]): str(t[1]) for t in tools}
@@ -759,7 +760,9 @@ def build_manifest(con, user_id: str) -> dict:
             t_probe = _resolve_from_rows(rows, "read", tool_row_id=t[0])
             tool_entries.append({"id": t[0], "name": t[2], "description": t[3],
                                  "schema": t[4], "op_class": t[5],
-                                 "capability": t_probe["capability"]})
+                                 "capability": t_probe["capability"],
+                                 # every call waits for an admin (org policy)
+                                 "requires_approval": t[6] == "approval"})
         entry = {
             "connection": name, "connection_id": str(cid), "type": ctype,
             "description": desc, "capability": probe["capability"],
