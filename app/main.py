@@ -665,6 +665,11 @@ app.include_router(_auth_pages.router)
 app.include_router(_oauth_broker.router)
 app.include_router(_connectors.router)
 
+from . import connector_health as _connector_health  # noqa: E402
+# Automatic connector checks: a daemon thread, only on Railway (or with
+# KRYEX_CONNECTOR_HEALTH=1); one worker at a time via an advisory lock.
+_connector_health.start()
+
 # CORS: the admin panel (Vercel) calls /admin/* from the browser.
 app.add_middleware(
     CORSMiddleware,

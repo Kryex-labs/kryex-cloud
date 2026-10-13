@@ -213,6 +213,31 @@ def _redact_mcp_secrets(obj, secrets: list):
         return obj
 
 
+def _explain_mcp_failure(con, cid: str, error) -> str:
+    """Raw error + what it means for an org MCP server, so the agent tells
+    the user the right thing (who must act) instead of guessing. The shared
+    sign-in / credentials belong to an admin, never to the user."""
+    from . import connector_health as _ch
+    err = str(error or "unknown error")
+    try:
+        row = con.run("select name, auth_mode from kryex.connections where id = cast(:c as uuid)", c=cid)
+        name, mode = (row[0][0], row[0][1]) if row else ("This server", "headers")
+        kind = _ch.classify(err)
+        if kind == "auth":
+            hint = (f"{name} rejected the shared sign-in. A Kryex admin needs to reconnect it in the admin console "
+                    f"(MCP Servers → {name}). The user can't fix this themselves; do not retry."
+                    if mode == "oauth" else
+                    f"{name} rejected the credentials configured for it. A Kryex admin needs to update them in the "
+                    f"admin console (MCP Servers → {name}). The user can't fix this themselves; do not retry.")
+        elif kind in ("forbidden", "rate_limited", "unavailable", "not_found"):
+            hint = _ch.advice(kind, name, err)
+        else:
+            return err
+        return f"{err} — {hint}"
+    except Exception:
+        return err
+
+
 def mcp_execute(con, org_id: str, cid: str, tool: str, args: dict, required: str,
                 timeout: int = 30) -> dict:
     """Actually calls a real generic-MCP tool server-to-server: builds the
@@ -240,11 +265,11 @@ def mcp_execute(con, org_id: str, cid: str, tool: str, args: dict, required: str
     # fresh rather than assuming it isn't needed.
     init = _mcp_client.initialize(endpoint, headers, timeout=timeout, allow_insecure=allow_insecure)
     if not init["ok"]:
-        return {"ok": False, "error": f"could not establish session: {init['error']}"}
+        return {"ok": False, "error": _explain_mcp_failure(con, cid, f"could not establish session: {init['error']}")}
     out = _mcp_client.call_tool(endpoint, headers, init.get("session_id"), tool, args,
                                 timeout=timeout, allow_insecure=allow_insecure)
     if not out["ok"]:
-        return {"ok": False, "error": out.get("error")}
+        return {"ok": False, "error": _explain_mcp_failure(con, cid, out.get("error"))}
 
     content = out.get("content") or []
     truncated = False

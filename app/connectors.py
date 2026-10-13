@@ -45,7 +45,7 @@ from .main import db
 from .gateway import license_user
 from .admin_api import admin_auth, _caller_org, get_current_admin_email
 from .platform_api import platform_admin_auth
-from . import policy, crypto_vault, mcp_client, oauth_broker, tool_classifier, mcp_oauth
+from . import policy, crypto_vault, mcp_client, oauth_broker, tool_classifier, mcp_oauth, connector_health
 
 router = APIRouter()
 
@@ -100,7 +100,8 @@ def _jsonv(v, default):
 _CATALOG_COLS = ("id, slug, name, tagline, description, provider, endpoint, transport, scopes, "
                  "category, made_by, made_by_url, docs_url, support_url, privacy_url, status, "
                  "tools, tools_updated_at, created_by, created_at, updated_at, install_url, logo, "
-                 "auth_kind, oauth_config, oauth_client_id, (oauth_client_secret_enc is not null) as oauth_secret_set")
+                 "auth_kind, oauth_config, oauth_client_id, (oauth_client_secret_enc is not null) as oauth_secret_set, "
+                 "health, user_help, admin_setup")
 _CATALOG_KEYS = [k.strip().split(" as ")[-1] for k in _CATALOG_COLS.split(",")]
 
 
@@ -109,6 +110,7 @@ def _catalog_dict(r) -> dict:
     d["id"] = str(d["id"])
     d["tools"] = _jsonv(d["tools"], [])
     d["oauth_config"] = _jsonv(d.get("oauth_config"), {})
+    d["health"] = _jsonv(d.get("health"), {})
     d["auth_kind"] = d.get("auth_kind") or "provider"
     for k in ("tools_updated_at", "created_at", "updated_at"):
         d[k] = d[k].isoformat() if d[k] else None
@@ -351,7 +353,11 @@ def _store_token(con, user_id: str, org_id: str, connector_id: str, token: dict,
                  auth_ref: str | None = None):
     blob, wrap = crypto_vault.encrypt_secret(con, org_id, {
         "access_token": token["access_token"], "refresh_token": token.get("refresh_token"),
-        "token_type": token.get("token_type") or "Bearer", "expires_at": token.get("expires_at")})
+        "token_type": token.get("token_type") or "Bearer", "expires_at": token.get("expires_at"),
+        # A token the provider rejects soon after issuing it, and that never
+        # worked, means a compatibility problem, not a dead sign-in
+        # (connector_health): issued_at + verified (it worked at least once).
+        "issued_at": time.time(), "verified": token.get("verified")})
     con.run(
         """insert into kryex.user_connector_tokens
                (user_id, org_id, connector_id, token_enc, token_wrap_key_id, account_label, status, last_error, auth_ref)
@@ -373,20 +379,31 @@ def _mark_reauth(con, token_id: str, error: str):
                where id = cast(:t as uuid)""", e=(error or "")[:500], t=token_id)
 
 
-def _fresh_access_token(con, cat: dict, tok: dict) -> dict:
-    """{"ok": True, "access_token", "token_type"} or {"ok": False, "error"}.
+def _fresh_access_token(con, cat: dict, tok: dict, rejected: str | None = None) -> dict:
+    """{"ok": True, "access_token", "token_type", "issued_at", "refreshed"} or
+    {"ok": False, "error"[, "no_refresh"]}.
     Refreshes when the token expires within _REFRESH_SKEW_S and the provider
-    gave a refresh_token. GitHub OAuth-app tokens don't expire."""
+    gave a refresh_token. GitHub OAuth-app tokens don't expire. `rejected` =
+    the access token the provider just refused: refresh even if it isn't
+    due (once), unless another call already replaced it."""
     if tok["status"] != "active":
         return {"ok": False, "error": "reconnect required"}
     try:
         secret = crypto_vault.decrypt_secret(con, tok["org_id"], tok["token_enc"])
     except crypto_vault.VaultError as e:
         return {"ok": False, "error": f"stored token unreadable: {e}"}
+
+    def _current(sec, refreshed=False):
+        return {"ok": True, "access_token": sec["access_token"], "token_type": sec.get("token_type") or "Bearer",
+                "issued_at": sec.get("issued_at"), "verified": sec.get("verified"), "refreshed": refreshed}
+
     exp = secret.get("expires_at")
-    if exp is None or float(exp) - time.time() > _REFRESH_SKEW_S:
-        return {"ok": True, "access_token": secret["access_token"], "token_type": secret.get("token_type") or "Bearer"}
+    due = not (exp is None or float(exp) - time.time() > _REFRESH_SKEW_S) or secret["access_token"] == rejected
+    if not due:
+        return _current(secret)
     if not secret.get("refresh_token"):
+        if rejected:
+            return {"ok": False, "error": "no refresh token", "no_refresh": True}
         _mark_reauth(con, tok["id"], "access token expired and the provider issued no refresh token")
         return {"ok": False, "error": "reconnect required"}
     with oauth_broker.refresh_lock(con, f"user-token:{tok['id']}"):
@@ -403,8 +420,8 @@ def _fresh_access_token(con, cat: dict, tok: dict) -> dict:
         except crypto_vault.VaultError as e:
             return {"ok": False, "error": f"stored token unreadable: {e}"}
         exp = secret.get("expires_at")
-        if exp is None or float(exp) - time.time() > _REFRESH_SKEW_S:
-            return {"ok": True, "access_token": secret["access_token"], "token_type": secret.get("token_type") or "Bearer"}
+        if (exp is None or float(exp) - time.time() > _REFRESH_SKEW_S) and secret["access_token"] != rejected:
+            return _current(secret)
         auth = _auth(con, cat, cur["org_id"], ref=cur["auth_ref"])
         if not auth["ok"]:
             if auth["code"] == "reauth_required":
@@ -417,8 +434,27 @@ def _fresh_access_token(con, cat: dict, tok: dict) -> dict:
             return {"ok": False, "error": "reconnect required"}
         if not res.get("refresh_token"):
             res["refresh_token"] = secret["refresh_token"]
+        res["verified"] = secret.get("verified")     # same grant: it worked before or it didn't
         _store_token(con, _token_owner(con, tok["id"]), cur["org_id"], cat["id"], res, None)
-        return {"ok": True, "access_token": res["access_token"], "token_type": res.get("token_type") or "Bearer"}
+        return {"ok": True, "access_token": res["access_token"], "token_type": res.get("token_type") or "Bearer",
+                "issued_at": time.time(), "verified": res["verified"], "refreshed": True}
+
+
+def _mark_verified(con, token_id: str, org_id: str):
+    """The sign-in worked for a real call: remember it (once per token)."""
+    try:
+        row = con.run("select token_enc from kryex.user_connector_tokens where id = cast(:t as uuid)", t=token_id)
+        if not row:
+            return
+        sec = crypto_vault.decrypt_secret(con, org_id, row[0][0])
+        if sec.get("verified"):
+            return
+        sec["verified"] = True
+        blob, wrap = crypto_vault.encrypt_secret(con, org_id, sec)
+        con.run("update kryex.user_connector_tokens set token_enc = :b, token_wrap_key_id = :w where id = cast(:t as uuid)",
+                b=blob, w=wrap, t=token_id)
+    except Exception:
+        pass
 
 
 def _token_owner(con, token_id: str) -> str:
@@ -486,6 +522,8 @@ def _user_view(cat: dict, enabled: bool, denied: list, tok: dict | None, platfor
         "available": enabled and platform_ready,
         "install_required": bool(cat.get("install_url")),
         "logo": cat.get("logo") or "",
+        # Shown in Kryex Code when a sign-in stalls or fails.
+        "user_help": cat.get("user_help") or "",
         "connection": _connection_public(tok, cat),
     }
 
@@ -536,7 +574,13 @@ def my_connector_status(slug: str, user: dict = Depends(license_user)):
                 fresh = _fresh_access_token(con, cat, tok)
                 if fresh["ok"]:
                     _check_install(con, cat, tok, fresh["access_token"])
-        return {"slug": slug, "connection": _connection_public(tok, cat)}
+        conn = _connection_public(tok, cat)
+        fail = con.run("""select error, at from kryex.connector_signin_failures
+                           where user_id = cast(:u as uuid) and connector_id = cast(:c as uuid)""",
+                       u=user["sub"], c=cat["id"])
+        if fail:
+            conn["last_failure"] = {"error": fail[0][0], "at": fail[0][1].isoformat() if fail[0][1] else None}
+        return {"slug": slug, "connection": conn}
 
 
 @router.post("/v1/connectors/{slug}/install")
@@ -572,6 +616,8 @@ def connect_my_connector(slug: str, user: dict = Depends(license_user)):
             raise HTTPException(409, {"code": "connector_not_ready",
                                       "message": f"{cat['name']} isn't set up yet — contact your admin or Kryex support. ({auth['error']})"})
         con.run("delete from kryex.connector_oauth_states where created_at < now() - make_interval(mins => :m)", m=_STATE_TTL_MIN)
+        con.run("delete from kryex.connector_signin_failures where user_id = cast(:u as uuid) and connector_id = cast(:c as uuid)",
+                u=uid, c=cat["id"])
         verifier, challenge = oauth_broker._new_pkce_pair()
         state = _STATE_PREFIX + secrets.token_urlsafe(32)
         con.run("""insert into kryex.connector_oauth_states (state, user_id, org_id, connector_id, code_verifier, auth_ref)
@@ -676,16 +722,60 @@ def call_my_connector(slug: str, body: ConnectorCallBody, user: dict = Depends(l
         out = (mcp_client.call_tool(cat["endpoint"], headers, init.get("session_id"), body.tool, body.arguments)
                if init["ok"] else init)
         latency_ms = int((time.time() - started) * 1000)
-        # A rejected token can come back as a transport 401 (GitHub) or as a
-        # JSON-RPC error body -- either way it means "reconnect", never a
-        # silent retry and never a generic tool failure.
-        if not out["ok"] and _AUTH_REJECTED.search(str(out.get("error", ""))):
-            _mark_reauth(con, tok["id"], str(out.get("error"))[:300])
-            return _deny("reauth_required", f"{cat['name']} rejected your saved sign-in — reconnect it in Settings → Connectors.", op_class)
+        kind = None if out["ok"] else connector_health.classify(out.get("error"))
+        if kind == "auth":
+            # A rejected token comes back as a transport 401 (GitHub) or a
+            # JSON-RPC error body. Before anyone is told to reconnect: refresh
+            # once and retry -- reconnecting is only right when the saved
+            # sign-in can't be renewed.
+            again = _fresh_access_token(con, cat, _token_row(con, uid, cat["id"]) or tok, rejected=fresh["access_token"])
+            if again["ok"] and again["access_token"] != fresh["access_token"]:
+                fresh = again
+                headers = {"Authorization": f"{oauth_broker.auth_scheme(fresh['token_type'])} {fresh['access_token']}"}
+                init = mcp_client.initialize(cat["endpoint"], headers)
+                out = (mcp_client.call_tool(cat["endpoint"], headers, init.get("session_id"), body.tool, body.arguments)
+                       if init["ok"] else init)
+                kind = None if out["ok"] else connector_health.classify(out.get("error"))
+            elif not again["ok"] and not again.get("no_refresh"):
+                # The refresh itself failed: the sign-in really is dead (already marked).
+                return _deny("reauth_required", f"{cat['name']} rejected your saved sign-in — reconnect it in Settings → Connectors.", op_class)
+        # The provider's own words, before any advice replaces them (GitHub's
+        # "not accessible by integration" check below needs them), scrubbed
+        # of the token before anything is stored.
+        raw_dump = json.dumps(out).lower()
+        raw_err = policy._redact_mcp_secrets(str(out.get("error") or ""), [fresh["access_token"]])[:500]
+        if kind == "auth":
+            issued = fresh.get("issued_at")
+            recent = fresh.get("refreshed") or (issued and time.time() - float(issued) < connector_health.FRESH_SIGNIN_S)
+            if recent and fresh.get("verified") is False:
+                # Never worked, and rejected straight after the provider issued
+                # it (even the tool listing at sign-in failed): reconnecting
+                # can't help. Staff are told; the user isn't sent in circles.
+                # A sign-in that DID work and is now refused was revoked ->
+                # reconnect, below.
+                connector_health.record_incident(con, cat, "signin_rejected",
+                                                 f"{cat['name']} rejects sign-ins it just issued", raw_err, user_id=uid)
+                out = {"ok": False, "error": connector_health.advice("incompatible", cat["name"], out.get("error"))}
+            else:
+                _mark_reauth(con, tok["id"], raw_err[:300])
+                return _deny("reauth_required", f"{cat['name']} rejected your saved sign-in — reconnect it in Settings → Connectors.", op_class)
+        elif kind in ("forbidden", "rate_limited", "unavailable", "not_found"):
+            if kind == "unavailable":
+                connector_health.record_incident(con, cat, "provider_unavailable", f"{cat['name']} isn't responding",
+                                                 raw_err, user_id=uid,
+                                                 notify_after=connector_health.UNAVAILABLE_NOTIFY_AFTER)
+            elif kind == "not_found":
+                connector_health.record_incident(con, cat, "endpoint_not_found", f"{cat['name']}'s MCP address answers 404",
+                                                 raw_err, user_id=uid)
+            out = {"ok": False, "error": connector_health.advice(kind, cat["name"], out.get("error"))}
+        elif out["ok"]:
+            connector_health.resolve_incidents(con, cat["id"], ("provider_unavailable",))
+            if not fresh.get("verified"):
+                _mark_verified(con, tok["id"], tok["org_id"])
 
         # GitHub's answer when the app isn't installed where this call points:
         # re-check right away so the user is told "finish setup", not a 403.
-        if cat.get("install_url") and "not accessible by integration" in json.dumps(out).lower():
+        if cat.get("install_url") and "not accessible by integration" in raw_dump:
             if _check_install(con, cat, tok, fresh["access_token"]) == "not_installed":
                 return _deny("install_required",
                              f"The Kryex app isn't installed on your {cat['name']} account anymore — "
@@ -711,6 +801,36 @@ def call_my_connector(slug: str, body: ConnectorCallBody, user: dict = Depends(l
 
 
 # ── OAuth callback (dispatched from oauth_broker's shared route) ──────────
+def _record_signin_failure(con, uid: str, cid: str, error: str):
+    try:
+        con.run("""insert into kryex.connector_signin_failures (user_id, connector_id, error)
+                   values (cast(:u as uuid), cast(:c as uuid), :e)
+                   on conflict (user_id, connector_id) do update set error = excluded.error, at = now()""",
+                u=uid, c=cid, e=(error or "sign-in failed")[:500])
+    except Exception:
+        pass
+
+
+def handle_callback_error(provider: str, state: str, error: str, description: str) -> tuple:
+    """The provider redirected back with an error (declined, blocked by the
+    provider's admin, misconfigured app...). Record it for Kryex Code and
+    show the connector's own help. (title, message, ok, status, cta)."""
+    why = (description or error or "the sign-in didn't complete").strip()
+    if error == "access_denied" and not description:
+        why = "the sign-in was cancelled or access was denied"
+    with db() as con:
+        row = con.run("""delete from kryex.connector_oauth_states
+                          where state = :s and created_at > now() - make_interval(mins => :m)
+                      returning user_id, connector_id""", s=state, m=_STATE_TTL_MIN)
+        if not row:
+            return ("Connection declined", why, False, 200, None)
+        uid, cid = str(row[0][0]), str(row[0][1])
+        crow = con.run("select name, user_help from kryex.connector_catalog where id = cast(:c as uuid)", c=cid)
+        name, help_text = (crow[0][0], crow[0][1] or "") if crow else ("The service", "")
+        _record_signin_failure(con, uid, cid, f"{name}: {why}")
+    msg = f"{name} didn't complete the sign-in: {why}." + (f" {help_text}" if help_text else "") + \
+          " Go back to Kryex Code to try again."
+    return ("Sign-in didn't finish", msg, False, 200, None)
 def handle_callback(provider: str, code: str, state: str) -> tuple:
     """(title, message, ok, http_status, cta) -- cta is None or
     {"label", "url", "auto"}. Called by oauth_broker's shared callback for
@@ -734,6 +854,7 @@ def handle_callback(provider: str, code: str, state: str) -> tuple:
             return ("Wrong provider", "This sign-in came back from a different provider than expected.", False, 400, None)
         auth = _auth(con, cat, org, ref=ref)
         if not auth["ok"]:
+            _record_signin_failure(con, uid, cid, f"{cat['name']}'s sign-in isn't set up: {auth['error']}")
             return ("Setup error", f"{cat['name']}'s sign-in isn't set up: {auth['error']}", False, 500, None)
         cat = _effective(cat, auth["org_app"])
         # The provider's install page (purpose 'install') doesn't use our PKCE challenge.
@@ -744,12 +865,17 @@ def handle_callback(provider: str, code: str, state: str) -> tuple:
                     and token.get("error_code") == "invalid_client":
                 # The server forgot Kryex's registration: register again next time.
                 mcp_oauth.forget_client(con, auth["cfg"].get("issuer") or "")
+            _record_signin_failure(con, uid, cid, f"{cat['name']} didn't finish the sign-in: {token['error']}")
             return ("Couldn't finish connecting", token["error"], False, 502, None)
         label = _account_label(cat["provider"], token["access_token"]) if cat["auth_kind"] == "provider" else ""
-        _store_token(con, uid, org, cid, token, label, auth_ref=ref)
         # Best effort: refresh the catalog's tool list with this real sign-in
         # so the detail page and agent describe what the server exposes now.
+        # Whether the server accepted the new token is remembered too.
         lst = _list_server_tools(cat, token["access_token"], token.get("token_type") or "Bearer")
+        token["verified"] = bool(lst["ok"])
+        _store_token(con, uid, org, cid, token, label, auth_ref=ref)
+        con.run("delete from kryex.connector_signin_failures where user_id = cast(:u as uuid) and connector_id = cast(:c as uuid)",
+                u=uid, c=cid)
         if lst["ok"]:
             _merge_tools(con, cat, lst["tools"])
         install_state = "n/a"
@@ -782,6 +908,9 @@ def admin_list_connectors(admin: dict = Depends(admin_auth)):
             f"select {_CATALOG_COLS} from kryex.connector_catalog where status = 'published' order by name")]
         pol = {str(r[0]): (bool(r[1]), list(r[2] or [])) for r in con.run(
             "select connector_id, enabled, denied_tools from kryex.org_connector_policy where org_id = cast(:o as uuid)", o=oid)}
+        setup = {str(r[0]): {"done_at": r[1].isoformat() if r[1] else None, "done_by": r[2] or ""} for r in con.run(
+            """select connector_id, setup_done_at, setup_done_by from kryex.org_connector_policy
+                where org_id = cast(:o as uuid) and setup_done_at is not null""", o=oid)}
         users = {str(r[0]): r[1] for r in con.run(
             """select connector_id, count(*) from kryex.user_connector_tokens
                 where org_id = cast(:o as uuid) group by connector_id""", o=oid)}
@@ -798,7 +927,32 @@ def admin_list_connectors(admin: dict = Depends(admin_auth)):
         # What an org admin registers in their OWN OAuth app to use it here.
         "callback_url": oauth_broker.redirect_uri_for(_callback_key(c)),
         "company_app": apps.get(c["id"]),
+        # Provider-side steps this org's admin must do (e.g. Atlassian's
+        # domain allowlist), and whether they marked them done.
+        "admin_setup": c.get("admin_setup") or "",
+        "setup": setup.get(c["id"]),
     } for c in cats]}
+
+
+class SetupDoneBody(BaseModel):
+    done: bool = True
+
+
+@router.post("/admin/connectors/{connector_id}/setup-done")
+def admin_mark_setup_done(connector_id: str, body: SetupDoneBody, admin: dict = Depends(admin_auth)):
+    with db() as con:
+        oid = _caller_org(con, admin)
+        if not con.run("select 1 from kryex.connector_catalog where id = cast(:c as uuid) and status = 'published'", c=connector_id):
+            raise HTTPException(404, "connector not found")
+        by = get_current_admin_email(admin)
+        con.run("""insert into kryex.org_connector_policy (org_id, connector_id, updated_by, setup_done_at, setup_done_by)
+                   values (cast(:o as uuid), cast(:c as uuid), :by, case when :d then now() end, case when :d then :by else '' end)
+                   on conflict (org_id, connector_id) do update
+                      set setup_done_at = case when :d then now() end,
+                          setup_done_by = case when :d then :by else '' end""",
+                o=oid, c=connector_id, by=by, d=body.done)
+        policy.audit_event(con, "admin", by, "connector.setup_marked", {"connector_id": connector_id, "done": body.done}, org_id=oid)
+    return {"ok": True, "done": body.done}
 
 
 class OrgConnectorPolicyBody(BaseModel):
@@ -916,7 +1070,25 @@ def platform_list_connectors(admin: dict = Depends(platform_admin_auth)):
         ready = {r[0] for r in con.run("select provider from kryex.oauth_platform_apps")}
         users = {str(r[0]): r[1] for r in con.run(
             "select connector_id, count(*) from kryex.user_connector_tokens group by connector_id")}
+        incidents = {}
+        for r in con.run("""select id, connector_id, code, title, detail, first_seen, last_seen, occurrences,
+                                   cardinality(affected_users), notified_at
+                              from kryex.connector_incidents where status = 'open' order by last_seen desc"""):
+            incidents.setdefault(str(r[1]), []).append({
+                "id": r[0], "code": r[2], "title": r[3], "detail": r[4],
+                "first_seen": r[5].isoformat() if r[5] else None, "last_seen": r[6].isoformat() if r[6] else None,
+                "occurrences": r[7], "users": r[8], "notified": r[9] is not None})
+        # Sign-ins started vs finished in the last 7 days: many started and
+        # none finished = something blocks people at the provider.
+        funnel = {}
+        for k, slug, n in con.run("""select kind, payload->>'connector', count(*) from kryex.audit_events
+                                      where kind in ('connector.connect_started', 'connector.connected')
+                                        and ts > now() - interval '7 days'
+                                      group by 1, 2"""):
+            funnel.setdefault(slug, {"started": 0, "finished": 0})["started" if k.endswith("started") else "finished"] += n
         for c in cats:
+            c["incidents"] = incidents.get(c["id"], [])
+            c["signins_7d"] = funnel.get(c["slug"], {"started": 0, "finished": 0})
             c["provider_app_configured"] = _platform_ready(c, ready)
             c["connected_users"] = users.get(c["id"], 0)
             c["callback_url"] = oauth_broker.redirect_uri_for(_callback_key(c))
@@ -959,6 +1131,8 @@ class PlatformConnectorBody(BaseModel):
     oauth_token_auth: str = "body"     # custom: body | basic
     oauth_client_id: str | None = None      # custom, or mcp without self-registration; omitted = keep
     oauth_client_secret: str | None = None  # omitted = keep; "" = remove
+    user_help: str = ""        # shown in Kryex Code when a sign-in stalls or fails
+    admin_setup: str = ""      # provider-side steps for each org's admin
 
 
 _LOGO_MAX = 200_000   # characters of data: URL (~150 KB image)
@@ -1032,6 +1206,7 @@ def platform_upsert_connector(body: PlatformConnectorBody, admin: dict = Depends
                 privacy_url=body.privacy_url.strip(),
                 install_url=None if body.install_url is None else body.install_url.strip(),
                 logo=body.logo, status=body.status, auth_kind=kind, oauth_config=json.dumps(oauth_config),
+                user_help=body.user_help.strip()[:4000], admin_setup=body.admin_setup.strip()[:4000],
                 oauth_client_id=("" if kind == "provider" else
                                  None if body.oauth_client_id is None else body.oauth_client_id.strip()))
     with db() as con:
@@ -1052,6 +1227,7 @@ def platform_upsert_connector(body: PlatformConnectorBody, admin: dict = Depends
                           logo=coalesce(cast(:logo as text), logo),
                           auth_kind=:auth_kind, oauth_config=cast(:oauth_config as jsonb),
                           oauth_client_id=coalesce(cast(:oauth_client_id as text), oauth_client_id),
+                          user_help=:user_help, admin_setup=:admin_setup,
                           status=:status, updated_at=now()
                     where id = cast(:id as uuid) returning id""", id=body.id, **vals)
             if not row:
@@ -1061,11 +1237,12 @@ def platform_upsert_connector(body: PlatformConnectorBody, admin: dict = Depends
                 """insert into kryex.connector_catalog
                        (slug, name, tagline, description, provider, endpoint, scopes, category, made_by,
                         made_by_url, docs_url, support_url, privacy_url, install_url, logo, status, created_by,
-                        auth_kind, oauth_config, oauth_client_id)
+                        auth_kind, oauth_config, oauth_client_id, user_help, admin_setup)
                    values (:slug, :name, :tagline, :description, :provider, :endpoint, :scopes, :category,
                            :made_by, :made_by_url, :docs_url, :support_url, :privacy_url, coalesce(cast(:install_url as text), ''),
                            coalesce(cast(:logo as text), ''), :status, :by,
-                           :auth_kind, cast(:oauth_config as jsonb), coalesce(cast(:oauth_client_id as text), ''))
+                           :auth_kind, cast(:oauth_config as jsonb), coalesce(cast(:oauth_client_id as text), ''),
+                           :user_help, :admin_setup)
                    returning id""", by=admin.get("email", "platform"), **vals)
         cid = str(row[0][0])
         if kind == "provider":
@@ -1120,6 +1297,50 @@ def platform_upsert_connector(body: PlatformConnectorBody, admin: dict = Depends
                             "reconnect_needed": reconnect},
                            org_id=oauth_broker.PLATFORM_ORG_ID)
     return {"ok": True, "id": cid, "sign_in": sign_in, "reconnect_needed": reconnect}
+
+
+@router.post("/platform/connectors/{connector_id}/test")
+def platform_test_connector(connector_id: str, admin: dict = Depends(platform_admin_auth)):
+    """'Test connection': reachability + sign-in setup, and -- when the
+    platform admin has connected this connector themselves in Kryex Code --
+    a real session, tools/list and one argument-free READ tool with their
+    own sign-in. Stores the result as the connector's health."""
+    with db() as con:
+        crow = con.run(f"select {_CATALOG_COLS} from kryex.connector_catalog where id = cast(:c as uuid)", c=connector_id)
+        if not crow:
+            raise HTTPException(404, "connector not found")
+        cat = _catalog_dict(crow[0])
+        apps = {r[0] for r in con.run("select provider from kryex.oauth_platform_apps")}
+        token, note = None, ""
+        tok = _token_row(con, admin["user_id"], cat["id"]) if admin.get("user_id") else None
+        if tok:
+            fresh = _fresh_access_token(con, cat, tok)
+            if fresh["ok"]:
+                token = fresh
+            else:
+                note = "Your own connection needs to be reconnected in Kryex Code, so the live call was skipped."
+        else:
+            note = "Connect it yourself in Kryex Code (Settings → Connectors) to also test a real call."
+        res = connector_health.check_connector(con, cat, apps, token=token)
+        res["note"] = note
+        con.run("update kryex.connector_catalog set health = cast(:h as jsonb) where id = cast(:c as uuid)",
+                h=json.dumps(res), c=cat["id"])
+        if res["ok"]:
+            connector_health.resolve_incidents(con, cat["id"], ("health_check_failed",), by=admin.get("email", "platform"))
+    return res
+
+
+@router.post("/platform/connectors/{connector_id}/incidents/{incident_id}/resolve")
+def platform_resolve_incident(connector_id: str, incident_id: int, admin: dict = Depends(platform_admin_auth)):
+    with db() as con:
+        rows = con.run("""update kryex.connector_incidents set status = 'resolved', resolved_at = now(), resolved_by = :b
+                           where id = :i and connector_id = cast(:c as uuid) and status = 'open' returning id""",
+                       i=incident_id, c=connector_id, b=admin.get("email", "platform"))
+        if not rows:
+            raise HTTPException(404, "no open incident with that id")
+        policy.audit_event(con, "admin", admin.get("email", "platform"), "platform.connector.incident_resolved",
+                           {"connector_id": connector_id, "incident_id": incident_id}, org_id=oauth_broker.PLATFORM_ORG_ID)
+    return {"ok": True}
 
 
 class DiscoverBody(BaseModel):

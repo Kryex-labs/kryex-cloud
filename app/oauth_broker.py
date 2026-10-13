@@ -688,6 +688,12 @@ def oauth_connection_callback(provider: str, code: str = Query(default=""), stat
     if not is_callback_key(provider):
         return HTMLResponse(_result_page("Unknown provider", f"'{provider}' isn't a provider Kryex knows about.", False), status_code=400)
     if error:
+        if state.startswith("pc_"):
+            # A personal sign-in: remember why, so Kryex Code shows it (and
+            # the connector's own help) instead of waiting for nothing.
+            from . import connectors as _connectors
+            title, message, ok, status_code, cta = _connectors.handle_callback_error(provider, state, error, error_description)
+            return HTMLResponse(_result_page(title, message, ok, desktop=True, cta=cta), status_code=status_code)
         return HTMLResponse(_result_page("Connection declined", error_description or error, False))
     if not state and (installation_id or setup_action):
         # The app was installed (or its repositories changed) straight from
