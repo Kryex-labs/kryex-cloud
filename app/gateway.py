@@ -597,6 +597,58 @@ def _openai_tool_choice_to_anthropic(tool_choice):
     return None
 
 
+def _openai_part_to_anthropic(part):
+    """One OpenAI content part -> one Anthropic content block (None = drop).
+
+    Real incident (2026-10-14, Claude Haiku 5.5): a browser screenshot reached
+    Anthropic as OpenAI's {"type": "image_url"} and every call failed with
+    "Input tag 'image_url' ... does not match any of the expected tags". Before
+    Kryex learned the model takes images it sent a text placeholder instead, so
+    the agent said it couldn't see the screenshot. Images and PDFs are now
+    translated into Anthropic's own blocks."""
+    if isinstance(part, str):
+        return {"type": "text", "text": part} if part else None
+    if not isinstance(part, dict):
+        return None
+    t = part.get("type")
+    if t == "text":
+        txt = part.get("text") or ""
+        return {"type": "text", "text": txt} if txt else None
+    if t == "image_url":
+        url = (part.get("image_url") or {}).get("url") if isinstance(part.get("image_url"), dict) else part.get("image_url")
+        if not isinstance(url, str) or not url:
+            return None
+        if url.startswith("data:") and ";base64," in url:
+            media, data = url[5:].split(";base64,", 1)
+            return {"type": "image", "source": {"type": "base64", "media_type": media or "image/png", "data": data}}
+        if url.startswith("http://") or url.startswith("https://"):
+            return {"type": "image", "source": {"type": "url", "url": url}}
+        return None
+    if t == "file":
+        f = part.get("file") or {}
+        data = f.get("file_data") or ""
+        if isinstance(data, str) and data.startswith("data:") and ";base64," in data:
+            media, b64 = data[5:].split(";base64,", 1)
+            block = {"type": "document", "source": {"type": "base64", "media_type": media or "application/pdf", "data": b64}}
+            if f.get("filename"):
+                block["title"] = str(f["filename"])[:200]
+            return block
+        return None
+    if t in ("image", "document", "tool_result", "tool_use"):
+        return part                              # already Anthropic-shaped
+    return None
+
+
+def _openai_content_to_anthropic(content):
+    """A message's content (string or list of OpenAI parts) -> Anthropic content."""
+    if content is None or isinstance(content, str):
+        return content or ""
+    if isinstance(content, list):
+        blocks = [b for b in (_openai_part_to_anthropic(p) for p in content) if b]
+        return blocks or ""
+    return json.dumps(content)
+
+
 def _openai_messages_to_anthropic(messages):
     """Translate an OpenAI-format message list (system/user/assistant/tool,
     assistant.tool_calls, tool.tool_call_id) into Anthropic's Messages format
@@ -613,10 +665,11 @@ def _openai_messages_to_anthropic(messages):
             system.append(content if isinstance(content, str) else json.dumps(content))
             continue
         if role == "tool":
+            tc = content if isinstance(content, str) else _openai_content_to_anthropic(content)
             block = {
                 "type": "tool_result",
                 "tool_use_id": m.get("tool_call_id") or "",
-                "content": content if isinstance(content, str) else json.dumps(content),
+                "content": tc if tc not in (None, "") else "",
             }
             if msgs and msgs[-1]["role"] == "user" and msgs[-1].get("_tool_result_turn"):
                 msgs[-1]["content"].append(block)
@@ -641,8 +694,18 @@ def _openai_messages_to_anthropic(messages):
                 })
             msgs.append({"role": "assistant", "content": blocks or [{"type": "text", "text": ""}]})
             continue
-        # Plain user turn (text or already-block content, e.g. images).
-        msgs.append({"role": "user", "content": content})
+        # Plain user turn (text, images, PDFs) in Anthropic's own blocks. A user
+        # turn right after another (e.g. the screenshot that follows a tool
+        # result) is merged into it: tool results and the image they announce
+        # belong to the same turn.
+        conv = _openai_content_to_anthropic(content)
+        if msgs and msgs[-1]["role"] == "user":
+            prev = msgs[-1]["content"]
+            prev_blocks = prev if isinstance(prev, list) else ([{"type": "text", "text": prev}] if prev else [])
+            new_blocks = conv if isinstance(conv, list) else ([{"type": "text", "text": conv}] if conv else [])
+            msgs[-1]["content"] = prev_blocks + new_blocks
+            continue
+        msgs.append({"role": "user", "content": conv})
     # Strip the internal marker before handing off to the upstream call.
     for m in msgs:
         m.pop("_tool_result_turn", None)
