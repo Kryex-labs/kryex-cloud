@@ -746,13 +746,21 @@ _CACHE_MARK = {"type": "ephemeral"}
 # requires longer-TTL breakpoints before shorter ones, which tools -> system -> messages already satisfies.
 # KRYEX_ANTHROPIC_PREFIX_TTL=5m restores the old behaviour without a release.
 ANTHROPIC_PREFIX_TTL = (os.environ.get("KRYEX_ANTHROPIC_PREFIX_TTL", "1h") or "").strip().lower()
+# Lifetime of the conversation itself (the last-message breakpoint). On 5 minutes, any pause longer than that (seen live
+# 2026-10-14: 7 minutes idle on Sonnet) re-wrote the WHOLE conversation, 90k-270k tokens, at 1.25x. On 1 hour, only the
+# few hundred tokens each call adds pay the 2x rate. Used only together with the 1-hour prefix (Anthropic requires
+# longer lifetimes first). KRYEX_ANTHROPIC_TAIL_TTL=5m restores the old behaviour without a release.
+ANTHROPIC_TAIL_TTL = (os.environ.get("KRYEX_ANTHROPIC_TAIL_TTL", "1h") or "").strip().lower()
 
 
-def _with_prompt_cache(up: dict, prefix_ttl: str | None = None) -> dict:
+def _with_prompt_cache(up: dict, prefix_ttl: str | None = None, tail_ttl: str | None = None) -> dict:
     """A copy of an Anthropic Messages request with cache breakpoints added. The input is never modified.
-    prefix_ttl ("1h") applies to the tools and system breakpoints only; None keeps the default 5-minute lifetime."""
+    prefix_ttl ("1h") applies to the tools and system breakpoints; tail_ttl ("1h") to the last-message breakpoint, and
+    only when the prefix is also 1h (a longer lifetime may never follow a shorter one). None = default 5 minutes."""
     out = dict(up)
-    pmark = dict(_CACHE_MARK, ttl=prefix_ttl) if prefix_ttl and prefix_ttl != "5m" else dict(_CACHE_MARK)
+    long_prefix = bool(prefix_ttl and prefix_ttl != "5m")
+    pmark = dict(_CACHE_MARK, ttl=prefix_ttl) if long_prefix else dict(_CACHE_MARK)
+    tmark = dict(_CACHE_MARK, ttl=tail_ttl) if (long_prefix and tail_ttl == prefix_ttl) else dict(_CACHE_MARK)
     tools = out.get("tools")
     if isinstance(tools, list) and tools and isinstance(tools[-1], dict):
         tools = list(tools)
@@ -771,7 +779,7 @@ def _with_prompt_cache(up: dict, prefix_ttl: str | None = None) -> dict:
         content = last.get("content")
         if isinstance(content, str):
             if content.strip():
-                last["content"] = [{"type": "text", "text": content, "cache_control": dict(_CACHE_MARK)}]
+                last["content"] = [{"type": "text", "text": content, "cache_control": dict(tmark)}]
         elif isinstance(content, list) and content:
             blocks = list(content)
             # the last block that may carry a breakpoint (not an empty text block, not a thinking block)
@@ -781,7 +789,7 @@ def _with_prompt_cache(up: dict, prefix_ttl: str | None = None) -> dict:
                     continue
                 if b.get("type") == "text" and not (b.get("text") or "").strip():
                     continue
-                blocks[i] = dict(b, cache_control=dict(_CACHE_MARK))
+                blocks[i] = dict(b, cache_control=dict(tmark))
                 break
             last["content"] = blocks
         msgs = list(msgs)
@@ -877,7 +885,7 @@ def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
 
     # The 1-hour prefix only on Anthropic's own API (Azure/Bedrock deployments keep the default until verified there).
     prefix_ttl = ANTHROPIC_PREFIX_TTL if ("anthropic.com" in url and ANTHROPIC_PREFIX_TTL == "1h") else None
-    payload = _with_prompt_cache(up, prefix_ttl) if ANTHROPIC_PROMPT_CACHE else up
+    payload = _with_prompt_cache(up, prefix_ttl, ANTHROPIC_TAIL_TTL) if ANTHROPIC_PROMPT_CACHE else up
     try:
         r = _post_with_backoff(url, headers, payload, up["stream"])
         if r.status_code == 400 and payload is not up and prefix_ttl and "ttl" in (r.text or "").lower():
