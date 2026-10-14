@@ -811,11 +811,22 @@ def account(admin: dict = Depends(admin_auth)):
 def users(admin: dict = Depends(admin_auth)):
     with db() as con:
         oid = _caller_org(con, admin)
+        # One query for the whole roster. This used to run two more queries per
+        # person (tier, granted models); with the database a region away that
+        # was ~10 s for 27 people (2026-10-15). Same answers: the tier is the
+        # highest live entitlement, as in main.current_tier.
         rows = con.run(f"""
             select p.user_id::text, p.email, p.status, p.created_at::text,
                    coalesce(u.tin,0), coalesce(u.tout,0), u.last_ts::text,
                    coalesce(q.tokens_used,0),
-                   p.settings->'kryex_code'->>'local_models_enabled'
+                   p.settings->'kryex_code'->>'local_models_enabled',
+                   (select e.tier from kryex.entitlements e
+                     where e.user_id = p.user_id and e.starts_at <= now()
+                       and (e.ends_at is null or e.ends_at > now())
+                     order by case e.tier when 'enterprise' then 3 when 'pro' then 2 else 1 end desc
+                     limit 1),
+                   coalesce((select array_agg(a.model_key order by a.model_key)
+                               from kryex.user_model_access a where a.user_id = p.user_id), '{{}}')
               from kryex.profiles p
               left join (select user_id, sum(tokens_in) tin, sum(tokens_out) tout,
                                 max(ts) last_ts
@@ -825,17 +836,14 @@ def users(admin: dict = Depends(admin_auth)):
                      on q.user_id = p.user_id and q.day = current_date
              where {_ORG_SCOPE}
              order by p.created_at desc""", **_org_args(oid))
+        from .main import DEFAULT_TIER as _default_tier
         out = []
         for r in rows:
-            tier = current_tier(con, r[0])
-            grants = [g[0] for g in con.run(
-                "select model_key from kryex.user_model_access where user_id=:u order by 1",
-                u=r[0])]
             out.append({"user_id": r[0], "email": r[1], "status": r[2],
-                        "created_at": r[3], "tier": tier,
+                        "created_at": r[3], "tier": r[9] or _default_tier,
                         "tokens_in": r[4], "tokens_out": r[5],
                         "last_active": r[6], "tokens_today": r[7],
-                        "granted_models": grants,
+                        "granted_models": list(r[10] or []),
                         "local_models_enabled": r[8] != "false"})
     return {"users": out}
 
@@ -1350,10 +1358,8 @@ def set_code_policy(body: CodePolicyBody, admin: dict = Depends(admin_auth)):
                                  **({"command_rules": rules} if rules is not None else {})})
             # Every user's manifest must re-render, or an admin's change sits
             # invisible until each client's TTL happens to lapse.
-            for (uid,) in con.run(
-                    "select user_id from kryex.profiles where org_id = cast(:o as uuid)",
-                    o=oid):
-                _policy.bump_manifest(con, str(uid))
+            _policy.bump_manifests(con, [r[0] for r in con.run(
+                "select user_id::text from kryex.profiles where org_id = cast(:o as uuid)", o=oid)])
         except Exception:
             pass
     return {"ok": True, "org_id": oid, "min_permission_mode": mode,

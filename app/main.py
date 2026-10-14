@@ -163,12 +163,19 @@ _POOL_SIZE = int(os.environ.get("DB_POOL_SIZE", "8"))
 _pool: "queue.Queue" = queue.Queue(maxsize=_POOL_SIZE)
 
 
+# A connection handed back within this many seconds skips the "select 1" check:
+# that check is a full database round trip, and every admin click paid it.
+# Server-side idle timeouts are minutes, not seconds.
+_POOL_FRESH_S = 20.0
+
+
 @contextmanager
 def db():
     con = None
     try:
         con = _pool.get_nowait()
-        con.run("select 1")   # cheap health check — a pooled connection can have been closed server-side (idle timeout) since it was returned; far cheaper than a failed query mid-request
+        if time.time() - getattr(con, "_kryex_returned_at", 0.0) > _POOL_FRESH_S:
+            con.run("select 1")   # cheap health check — a pooled connection can have been closed server-side (idle timeout) since it was returned; far cheaper than a failed query mid-request
     except queue.Empty:
         con = None
     except Exception:
@@ -186,6 +193,7 @@ def db():
     finally:
         if ok:
             try:
+                con._kryex_returned_at = time.time()
                 _pool.put_nowait(con)
             except queue.Full:
                 con.close()
@@ -197,7 +205,32 @@ def db():
 
 
 # ── Identity: verify a Supabase access token, upsert profile ─────────────────
+# Successful token checks, remembered briefly. Every console click used to wait
+# on a call to Supabase before doing anything. A token is good until it
+# expires, and whether the person is still an admin (or still active) is
+# checked live in the database on every request, so a short memory here only
+# delays noticing a revoked Supabase session by up to this long.
+_BEARER_CACHE: dict = {}
+_BEARER_TTL_S = 60.0
+_BEARER_CACHE_MAX = 2000
+
+
 def verify_supabase_bearer(token: str) -> dict:
+    import hashlib as _hl
+    key = _hl.sha256(token.encode("utf-8", "replace")).hexdigest()
+    hit = _BEARER_CACHE.get(key)
+    if hit and hit[1] > time.time():
+        return dict(hit[0])
+    ident = _verify_supabase_bearer_remote(token)
+    if len(_BEARER_CACHE) >= _BEARER_CACHE_MAX:
+        now = time.time()
+        for k in [k for k, v in list(_BEARER_CACHE.items()) if v[1] <= now] or list(_BEARER_CACHE)[:_BEARER_CACHE_MAX // 2]:
+            _BEARER_CACHE.pop(k, None)
+    _BEARER_CACHE[key] = (dict(ident), time.time() + _BEARER_TTL_S)
+    return ident
+
+
+def _verify_supabase_bearer_remote(token: str) -> dict:
     """Validate a raw Supabase access token against GoTrue and return the
     caller's identity. No database write — this is the shared primitive
     BOTH the engineer path (verify_supabase_user, below, which upserts a

@@ -927,6 +927,26 @@ def org_policy(con, org_id: str) -> dict:
         return {}
 
 
+def bump_manifests(con, user_ids) -> int:
+    """bump_manifest for many people in ONE statement. A loop of single bumps
+    is one database round trip per person; with the database a region away
+    that made an org-wide policy save take seconds (2026-10-15). Only real
+    profiles are bumped. Returns how many."""
+    ids = sorted({str(u) for u in (user_ids or []) if u})
+    if not ids:
+        return 0
+    rows = con.run("""insert into kryex.manifest_versions (user_id, version)
+                      select p.user_id, 2 from kryex.profiles p
+                       where p.user_id::text = any(:ids)
+                      on conflict (user_id) do update
+                        set version = kryex.manifest_versions.version + 1,
+                            computed_at = now()
+                      returning user_id::text""", ids=ids)
+    for (uid,) in rows:
+        notify_manifest_changed(uid)
+    return len(rows)
+
+
 def bump_manifest(con, user_id: str):
     con.run("""insert into kryex.manifest_versions (user_id, version)
                values (:uid, 2)

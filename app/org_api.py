@@ -457,9 +457,8 @@ def toggle_connection(body: ConnToggleBody, admin: dict = Depends(admin_auth)):
 
 
 def _bump_all_manifests(con):
-    uids = con.run("select user_id from kryex.profiles where status='active'")
-    for (uid,) in uids:
-        policy.bump_manifest(con, str(uid))
+    policy.bump_manifests(con, [r[0] for r in con.run(
+        "select user_id::text from kryex.profiles where status='active'")])
 
 
 # ── Generic MCP connections ──────────────────────────────────────────────────
@@ -1157,12 +1156,11 @@ def set_mcp_tool_policy(connection_id: str, body: McpToolPolicyBody, admin: dict
 
 def _bump_org_manifests(con, oid: str):
     """Every active user of ONE org picks a change up on their next turn."""
-    for (uid,) in con.run(
-            """select user_id from kryex.profiles
-                where status = 'active'
-                  and (org_id = cast(:o as uuid) or (org_id is null and cast(:o as uuid) = cast(:d as uuid)))""",
-            o=oid, d=DEFAULT_ORG):
-        policy.bump_manifest(con, str(uid))
+    policy.bump_manifests(con, [r[0] for r in con.run(
+        """select user_id::text from kryex.profiles
+            where status = 'active'
+              and (org_id = cast(:o as uuid) or (org_id is null and cast(:o as uuid) = cast(:d as uuid)))""",
+        o=oid, d=DEFAULT_ORG)])
 
 
 # ── Groups ──────────────────────────────────────────────────────────────────
@@ -1334,8 +1332,7 @@ def approve_mcp_tool(connection_id: str, tool_id: int, body: McpToolApproveBody,
             """select distinct principal_id from kryex.grants
                where resource_kind = 'tool' and resource_id = :tid and revoked_at is null""",
             tid=str(tool_id))
-        for (uid,) in granted_uids:
-            policy.bump_manifest(con, str(uid))
+        policy.bump_manifests(con, [r[0] for r in granted_uids])
     return {"ok": True}
 
 
@@ -1466,8 +1463,7 @@ def retier_mcp_tools_bulk(connection_id: str, body: McpToolsRetierBulkBody,
                 """select distinct principal_id from kryex.grants
                    where resource_kind = 'tool' and resource_id = any(:tids) and revoked_at is null""",
                 tids=[str(c["id"]) for c in changed])
-            for (uid,) in granted_uids:
-                policy.bump_manifest(con, str(uid))
+            policy.bump_manifests(con, [r[0] for r in granted_uids])
     return {"ok": True, "changed": changed}
 
 
@@ -1523,8 +1519,7 @@ def approve_mcp_tools_bulk(connection_id: str, body: McpToolsApproveBulkBody,
                 """select distinct principal_id from kryex.grants
                    where resource_kind = 'tool' and resource_id = any(:tids) and revoked_at is null""",
                 tids=tool_ids)
-            for (uid,) in granted_uids:
-                policy.bump_manifest(con, str(uid))
+            policy.bump_manifests(con, [r[0] for r in granted_uids])
     return {"ok": True, "approved": approved}
 
 
