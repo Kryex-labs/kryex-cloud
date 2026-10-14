@@ -1683,9 +1683,38 @@ def _org_blocked(con, user: dict, base: dict, session_id: str | None, **extra) -
                 hint="blocked organization-wide by an admin; don't request access or try another way")
 
 
+def _login_refused(err: str) -> bool:
+    """The data source rejected the person's OWN login (not a permission error on one table)."""
+    e = (err or "").lower()
+    return ("http 401" in e or "invalid access token" in e or "password authentication failed" in e
+            or "access denied for user" in e)
+
+
+def _person_creds(con, cid: str, ctype: str, user: dict, conn_org: str, creds: dict, base: dict,
+                  session_id: str | None, **audit):
+    """(credentials to run with, None) -- the person's own login when the
+    connection runs as each person -- or (None, a sign-in-needed answer)."""
+    from . import connection_signin as _signin
+    if not _signin.person_mode(ctype, creds):
+        return creds, None
+    uc = _signin.user_creds(con, cid, user["sub"], str(conn_org), creds, ctype)
+    if uc["ok"]:
+        return uc["creds"], None
+    if not uc.get("signin_url"):
+        return None, dict(base, decision="unreachable", reason=uc.get("error", "sign-in check failed"))
+    _policy.audit_event(
+        con, "agent", user.get("email", user["sub"]), "tool.decision",
+        dict(base, decision="deny", basis="signin_required", **audit), session_id=session_id)
+    return None, dict(base, decision="denied", code="signin_required", signin_url=uc["signin_url"],
+                      reason=f"{uc['reason']}. In Kryex Code: Settings → Connectors → {base.get('connection')} → Connect, "
+                             f"or open {uc['signin_url']} in a browser (works once, for 15 minutes); then try again",
+                      hint="tell the user to sign in from Settings → Connectors (or give them the link exactly as "
+                           "written); don't retry until they say they signed in")
+
+
 def _api_tool_call(con, user: dict, cid: str, cname: str, tool: str, args: dict,
                    tool_row_id, required: str, creds: dict, session_id: str | None,
-                   org_policy: str, execute) -> dict:
+                   org_policy: str, execute, ctype: str = "", conn_org: str = "") -> dict:
     """A named tool on an HTTPS data source (Datadog): the tool's fixed op
     class against the caller's grant, the tool's org policy over that, then
     the same approval dance as the other paths, then the real call."""
@@ -1703,6 +1732,9 @@ def _api_tool_call(con, user: dict, cid: str, cname: str, tool: str, args: dict,
             session_id=session_id)
         return dict(base, decision="denied", request_access=True,
                     hint="ask your admin, or send /v1/tools/access-request")
+    creds, signin_resp = _person_creds(con, cid, ctype, user, conn_org, creds, base, session_id, args_hash=args_hash)
+    if signin_resp:
+        return signin_resp
     if d["decision"] == "approve":
         existing = con.run(
             """select id, status, subject from kryex.approvals
@@ -1968,7 +2000,7 @@ def tool_call(body: dict, user: dict = Depends(license_user)):
             return _api_tool_call(con, user, cid, cname, tool, args, tool_id,
                                   tool_op_class if tool_op_class in ("read", "write", "admin") else "admin",
                                   creds, session_id, tool_org_policy or "allowed",
-                                  _data_sources.datadog_call)
+                                  _data_sources.datadog_call, ctype=ctype, conn_org=str(conn_org))
 
         if ctype == "generic_mcp":
             return _generic_mcp_tool_call(con, user, cid, cname, tool, args,
@@ -2003,23 +2035,10 @@ def tool_call(body: dict, user: dict = Depends(license_user)):
         # Each person signs in with their own account (auth_method
         # user_oauth): no sign-in yet -> a one-time link, before anything is
         # held or run; otherwise the call runs with their own token.
-        exec_creds = creds
-        if (creds or {}).get("auth_method") == "user_oauth":
-            from . import connection_signin as _signin
-            uc = _signin.user_creds(con, cid, user["sub"], str(conn_org), creds)
-            if not uc["ok"]:
-                if uc.get("signin_url"):
-                    _policy.audit_event(
-                        con, "agent", user.get("email", user["sub"]), "tool.decision",
-                        dict(base, decision="deny", sql_head=sql[:200], basis="signin_required"),
-                        session_id=session_id)
-                    return dict(base, decision="denied", code="signin_required",
-                                signin_url=uc["signin_url"],
-                                reason=f"{uc['reason']}: open {uc['signin_url']} in a browser "
-                                       f"(the link works once, for 15 minutes), then try again",
-                                hint="give the user the sign-in link exactly as written; don't retry until they say they signed in")
-                return dict(base, decision="unreachable", reason=uc.get("error", "sign-in check failed"))
-            exec_creds = uc["creds"]
+        exec_creds, signin_resp = _person_creds(con, cid, ctype, user, str(conn_org), creds, base, session_id,
+                                                sql_head=sql[:200])
+        if signin_resp:
+            return signin_resp
 
         if d["decision"] == "approve":
             # A retry of the EXACT SAME held call (same session + connection
@@ -2086,7 +2105,7 @@ def tool_call(body: dict, user: dict = Depends(license_user)):
         # dispatches by connection type (postgres family via pg8000, mysql
         # family via pymysql) and never raises.
         result = _policy.db_execute(ctype, exec_creds, sql, row_cap=_ROW_CAP)
-        if exec_creds is not creds and not result.get("ok") and ("HTTP 401" in str(result.get("error")) or "invalid access token" in str(result.get("error")).lower()):
+        if exec_creds is not creds and not result.get("ok") and _login_refused(str(result.get("error"))):
             from . import connection_signin as _signin
             _signin.mark_rejected(con, cid, user["sub"], str(result.get("error")))
         _policy.audit_event(

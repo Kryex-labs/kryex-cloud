@@ -70,10 +70,43 @@ def _validate_conn_input(ctype: str, credentials: dict):
         raise HTTPException(
             400, f"unsupported type '{ctype}' — supported: "
                  f"{', '.join(policy.SUPPORTED_DB_TYPES)} (MSSQL/Oracle coming soon)")
+    method = credentials.get("auth_method") or "shared"
+    if method not in ("shared", "per_person"):
+        raise HTTPException(400, "credentials.auth_method must be shared or per_person")
+    if method == "per_person":
+        # Each person signs in with their own database login: only the
+        # server address is the organization's.
+        for k in ("host", "database"):
+            if not credentials.get(k):
+                raise HTTPException(400, f"credentials.{k} required")
+        credentials.pop("user", None)
+        credentials.pop("password", None)
+        credentials.setdefault("port", policy._default_port(ctype))
+        return
+    credentials.pop("auth_method", None)
     for k in ("host", "database", "user", "password"):
         if not credentials.get(k):
             raise HTTPException(400, f"credentials.{k} required")
     credentials.setdefault("port", policy._default_port(ctype))
+
+
+def _db_test(ctype: str, creds: dict) -> dict:
+    """The live test for a database. Each-person-signs-in has no login of its
+    own, so it checks the server answers on its port (the person's login is
+    tested when they sign in)."""
+    if creds.get("auth_method") != "per_person":
+        return policy.db_test(ctype, creds)
+    import socket
+    import time as _t
+    host, port = creds.get("host"), int(creds.get("port") or policy._default_port(ctype))
+    t0 = _t.time()
+    try:
+        with socket.create_connection((host, port), timeout=8):
+            pass
+    except Exception as e:
+        return {"ok": False, "error": f"can't reach {host}:{port} ({type(e).__name__})"}
+    return {"ok": True, "latency_ms": int((_t.time() - t0) * 1000),
+            "note": "Server reachable. Each person signs in with their own database login."}
 
 
 def _validate_browser_conn_input(credentials: dict):
@@ -241,7 +274,7 @@ def test_connection(body: TestBody, admin: dict = Depends(admin_auth)):
         _validate_api_source(body.type, creds)
         return data_sources.test(body.type, creds)
     _validate_conn_input(body.type, creds)
-    return policy.db_test(body.type, creds)
+    return _db_test(body.type, creds)
 
 
 @router.post("/connections")
@@ -263,7 +296,7 @@ def create_connection(body: ConnBody, admin: dict = Depends(admin_auth)):
         # Prove the connection works BEFORE registering — a dead connection
         # in the registry would surface to developers as confusing tool
         # failures. No equivalent live check exists for a domain policy.
-        t = policy.db_test(body.type, body.credentials)
+        t = _db_test(body.type, body.credentials)
         if not t.get("ok"):
             raise HTTPException(400, f"connection test failed: {t.get('error')}")
     with db() as con:
@@ -318,7 +351,7 @@ def create_connection(body: ConnBody, admin: dict = Depends(admin_auth)):
     return {"ok": True, "id": cid}
 
 
-_SAFE_CRED_FIELDS = ("host", "port", "database", "user")  # never 'password'
+_SAFE_CRED_FIELDS = ("host", "port", "database", "user", "auth_method")  # never 'password'
 _SAFE_BROWSER_CRED_FIELDS = ("domain_mode", "domains", "allow_localhost")
 # 'auth_header' deliberately excluded — for search_backend=custom this can
 # carry a bearer token/API key for an internal endpoint, the same
@@ -463,18 +496,17 @@ def update_connection(body: ConnUpdateBody, admin: dict = Depends(admin_auth)):
                 t = data_sources.test(ctype, merged)
                 if not t.get("ok"):
                     raise HTTPException(400, f"connection test failed: {t.get('error')}")
-                if any(existing_creds.get(k) != merged.get(k) for k in ("host", "client_id", "auth_method")):
-                    # People's sign-ins belong to the old workspace / app: sign everyone out.
-                    from . import connection_signin
-                    n = connection_signin.sign_out_all(con, body.id)
-                    if n:
-                        changed["signed_out"] = n
+                _sign_out_if_moved(con, body.id, existing_creds, merged, changed)
             else:
                 merged = {**existing_creds, **{k: v for k, v in body.credentials.items() if v}}
+                if body.credentials.get("auth_method") == "shared" and existing_creds.get("auth_method") == "per_person":
+                    merged.pop("auth_method", None)       # switching back to one shared login
                 _validate_conn_input(ctype, merged)
-                t = policy.db_test(ctype, merged)
+                t = _db_test(ctype, merged)
                 if not t.get("ok"):
                     raise HTTPException(400, f"connection test failed: {t.get('error')}")
+            if ctype in policy.DB_FAMILIES and ctype != data_sources.DATABRICKS:
+                _sign_out_if_moved(con, body.id, existing_creds, merged, changed)
             con.run("""update kryex.connections
                           set credentials = cast(:c as jsonb),
                               last_introspected_at = now()
@@ -668,6 +700,24 @@ def connection_signin_revoke(connection_id: str, body: SignOutBody, admin: dict 
         policy.audit_event(con, "admin", get_current_admin_email(admin), "connection.signed_out",
                            {"connection_id": connection_id, "connection": name, "user_id": body.user_id})
     return {"ok": True}
+
+
+def _sign_out_if_moved(con, cid: str, before: dict, after: dict, changed: dict):
+    """People's own sign-ins belong to one server / workspace / app / site and
+    one sign-in method: if any of those change, sign everyone out."""
+    if any(before.get(k) != after.get(k) for k in ("host", "port", "database", "site", "client_id", "auth_method")):
+        from . import connection_signin
+        n = connection_signin.sign_out_all(con, cid)
+        if n:
+            changed["signed_out"] = n
+
+
+def _drop_signin_without_access(con, user_id: str, connection_id: str):
+    """A person who no longer has access to a connection loses their own sign-in to it."""
+    if policy._resolve_from_rows(policy._grants_for(con, user_id, connection_id), "read")["capability"] == "none":
+        con.run("""delete from kryex.user_connection_tokens
+                    where user_id = cast(:u as uuid) and connection_id = cast(:c as uuid)""",
+                u=user_id, c=connection_id)
 
 
 def _bump_all_manifests(con):
@@ -1821,6 +1871,8 @@ def create_grant(body: GrantToolBody, admin: dict = Depends(admin_auth)):
             cap=body.capability, appr=body.approve_first,
             scope=_caller_root_scope(con, oid))
         gid = row[0][0]
+        if body.resource_kind == "connection" and body.capability == "none":
+            _drop_signin_without_access(con, body.user_id, str(resource_id))
         policy.audit_event(con, "admin", get_current_admin_email(admin), "grant.created",
                            {"grant_id": gid, "user_id": body.user_id,
                             "resource_kind": body.resource_kind, "resource_id": resource_id,
@@ -2013,9 +2065,11 @@ def revoke_grant(body: RevokeBody, admin: dict = Depends(admin_auth)):
             """update kryex.grants
                   set revoked_at = now(), revoked_by = 'admin'
                 where id = :gid and org_id = cast(:org as uuid) and revoked_at is null
-               returning principal_id""", gid=body.grant_id, org=oid)
+               returning principal_id, principal_kind, resource_kind, resource_id""", gid=body.grant_id, org=oid)
         if not row:
             raise HTTPException(404, "grant not found or already revoked")
+        if row[0][1] == "user" and row[0][2] == "connection":
+            _drop_signin_without_access(con, str(row[0][0]), row[0][3])
         policy.audit_event(con, "admin", get_current_admin_email(admin), "grant.revoked",
                            {"grant_id": body.grant_id})
         policy.bump_manifest(con, str(row[0][0]))
@@ -2152,8 +2206,19 @@ def decide_approval(body: DecideBody, admin: dict = Depends(admin_auth)):
                 raise HTTPException(404, "connection no longer exists")
             ctype = conn_row[0][0]
             creds = crypto_vault.open_creds(con, oid, conn_row[0][1] or {})
+            from . import connection_signin
+            person = connection_signin.person_mode(ctype, creds)
+            run_creds, signin_err = creds, None
+            if person:
+                # Runs as the person who asked, with their own sign-in.
+                uc = connection_signin.user_creds(con, cid, uid, oid, creds, ctype)
+                if uc["ok"]:
+                    run_creds = uc["creds"]
+                else:
+                    signin_err = {"ok": False, "error": "the person's sign-in to this connection is missing or expired; "
+                                                        "they need to sign in again and repeat the request"}
             if ctype == data_sources.DATADOG:
-                result = data_sources.datadog_call(creds or {}, subject.get("tool", ""), subject.get("args") or {})
+                result = signin_err or data_sources.datadog_call(run_creds or {}, subject.get("tool", ""), subject.get("args") or {})
                 subject = {**subject, "result": result}
                 policy.audit_event(
                     con, "admin", get_current_admin_email(admin), "tool.decision",
@@ -2184,15 +2249,7 @@ def decide_approval(body: DecideBody, admin: dict = Depends(admin_auth)):
                      "ok": result.get("ok")},
                     session_id=subject.get("session_id"))
             else:
-                if creds.get("auth_method") == "user_oauth":
-                    # Runs as the person who asked, with their own sign-in.
-                    from . import connection_signin
-                    uc = connection_signin.user_creds(con, cid, uid, oid, creds)
-                    result = (policy.db_execute(ctype, uc["creds"], subject.get("sql", "")) if uc["ok"] else
-                              {"ok": False, "error": "the person's sign-in to this connection expired; they need to "
-                                                     "sign in again and repeat the request"})
-                else:
-                    result = policy.db_execute(ctype, creds, subject.get("sql", ""))
+                result = signin_err or policy.db_execute(ctype, run_creds, subject.get("sql", ""))
                 subject = {**subject, "result": result}
                 policy.audit_event(
                     con, "admin", get_current_admin_email(admin), "tool.decision",

@@ -41,7 +41,7 @@ DATADOG_SITES = ("datadoghq.com", "us3.datadoghq.com", "us5.datadoghq.com",
 
 SAFE_FIELDS = {
     DATABRICKS: ("host", "warehouse_id", "catalog", "schema", "auth_method", "client_id"),
-    DATADOG: ("site",),
+    DATADOG: ("site", "auth_method"),
 }
 SECRET_FIELDS = {
     DATABRICKS: ("client_secret", "token"),
@@ -98,6 +98,15 @@ def validate(ctype: str, creds: dict) -> str:
         if site not in DATADOG_SITES:
             return f"credentials.site must be one of {', '.join(DATADOG_SITES)}"
         creds["site"] = site
+        method = creds.get("auth_method") or "org_keys"
+        if method not in ("org_keys", "per_person"):
+            return "credentials.auth_method must be org_keys or per_person"
+        if method == "per_person":
+            # Each person uses their own API + application key (Settings > Connectors).
+            creds.pop("api_key", None)
+            creds.pop("app_key", None)
+            return ""
+        creds.pop("auth_method", None)
         if not creds.get("api_key") or not creds.get("app_key"):
             return "credentials.api_key and credentials.app_key required"
         return ""
@@ -357,6 +366,17 @@ def test(ctype: str, creds: dict) -> dict:
         r = databricks_execute(creds, "select 1", row_cap=1)
         ms = int((time.time() - t0) * 1000)
         return {"ok": True, "latency_ms": ms} if r.get("ok") else {"ok": False, "error": r.get("error"), "latency_ms": ms}
+    if ctype == DATADOG and creds.get("auth_method") == "per_person":
+        # No keys of its own: check the site answers (a request without keys is refused, which proves it's there).
+        t0 = time.time()
+        try:
+            r = requests.get(f"https://api.{creds.get('site') or 'datadoghq.com'}/api/v1/validate", timeout=_TIMEOUT)
+        except Exception as e:
+            return {"ok": False, "error": f"could not reach Datadog: {type(e).__name__}"}
+        if r.status_code not in (200, 401, 403):
+            return {"ok": False, "error": f"Datadog answered HTTP {r.status_code}"}
+        return {"ok": True, "latency_ms": int((time.time() - t0) * 1000),
+                "note": "Datadog reachable. Each person signs in with their own API and application key."}
     if ctype == DATADOG:
         return datadog_test(creds)
     return {"ok": False, "error": f"unsupported type '{ctype}'"}
