@@ -14,6 +14,7 @@ lands — that's why tool rows exist even for the builtin type.
 """
 import hashlib
 import json
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -23,6 +24,7 @@ from .admin_api import (admin_auth, get_current_admin_email, _caller_org,
                         _issue_invite_link, _send_invite_email)
 from .main import db
 from . import policy, tenancy, notify, crypto_vault, mcp_client, tool_classifier, oauth_broker
+from . import data_sources
 
 router = APIRouter(prefix="/admin")
 
@@ -140,6 +142,30 @@ def _validate_web_research_conn_input(credentials: dict):
         # auth_header is optional — an internal endpoint may not need one
 
 
+def _validate_api_source(ctype: str, credentials: dict):
+    """Databricks / Datadog: shape (data_sources.validate, which normalizes in
+    place) plus, for an admin-entered workspace host, the same SSRF guard web
+    research uses -- the server dials it, so it must be a public address."""
+    err = data_sources.validate(ctype, credentials)
+    if err:
+        raise HTTPException(400, err)
+    if ctype == data_sources.DATABRICKS:
+        chk = policy.ssrf_check("https://" + credentials["host"])
+        if not chk["allowed"]:
+            raise HTTPException(400, f"credentials.host: {chk['reason']}")
+
+
+def _insert_api_tools(con, cid: str, ctype: str):
+    if ctype == data_sources.DATADOG:
+        for name, descr, op_class, schema in data_sources.DATADOG_TOOL_DEFS:
+            con.run(
+                """insert into kryex.connection_tools
+                       (connection_id, tool_name, description, schema_json, op_class, status)
+                   values (cast(:cid as uuid), :tool, :descr, cast(:schema as jsonb), :op, 'active')
+                   on conflict (connection_id, tool_name) do nothing""",
+                cid=cid, tool=name, descr=descr, op=op_class, schema=json.dumps(schema))
+
+
 class TestBody(BaseModel):
     type: str
     credentials: dict = {}
@@ -205,6 +231,9 @@ def test_connection(body: TestBody, admin: dict = Depends(admin_auth)):
     if body.type == WEB_RESEARCH_CONN_TYPE:
         _validate_web_research_conn_input(creds)
         return {"ok": True}
+    if data_sources.is_api_source(body.type):
+        _validate_api_source(body.type, creds)
+        return data_sources.test(body.type, creds)
     _validate_conn_input(body.type, creds)
     return policy.db_test(body.type, creds)
 
@@ -213,10 +242,16 @@ def test_connection(body: TestBody, admin: dict = Depends(admin_auth)):
 def create_connection(body: ConnBody, admin: dict = Depends(admin_auth)):
     is_browser = body.type == BROWSER_CONN_TYPE
     is_web_research = body.type == WEB_RESEARCH_CONN_TYPE
+    is_api = data_sources.is_api_source(body.type)
     if is_browser:
         _validate_browser_conn_input(body.credentials)
     elif is_web_research:
         _validate_web_research_conn_input(body.credentials)
+    elif is_api:
+        _validate_api_source(body.type, body.credentials)
+        t = data_sources.test(body.type, body.credentials)
+        if not t.get("ok"):
+            raise HTTPException(400, f"connection test failed: {t.get('error')}")
     else:
         _validate_conn_input(body.type, body.credentials)
         # Prove the connection works BEFORE registering — a dead connection
@@ -236,7 +271,9 @@ def create_connection(body: ConnBody, admin: dict = Depends(admin_auth)):
             org=_caller_org(con, admin), type=body.type, name=body.name,
             descr=body.description, creds=json.dumps(body.credentials))
         cid = str(row[0][0])
-        if is_browser or is_web_research:
+        if body.type == data_sources.DATADOG:
+            _insert_api_tools(con, cid, body.type)
+        elif is_browser or is_web_research:
             tool_defs = BROWSER_TOOL_DEFS if is_browser else WEB_RESEARCH_TOOL_DEFS
             for tool_name, descr, op_class in tool_defs:
                 con.run(
@@ -296,6 +333,8 @@ def _safe_creds(ctype: str, creds: dict) -> dict:
         fields = _SAFE_BROWSER_CRED_FIELDS
     elif ctype == WEB_RESEARCH_CONN_TYPE:
         fields = _SAFE_WEB_RESEARCH_CRED_FIELDS
+    elif data_sources.is_api_source(ctype):
+        fields = data_sources.SAFE_FIELDS[ctype]
     else:
         fields = _SAFE_CRED_FIELDS
     return {k: creds.get(k) for k in fields}
@@ -325,7 +364,8 @@ def list_connections(admin: dict = Depends(admin_auth)):
                       c.classifier_model_key,
                       c.auth_mode,
                       (select co.status from kryex.connection_oauth co
-                        where co.connection_id = c.id)                as oauth_status
+                        where co.connection_id = c.id)                as oauth_status,
+                      c.rules
                  from kryex.connections c
                 where c.org_id = cast(:org as uuid)
                 order by c.name""", org=oid)
@@ -345,7 +385,9 @@ def list_connections(admin: dict = Depends(admin_auth)):
              # screen, so a declined/abandoned sign-in leaves one behind --
              # the console shows it as "sign-in not finished" with Remove.
              "auth_mode": r[11] or "headers",
-             "oauth_status": r[12]} for r in rows]
+             "oauth_status": r[12],
+             # Admin rules (operations / tables) -- the Connections page's Tools tab.
+             "rules": r[13] or {}} for r in rows]
 
 
 class ConnUpdateBody(BaseModel):
@@ -404,6 +446,14 @@ def update_connection(body: ConnUpdateBody, admin: dict = Depends(admin_auth)):
                 merged = {**existing_creds,
                          **{k: v for k, v in body.credentials.items() if v is not None}}
                 _validate_web_research_conn_input(merged)
+            elif data_sources.is_api_source(ctype):
+                # Same "blank secret = keep the stored one" contract as a
+                # database password; whatever ends up merged is live-tested.
+                merged = {**existing_creds, **{k: v for k, v in body.credentials.items() if v}}
+                _validate_api_source(ctype, merged)
+                t = data_sources.test(ctype, merged)
+                if not t.get("ok"):
+                    raise HTTPException(400, f"connection test failed: {t.get('error')}")
             else:
                 merged = {**existing_creds, **{k: v for k, v in body.credentials.items() if v}}
                 _validate_conn_input(ctype, merged)
@@ -454,6 +504,123 @@ def toggle_connection(body: ConnToggleBody, admin: dict = Depends(admin_auth)):
                            {"connection_id": body.id, "status": body.status})
         _bump_all_manifests(con)
     return {"ok": True}
+
+
+def _org_connection(con, admin: dict, connection_id: str):
+    """(type, name) of a connection in the caller's own org, else 404."""
+    oid = _caller_org(con, admin)
+    try:
+        connection_id = str(uuid.UUID(connection_id))
+    except ValueError:
+        raise HTTPException(404, "connection not found")
+    row = con.run("""select type, name from kryex.connections
+                      where id = cast(:id as uuid) and org_id = cast(:org as uuid)""",
+                  id=connection_id, org=oid)
+    if not row:
+        raise HTTPException(404, "connection not found")
+    return row[0][0], row[0][1]
+
+
+@router.get("/connections/{connection_id}/tools")
+def connection_tools(connection_id: str, admin: dict = Depends(admin_auth)):
+    """Everything the Tools tab shows: each tool with its class and org-wide
+    policy, plus (for SQL connections) the operation and table rules."""
+    with db() as con:
+        ctype, _name = _org_connection(con, admin, connection_id)
+        rows = con.run(
+            """select id, tool_name, description, op_class, status, org_policy
+                 from kryex.connection_tools
+                where connection_id = cast(:c as uuid) order by id""", c=connection_id)
+        rules = con.run("select rules from kryex.connections where id = cast(:c as uuid)",
+                        c=connection_id)[0][0] or {}
+    is_sql = ctype in policy.DB_FAMILIES
+    return {"type": ctype, "sql": is_sql,
+            "operations": [{"id": o, "label": policy.SQL_OPERATION_LABELS[o],
+                            "op_class": policy.SQL_OPERATION_CLASS[o]} for o in policy.SQL_OPERATIONS] if is_sql else [],
+            "rules": policy.normalize_connection_rules(rules) if is_sql else {"operations": {}, "tables": []},
+            "tools": [{"id": r[0], "name": r[1], "description": r[2], "op_class": r[3],
+                       "status": r[4], "org_policy": r[5] or "allowed"} for r in rows]}
+
+
+class ConnToolPolicyBody(BaseModel):
+    tool_ids: list[int]
+    policy: str          # allowed | approval | blocked
+
+
+@router.post("/connections/{connection_id}/tool-policy")
+def set_connection_tool_policy(connection_id: str, body: ConnToolPolicyBody, admin: dict = Depends(admin_auth)):
+    if body.policy not in ("allowed", "approval", "blocked"):
+        raise HTTPException(400, "policy must be allowed, approval or blocked")
+    if not body.tool_ids:
+        raise HTTPException(400, "tool_ids required")
+    with db() as con:
+        ctype, name = _org_connection(con, admin, connection_id)
+        if ctype == "generic_mcp":
+            raise HTTPException(400, "MCP server tools are managed on the MCP Servers page")
+        if ctype in policy.DB_FAMILIES:
+            raise HTTPException(400, "a database's single query tool is governed by its operation rules")
+        changed = con.run(
+            """update kryex.connection_tools set org_policy = :p, updated_at = now()
+                where connection_id = cast(:c as uuid) and id = any(:ids) and org_policy <> :p
+                returning tool_name""", p=body.policy, c=connection_id, ids=list(body.tool_ids))
+        if changed:
+            policy.audit_event(con, "admin", get_current_admin_email(admin), "connection.tool_policy",
+                               {"connection_id": connection_id, "connection": name,
+                                "tools": [r[0] for r in changed], "policy": body.policy})
+            _bump_all_manifests(con)
+    return {"ok": True, "changed": len(changed)}
+
+
+class ConnRulesBody(BaseModel):
+    operations: dict = {}
+    tables: list = []
+
+
+@router.post("/connections/{connection_id}/rules")
+def set_connection_rules(connection_id: str, body: ConnRulesBody, admin: dict = Depends(admin_auth)):
+    try:
+        rules = policy.normalize_connection_rules({"operations": body.operations, "tables": body.tables})
+    except ValueError as e:
+        raise HTTPException(422, str(e))
+    with db() as con:
+        ctype, name = _org_connection(con, admin, connection_id)
+        if ctype not in policy.DB_FAMILIES:
+            raise HTTPException(400, "operation rules apply to SQL connections; use per-tool policy for this one")
+        con.run("update kryex.connections set rules = cast(:r as jsonb) where id = cast(:c as uuid)",
+                r=json.dumps(rules), c=connection_id)
+        policy.audit_event(con, "admin", get_current_admin_email(admin), "connection.rules",
+                           {"connection_id": connection_id, "connection": name, "rules": rules})
+        _bump_all_manifests(con)
+    return {"ok": True, "rules": rules}
+
+
+class ConnRulesTestBody(BaseModel):
+    sql: str
+    operations: dict | None = None     # unsaved editor rules; None = the saved ones
+    tables: list | None = None
+
+
+@router.post("/connections/{connection_id}/rules/test")
+def test_connection_rules(connection_id: str, body: ConnRulesTestBody, admin: dict = Depends(admin_auth)):
+    """What the rules would do to one statement -- nothing runs."""
+    with db() as con:
+        ctype, _name = _org_connection(con, admin, connection_id)
+        saved = con.run("select rules from kryex.connections where id = cast(:c as uuid)",
+                        c=connection_id)[0][0] or {}
+    if ctype not in policy.DB_FAMILIES:
+        raise HTTPException(400, "not a SQL connection")
+    raw = saved if body.operations is None and body.tables is None else \
+        {"operations": body.operations or {}, "tables": body.tables or []}
+    try:
+        rules = policy.normalize_connection_rules(raw)
+    except ValueError as e:
+        raise HTTPException(422, str(e))
+    sql = (body.sql or "")[:20000]
+    ops = sorted({op for st in policy.sql_statements(sql) for op in st["ops"]},
+                 key=policy.SQL_OPERATIONS.index)
+    ev = policy.evaluate_sql_rules(rules, sql)
+    return {"op_class": policy.classify_sql(sql), "operations": ops,
+            "action": ev["action"], "reason": ev["reason"]}
 
 
 def _bump_all_manifests(con):
@@ -1937,7 +2104,18 @@ def decide_approval(body: DecideBody, admin: dict = Depends(admin_auth)):
             if not conn_row:
                 raise HTTPException(404, "connection no longer exists")
             ctype, creds = conn_row[0][0], conn_row[0][1]
-            if ctype == "generic_mcp":
+            if ctype == data_sources.DATADOG:
+                result = data_sources.datadog_call(creds or {}, subject.get("tool", ""), subject.get("args") or {})
+                subject = {**subject, "result": result}
+                policy.audit_event(
+                    con, "admin", get_current_admin_email(admin), "tool.decision",
+                    {"connection": subject.get("connection"),
+                     "tool": subject.get("tool"), "decision": "allow",
+                     "via": "approval", "approval_id": body.id,
+                     "args_hash": subject.get("args_hash"),
+                     "ok": result.get("ok")},
+                    session_id=subject.get("session_id"))
+            elif ctype == "generic_mcp":
                 # Same real execution path as gateway.py's live ALLOW
                 # branch (policy.mcp_execute) — approving a held generic-
                 # MCP call must actually run it and store the result here,

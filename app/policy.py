@@ -20,6 +20,7 @@ Design invariants (see migrations/006):
 import contextvars
 import hashlib
 import json
+import re
 
 import pg8000.native
 
@@ -63,12 +64,15 @@ def pg_connect(creds: dict, timeout=10):
 DB_FAMILIES = {
     "postgres": "pg", "supabase": "pg", "cockroachdb": "pg",
     "mysql": "mysql", "tidb": "mysql", "mariadb": "mysql",
+    "databricks": "databricks",      # HTTPS Statement Execution API (app/data_sources.py)
 }
 SUPPORTED_DB_TYPES = sorted(DB_FAMILIES)
 
 
 def _default_port(ctype: str) -> int:
     fam = DB_FAMILIES.get(ctype, "pg")
+    if fam == "databricks":
+        return 443
     if fam == "mysql":
         return 4000 if ctype == "tidb" else 3306
     return 5432
@@ -93,6 +97,9 @@ def db_execute(ctype: str, creds: dict, sql: str, row_cap: int = 200) -> dict:
     fam = DB_FAMILIES.get(ctype or "postgres")
     if fam is None:
         return {"ok": False, "error": f"unsupported connection type '{ctype}'"}
+    if fam == "databricks":
+        from . import data_sources
+        return data_sources.databricks_execute(creds, sql, row_cap=row_cap)
     try:
         if fam == "pg":
             con = pg_connect(creds)
@@ -336,33 +343,202 @@ def classify_sql(sql: str) -> str:
     """Return 'read' | 'write' | 'admin' for a SQL string (multi-statement =
     the most privileged class of any statement — one governed call can't
     smuggle a DROP behind a SELECT)."""
-    cleaned = _strip_sql(sql or "")
+    stmts = sql_statements(sql)
+    if not stmts:
+        return "admin"
     worst = "read"
-    saw_any = False
-    for stmt in cleaned.split(";"):
+    for st in stmts:
+        for op in st["ops"]:
+            cls = SQL_OPERATION_CLASS[op]
+            if cls == "admin":
+                return "admin"
+            if cls == "write":
+                worst = "write"
+    return worst
+
+
+# ── SQL operations (admin rules per database connection) ────────────────────
+# Finer than read/write/admin: what an admin can allow, hold for approval or
+# block per connection, independently of anyone's grant ("WRITE, but never a
+# schema change"). classify_sql above is derived from these, so the two can
+# never disagree about what a statement is.
+SQL_OPERATIONS = ("read", "insert", "update", "delete", "schema", "truncate", "permissions", "other")
+SQL_OPERATION_CLASS = {"read": "read", "insert": "write", "update": "write", "delete": "admin",
+                       "schema": "admin", "truncate": "admin", "permissions": "admin", "other": "admin"}
+SQL_OPERATION_LABELS = {"read": "reading rows", "insert": "INSERT", "update": "UPDATE / MERGE",
+                        "delete": "DELETE", "schema": "schema changes (CREATE / ALTER / DROP)",
+                        "truncate": "TRUNCATE", "permissions": "permission changes (GRANT / REVOKE)",
+                        "other": "maintenance and session commands (SET, VACUUM, CALL, LOCK, ...)"}
+_KW_OPERATION = {"insert": "insert", "copy": "insert", "update": "update", "merge": "update",
+                 "delete": "delete", "create": "schema", "alter": "schema", "drop": "schema",
+                 "comment": "schema", "truncate": "truncate", "grant": "permissions",
+                 "revoke": "permissions", "security": "permissions"}
+_IDENT_RX = re.compile(r'[A-Za-z0-9_$."`\[\]]+')
+
+
+def _kw_operation(kw: str) -> str:
+    if kw in _READ_KW:
+        return "read"
+    return _KW_OPERATION.get(kw, "other")     # unknown verb -> 'other' (an ADMIN class): fail closed
+
+
+def sql_statements(sql: str) -> list:
+    """Each statement's operations and the identifiers it mentions:
+    [{"ops": {"read", ...}, "idents": {"public.orders", "orders", ...}}].
+    Comments and string literals are stripped first (see _strip_sql)."""
+    out = []
+    for stmt in _strip_sql(sql or "").split(";"):
         words = stmt.split()
         if not words:
             continue
-        saw_any = True
-        kw = words[0].lower()
+        lowered = [w.lower() for w in words]
+        kw = lowered[0].strip("(")
+        ops = set()
         if kw == "with":
-            # CTE: the class is decided by the top-level verb after the CTEs.
-            lowered = [w.lower() for w in words]
-            kw = "select"
+            # The top-level verb after the CTEs decides the main operation...
+            top = "select"
             depth = 0
             for w in lowered[1:]:
                 depth += w.count("(") - w.count(")")
                 base = w.strip("(),")
                 if depth <= 0 and base in (_WRITE_KW | _ADMIN_KW | {"select"}):
-                    kw = base
+                    top = base
                     break
-        if kw in _ADMIN_KW:
-            return "admin"
-        if kw in _WRITE_KW:
-            worst = "write"
-        elif kw not in _READ_KW:
-            return "admin"          # unknown verb â†’ fail closed
-    return worst if saw_any else "admin"
+            ops.add(_kw_operation(top))
+            # ...and a data-modifying CTE body counts too: in Postgres
+            # "with x as (delete from t returning *) select * from x" deletes.
+            for w in lowered[1:]:
+                base = w.strip("(),")
+                if base in ("insert", "update", "delete", "merge"):
+                    ops.add(_kw_operation(base))
+        else:
+            ops.add(_kw_operation(kw))
+            if kw == "select" and "into" in lowered:
+                # SELECT ... INTO new_table creates a table; MySQL's INTO OUTFILE writes a file.
+                ops.add("schema" if "outfile" not in lowered and "dumpfile" not in lowered else "other")
+        idents = set()
+        for tok in _IDENT_RX.findall(stmt):
+            t = re.sub(r'["`\[\]]', "", tok).lower().strip(".")
+            if t:
+                idents.add(t)
+                if "." in t:
+                    idents.add(t.rsplit(".", 1)[1])
+        out.append({"ops": ops, "idents": idents})
+    return out
+
+
+TABLE_RULES = ("blocked", "read_only", "ask_changes")
+RULE_ACTIONS = ("allow", "ask", "block")
+_ACTION_RANK = {"allow": 0, "ask": 1, "block": 2}
+
+
+def normalize_connection_rules(raw) -> dict:
+    """Validated, canonical rules. Raises ValueError with the problem."""
+    raw = raw or {}
+    if not isinstance(raw, dict):
+        raise ValueError("rules must be an object")
+    ops_in = raw.get("operations") or {}
+    if not isinstance(ops_in, dict):
+        raise ValueError("operations must be an object")
+    ops = {}
+    for k, v in ops_in.items():
+        if k not in SQL_OPERATIONS:
+            raise ValueError(f"unknown operation '{k}'")
+        if v not in RULE_ACTIONS:
+            raise ValueError(f"operation '{k}': action must be allow, ask or block")
+        if v != "allow":
+            ops[k] = v
+    tables, seen = [], set()
+    for t in raw.get("tables") or []:
+        if not isinstance(t, dict):
+            raise ValueError("each table rule must be an object")
+        name = re.sub(r'["`\[\]]', "", str(t.get("name") or "").strip()).lower()
+        if not name or len(name) > 200 or not re.match(r"^[a-z0-9_$.]+$", name):
+            raise ValueError(f"table rule: '{t.get('name')}' is not a table name")
+        if t.get("rule") not in TABLE_RULES:
+            raise ValueError(f"table '{name}': rule must be blocked, read_only or ask_changes")
+        if name in seen:
+            raise ValueError(f"table '{name}' is listed twice")
+        seen.add(name)
+        tables.append({"name": name, "rule": t["rule"]})
+    if len(tables) > 200:
+        raise ValueError("at most 200 table rules")
+    return {"operations": ops, "tables": tables}
+
+
+def evaluate_sql_rules(rules: dict, sql: str) -> dict:
+    """The connection's own rules for one SQL call, independent of grants:
+    {"action": "allow"|"ask"|"block", "reason": str}. Stricter always wins,
+    across every statement in the call."""
+    rules = rules or {}
+    op_rules = rules.get("operations") or {}
+    table_rules = rules.get("tables") or []
+    action, reason = "allow", ""
+
+    def bump(a, why):
+        nonlocal action, reason
+        if _ACTION_RANK[a] > _ACTION_RANK[action]:
+            action, reason = a, why
+
+    for st in sql_statements(sql):
+        changes = any(op != "read" for op in st["ops"])
+        for op in st["ops"]:
+            a = op_rules.get(op, "allow")
+            if a != "allow":
+                bump(a, f"{SQL_OPERATION_LABELS[op]} "
+                        + ("is blocked" if a == "block" else "needs an admin's approval")
+                        + " on this connection")
+        for t in table_rules:
+            name = t["name"]
+            if name not in st["idents"]:
+                continue
+            if t["rule"] == "blocked":
+                bump("block", f"table '{name}' is off limits on this connection")
+            elif changes and t["rule"] == "read_only":
+                bump("block", f"table '{name}' is read-only on this connection")
+            elif changes and t["rule"] == "ask_changes":
+                bump("ask", f"changes to table '{name}' need an admin's approval")
+    return {"action": action, "reason": reason}
+
+
+def describe_connection_rules(rules: dict) -> str:
+    """One line the agent reads in its manifest, so it doesn't try what an
+    admin rule will refuse anyway. '' when there are no rules."""
+    rules = rules or {}
+    ops = rules.get("operations") or {}
+    blocked = [SQL_OPERATION_LABELS[o] for o in SQL_OPERATIONS if ops.get(o) == "block"]
+    asked = [SQL_OPERATION_LABELS[o] for o in SQL_OPERATIONS if ops.get(o) == "ask"]
+    parts = []
+    if blocked:
+        parts.append("blocked: " + ", ".join(blocked))
+    if asked:
+        parts.append("needs approval: " + ", ".join(asked))
+    for t in rules.get("tables") or []:
+        parts.append({"blocked": f"table {t['name']} off limits",
+                      "read_only": f"table {t['name']} read-only",
+                      "ask_changes": f"changes to table {t['name']} need approval"}[t["rule"]])
+    return ("Admin rules: " + "; ".join(parts) + ".") if parts else ""
+
+
+def apply_tool_policy(d: dict, org_policy: str, rule: dict | None = None) -> tuple[dict, bool]:
+    """Put the org-wide ceilings over a grant decision: the tool's own policy
+    (allowed / approval / blocked) and, for SQL, the connection's rules.
+    Returns (decision, blocked_by_org). Grants can only be narrowed here."""
+    if org_policy == "blocked":
+        return ({"decision": "deny", "capability": d.get("capability", "none"), "grant_id": d.get("grant_id"),
+                 "reason": "this tool is blocked for everyone by your organization's policy"}, True)
+    if rule and rule.get("action") == "block":
+        return ({"decision": "deny", "capability": d.get("capability", "none"), "grant_id": d.get("grant_id"),
+                 "reason": f"blocked by your organization's rules: {rule['reason']}"}, True)
+    if d["decision"] == "allow":
+        if org_policy == "approval":
+            return (dict(d, decision="approve", approve_first=True,
+                         reason=f"{d['capability'].upper()} allowed — your organization requires an admin "
+                                "to approve every call to this tool"), False)
+        if rule and rule.get("action") == "ask":
+            return (dict(d, decision="approve", approve_first=True,
+                         reason=f"{d['capability'].upper()} allowed — {rule['reason']}"), False)
+    return d, False
 
 
 # -- Browser access ----------------------------------------------------------
@@ -705,7 +881,7 @@ def build_manifest(con, user_id: str) -> dict:
                   uid=user_id)
     org_id = str(org[0][0]) if org and org[0][0] else DEFAULT_ORG
     conns = con.run(
-        """select id, name, description, type from kryex.connections
+        """select id, name, description, type, rules from kryex.connections
             where org_id = cast(:org as uuid) and status = 'active'
             order by name""", org=org_id)
     # Pending access-requests this user already has open, keyed by connection.
@@ -724,7 +900,7 @@ def build_manifest(con, user_id: str) -> dict:
     all_grants, tool_to_conn, tools_by_conn = _all_grants_and_tools(
         con, user_id, [cid for cid, *_ in conns])
     granted, stubs = [], []
-    for cid, name, desc, ctype in conns:
+    for cid, name, desc, ctype, conn_rules in conns:
         rows = _grants_for_connection(all_grants, tool_to_conn, str(cid))
         probe = _resolve_from_rows(rows, "read")
         pr = pending.get(str(cid))
@@ -763,9 +939,13 @@ def build_manifest(con, user_id: str) -> dict:
                                  "capability": t_probe["capability"],
                                  # every call waits for an admin (org policy)
                                  "requires_approval": t[6] == "approval"})
+        # The connection's own admin rules ride along in the description the
+        # agent already reads, so it doesn't attempt what a rule refuses.
+        rules_note = describe_connection_rules(conn_rules)
         entry = {
             "connection": name, "connection_id": str(cid), "type": ctype,
-            "description": desc, "capability": probe["capability"],
+            "description": f"{desc} {rules_note}".strip() if rules_note else desc,
+            "capability": probe["capability"],
             "approve_first": bool(probe.get("approve_first")),
             "tools": tool_entries}
         if pr:
