@@ -29,6 +29,7 @@ from .main import PUB_KEY_PEM, db, decode_license
 from . import quota as _quota
 from . import notify as _notify
 from . import model_health as _model_health
+from . import crypto_vault as _crypto_vault
 
 log = logging.getLogger("kryex.gateway")
 
@@ -117,6 +118,20 @@ def _allowed_models(con, user_id: str) -> list:
             where """ + _quota.ALLOWED_SQL + """
             order by m.key""",
         uid=user_id, dorg=_DEFAULT_ORG)
+
+
+def _open_model_secrets(con, model_key: str, api_key, extra_headers):
+    """Model keys and header values are stored encrypted under the owning org's
+    data key (crypto_vault.seal_value); plaintext rows pass through unchanged."""
+    hdrs = extra_headers if isinstance(extra_headers, dict) else (json.loads(extra_headers) if extra_headers else {})
+    if not (_crypto_vault.is_sealed(api_key) or any(_crypto_vault.is_sealed(v) for v in hdrs.values())):
+        return api_key, hdrs
+    row = con.run("select org_id::text from kryex.gateway_models where key = :k", k=model_key)
+    org = (row[0][0] if row and row[0][0] else None) or _crypto_vault.PLATFORM_ORG_ID
+    try:
+        return _crypto_vault.open_value(con, org, api_key), _crypto_vault.open_headers(con, org, hdrs)
+    except _crypto_vault.VaultError:
+        raise HTTPException(503, "this model's stored API key could not be decrypted; an admin needs to re-enter it")
 
 
 def _model_limits(keys) -> dict:
@@ -317,6 +332,7 @@ async def chat_completions(request: Request, user: dict = Depends(license_user))
                 "model": model_key,
             })
         _, _, kind, base_url, upstream_model, api_key, api_version, extra_headers, _inputs = rows[0]
+        api_key, extra_headers = _open_model_secrets(con, model_key, api_key, extra_headers)
 
         # Which limit governs this model (most specific wins): the admin's per-user override, the
         # org's default for the model, else the overall pool. Checked live, not from the JWT, so an
@@ -1931,6 +1947,12 @@ def tool_call(body: dict, user: dict = Depends(license_user)):
             # quarantined = schema drift not yet re-approved → capability NONE
             return {"decision": "denied", "connection": cname, "tool": tool,
                     "reason": "tool is quarantined pending admin re-approval"}
+        try:
+            creds = _crypto_vault.open_creds(con, str(conn_org), creds or {})
+        except _crypto_vault.VaultError:
+            return {"decision": "denied", "connection": cname, "tool": tool,
+                    "reason": "this connection's stored credentials could not be decrypted; "
+                              "an admin needs to re-enter them on the Connections page"}
 
         if ctype == "browser_mcp":
             return _browser_tool_call(con, user, cid, cname, tool, args,
@@ -1977,6 +1999,27 @@ def tool_call(body: dict, user: dict = Depends(license_user)):
                      grant_id=d.get("grant_id")), session_id=session_id)
             return dict(base, decision="denied", request_access=True,
                         hint="ask your admin, or send /v1/tools/access-request")
+
+        # Each person signs in with their own account (auth_method
+        # user_oauth): no sign-in yet -> a one-time link, before anything is
+        # held or run; otherwise the call runs with their own token.
+        exec_creds = creds
+        if (creds or {}).get("auth_method") == "user_oauth":
+            from . import connection_signin as _signin
+            uc = _signin.user_creds(con, cid, user["sub"], str(conn_org), creds)
+            if not uc["ok"]:
+                if uc.get("signin_url"):
+                    _policy.audit_event(
+                        con, "agent", user.get("email", user["sub"]), "tool.decision",
+                        dict(base, decision="deny", sql_head=sql[:200], basis="signin_required"),
+                        session_id=session_id)
+                    return dict(base, decision="denied", code="signin_required",
+                                signin_url=uc["signin_url"],
+                                reason=f"{uc['reason']}: open {uc['signin_url']} in a browser "
+                                       f"(the link works once, for 15 minutes), then try again",
+                                hint="give the user the sign-in link exactly as written; don't retry until they say they signed in")
+                return dict(base, decision="unreachable", reason=uc.get("error", "sign-in check failed"))
+            exec_creds = uc["creds"]
 
         if d["decision"] == "approve":
             # A retry of the EXACT SAME held call (same session + connection
@@ -2042,7 +2085,10 @@ def tool_call(body: dict, user: dict = Depends(license_user)):
         # ALLOW — execute against the registered database. db_execute
         # dispatches by connection type (postgres family via pg8000, mysql
         # family via pymysql) and never raises.
-        result = _policy.db_execute(ctype, creds, sql, row_cap=_ROW_CAP)
+        result = _policy.db_execute(ctype, exec_creds, sql, row_cap=_ROW_CAP)
+        if exec_creds is not creds and not result.get("ok") and ("HTTP 401" in str(result.get("error")) or "invalid access token" in str(result.get("error")).lower()):
+            from . import connection_signin as _signin
+            _signin.mark_rejected(con, cid, user["sub"], str(result.get("error")))
         _policy.audit_event(
             con, "agent", user.get("email", user["sub"]), "tool.decision",
             dict(base, decision="allow", grant_id=d.get("grant_id"),

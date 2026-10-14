@@ -32,6 +32,8 @@ from __future__ import annotations
 import base64
 import json
 import os
+import threading
+import time
 import uuid
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -72,6 +74,16 @@ class EnvMasterKeyProvider(MasterKeyProvider):
     never unwrap there."""
 
     def __init__(self) -> None:
+        self._previous = None
+        prev = os.environ.get("KRYEX_MASTER_KEY_PREVIOUS_B64", "")
+        if prev:
+            try:
+                pk = base64.b64decode(prev)
+            except Exception as e:
+                raise VaultError(f"KRYEX_MASTER_KEY_PREVIOUS_B64 is not valid base64: {e}")
+            if len(pk) != 32:
+                raise VaultError("KRYEX_MASTER_KEY_PREVIOUS_B64 must decode to 32 bytes")
+            self._previous = AESGCM(pk)
         raw = os.environ.get("KRYEX_MASTER_KEY_B64", "")
         if not raw:
             # Fails only when actually used (constructed lazily — see
@@ -102,7 +114,20 @@ class EnvMasterKeyProvider(MasterKeyProvider):
         try:
             return self._aead.decrypt(nonce, ct, org_id.encode("utf-8"))
         except Exception as e:
+            if self._previous is not None:
+                try:
+                    return self._previous.decrypt(nonce, ct, org_id.encode("utf-8"))
+                except Exception:
+                    pass
             raise VaultError(f"master key could not unwrap org data key: {e}")
+
+    def wrapped_by_current(self, org_id: str, wrapped: bytes) -> bool:
+        nonce, ct = wrapped[:_NONCE_LEN], wrapped[_NONCE_LEN:]
+        try:
+            self._aead.decrypt(nonce, ct, org_id.encode("utf-8"))
+            return True
+        except Exception:
+            return False
 
 
 _provider_instance: MasterKeyProvider | None = None
@@ -116,17 +141,43 @@ def _provider() -> MasterKeyProvider:
 
 
 # ── Per-org data key ──────────────────────────────────────────────────────────
+_KEY_CACHE: dict = {}          # org_id -> (data key, fetched at); process memory only
+_KEY_CACHE_TTL = 600
+_KEY_CACHE_LOCK = threading.Lock()
+
+
 def get_or_create_org_key(con, org_id: str) -> bytes:
     """Returns the org's unwrapped 32-byte data key, creating+wrapping a new
     one on first use. Never logs or persists the return value anywhere
-    beyond the caller's own stack — callers must not log it either."""
+    beyond the caller's own stack — callers must not log it either.
+
+    Cached in process memory for ten minutes: model keys are now decrypted on
+    every gateway call, and the data key never changes (rotation only re-wraps
+    it), so a cache hit is always the right key."""
+    org_id = str(org_id)
+    with _KEY_CACHE_LOCK:
+        hit = _KEY_CACHE.get(org_id)
+        if hit and hit[1] > time.time() - _KEY_CACHE_TTL:
+            return hit[0]
+    key, existed = _load_org_key(con, org_id)
+    if existed:
+        # Only a key read from a committed row is cached: one created in this
+        # request's transaction could still be rolled back.
+        with _KEY_CACHE_LOCK:
+            _KEY_CACHE[org_id] = (key, time.time())
+    return key
+
+
+def _load_org_key(con, org_id: str):
+    """(data key, safe to cache). A row created in the current transaction
+    (created_at = now(), the transaction's start) is not safe to cache yet."""
     row = con.run(
-        "select wrapped_key from kryex.org_data_keys where org_id = :o",
+        "select wrapped_key, created_at < now() from kryex.org_data_keys where org_id = :o",
         o=org_id,
     )
     provider = _provider()
     if row:
-        return provider.unwrap(org_id, bytes(row[0][0]))
+        return provider.unwrap(org_id, bytes(row[0][0])), bool(row[0][1])
 
     data_key = os.urandom(32)
     wrapped = provider.wrap(org_id, data_key)
@@ -144,7 +195,7 @@ def get_or_create_org_key(con, org_id: str) -> bytes:
         "select wrapped_key from kryex.org_data_keys where org_id = :o",
         o=org_id,
     )
-    return provider.unwrap(org_id, bytes(row[0][0]))
+    return provider.unwrap(org_id, bytes(row[0][0])), False
 
 
 def rotate_org_key(con, org_id: str) -> None:
@@ -229,3 +280,148 @@ def resolve_creds(con, connection_row: dict) -> dict:
     if row:
         return decrypt_secret(con, connection_row["org_id"], row[0][0])
     return connection_row.get("credentials") or {}
+
+
+# ── Sealed values: every stored secret, in place ─────────────────────────────
+# A secret that lives in an ordinary column (a connection's password, a model's
+# API key, a header value) is stored as "enc:v1:<base64>" -- the org's data key
+# encrypting {"v": value}, AAD = org id. Column types don't change, a reader
+# that opens values handles both forms, so nothing breaks while existing rows
+# are converted (seal_existing below, run once at startup).
+SEALED_PREFIX = "enc:v1:"
+# Secret fields of kryex.connections.credentials, for every connection type.
+SECRET_CRED_FIELDS = ("password", "client_secret", "token", "api_key", "app_key", "auth_header")
+
+
+def is_sealed(v) -> bool:
+    return isinstance(v, str) and v.startswith(SEALED_PREFIX)
+
+
+def seal_value(con, org_id: str, value):
+    """Encrypt one secret string; empty and already-sealed values pass through."""
+    if not value or not isinstance(value, str) or is_sealed(value):
+        return value
+    blob, _ = encrypt_secret(con, str(org_id), {"v": value})
+    return SEALED_PREFIX + base64.b64encode(blob).decode("ascii")
+
+
+def open_value(con, org_id: str, value):
+    """Inverse of seal_value; a plaintext (not yet converted) value passes through.
+    Raises VaultError if a sealed value can't be opened -- never guesses."""
+    if not is_sealed(value):
+        return value
+    try:
+        blob = base64.b64decode(value[len(SEALED_PREFIX):])
+    except Exception as e:
+        raise VaultError(f"sealed value is not valid base64: {e}")
+    return decrypt_secret(con, str(org_id), blob).get("v", "")
+
+
+def seal_creds(con, org_id: str, creds: dict) -> dict:
+    out = dict(creds or {})
+    for k in SECRET_CRED_FIELDS:
+        if out.get(k):
+            out[k] = seal_value(con, org_id, out[k])
+    return out
+
+
+def open_creds(con, org_id: str, creds: dict) -> dict:
+    out = dict(creds or {})
+    for k in SECRET_CRED_FIELDS:
+        if is_sealed(out.get(k)):
+            out[k] = open_value(con, org_id, out[k])
+    return out
+
+
+def seal_headers(con, org_id: str, headers: dict) -> dict:
+    return {k: seal_value(con, org_id, v) for k, v in (headers or {}).items()}
+
+
+def open_headers(con, org_id: str, headers: dict) -> dict:
+    return {k: open_value(con, org_id, v) for k, v in (headers or {}).items()}
+
+
+def seal_existing(con) -> dict:
+    """Convert every plaintext secret still stored in the clear: connection
+    credentials and model API keys / header values. Idempotent (sealed values
+    are skipped), so it is safe to run on every start. Also re-wraps any org
+    data key still wrapped by a previous master key."""
+    done = {"connections": 0, "models": 0, "rewrapped": 0, "failed": 0}
+    rows = con.run("""select id::text, org_id::text, credentials from kryex.connections
+                       where credentials ?| array['password','client_secret','token','api_key','app_key','auth_header']""")
+    for cid, oid, creds in rows:
+        creds = creds or {}
+        if not any(creds.get(k) and not is_sealed(creds[k]) for k in SECRET_CRED_FIELDS):
+            continue
+        try:
+            sealed = seal_creds(con, oid, creds)
+        except VaultError:
+            done["failed"] += 1          # that org's key can't be opened: leave the row, carry on
+            continue
+        con.run("update kryex.connections set credentials = cast(:c as jsonb) where id = cast(:i as uuid)",
+                c=json.dumps(sealed), i=cid)
+        done["connections"] += 1
+    rows = con.run("""select key, org_id::text, api_key, extra_headers from kryex.gateway_models
+                       where (api_key <> '' and api_key not like 'enc:v1:%') or extra_headers <> '{}'::jsonb""")
+    for key, oid, api_key, hdrs in rows:
+        org = oid or PLATFORM_ORG_ID
+        hdrs = hdrs if isinstance(hdrs, dict) else (json.loads(hdrs) if hdrs else {})
+        if is_sealed(api_key) and all(is_sealed(v) or not v for v in hdrs.values()):
+            continue
+        try:
+            a, hh = seal_value(con, org, api_key), seal_headers(con, org, hdrs)
+        except VaultError:
+            done["failed"] += 1
+            continue
+        con.run("""update kryex.gateway_models set api_key = :a, extra_headers = cast(:h as jsonb)
+                    where key = :k""", a=a, h=json.dumps(hh), k=key)
+        done["models"] += 1
+    provider = _provider()
+    if isinstance(provider, EnvMasterKeyProvider) and provider._previous is not None:
+        for oid, wrapped in con.run("select org_id::text, wrapped_key from kryex.org_data_keys"):
+            if not provider.wrapped_by_current(oid, bytes(wrapped)):
+                try:
+                    rotate_org_key(con, oid)
+                    done["rewrapped"] += 1
+                except VaultError:
+                    done["failed"] += 1
+    return done
+
+
+# Secrets that belong to no org (Kryex-wide models, platform OAuth apps) use
+# the platform pseudo-org's data key -- same constant as oauth_broker.
+PLATFORM_ORG_ID = "00000000-0000-0000-0000-00000000ffff"
+_started = False
+
+
+def start():
+    """FastAPI startup: convert existing plaintext secrets once, in the
+    background, one worker at a time. Only where the master key is set."""
+    global _started
+    # Only on the real server (Railway), or when explicitly asked. Never from a
+    # local run or a test: one holding a throwaway master key would otherwise
+    # seal real rows with a key that is then lost.
+    flag = os.environ.get("KRYEX_SEAL_ON_START")
+    on_server = bool(os.environ.get("RAILWAY_ENVIRONMENT") or os.environ.get("RAILWAY_PROJECT_ID"))
+    if _started or not os.environ.get("KRYEX_MASTER_KEY_B64") or not (flag == "1" or (flag is None and on_server)):
+        return
+    _started = True
+
+    def run():
+        import logging
+        from .main import db
+        log = logging.getLogger("kryex.vault")
+        time.sleep(20)
+        try:
+            with db() as con:
+                if con.run("select pg_try_advisory_lock(hashtext('kryex-seal-existing'))")[0][0]:
+                    try:
+                        n = seal_existing(con)
+                        log.warning("vault: encrypted %s connection(s), %s model(s); re-wrapped %s org key(s); %s failed",
+                                    n["connections"], n["models"], n["rewrapped"], n["failed"])
+                    finally:
+                        con.run("select pg_advisory_unlock(hashtext('kryex-seal-existing'))")
+        except Exception as e:
+            log.warning("vault: converting stored secrets failed: %s", e)
+
+    threading.Thread(target=run, daemon=True, name="kryex-seal-existing").start()

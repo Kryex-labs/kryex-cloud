@@ -28,7 +28,11 @@ DATADOG = "datadog"
 _TIMEOUT = 30
 _RESPONSE_CAP = 200_000      # bytes of tool output handed to the agent
 
-DATABRICKS_AUTH_METHODS = ("oauth_m2m", "pat")
+# oauth_m2m   the org signs in as a service principal (client credentials)
+# pat         an access token
+# user_oauth  each person signs in with their own account through the org's
+#             OAuth app (client id + secret); see app/connection_signin.py
+DATABRICKS_AUTH_METHODS = ("oauth_m2m", "pat", "user_oauth")
 _HOST_RE = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$")
 _WAREHOUSE_RE = re.compile(r"^[A-Za-z0-9]{6,64}$")
 
@@ -76,11 +80,12 @@ def validate(ctype: str, creds: dict) -> str:
             creds[k] = v
         method = creds.get("auth_method") or "oauth_m2m"
         if method not in DATABRICKS_AUTH_METHODS:
-            return "credentials.auth_method must be oauth_m2m or pat"
+            return "credentials.auth_method must be oauth_m2m, pat or user_oauth"
         creds["auth_method"] = method
-        if method == "oauth_m2m":
+        if method in ("oauth_m2m", "user_oauth"):
             if not creds.get("client_id") or not creds.get("client_secret"):
-                return "credentials.client_id and credentials.client_secret required for organization sign-in"
+                return ("credentials.client_id and credentials.client_secret required"
+                        + (" (the OAuth app people sign in through)" if method == "user_oauth" else " for organization sign-in"))
             creds.pop("token", None)
         else:
             if not creds.get("token"):
@@ -318,7 +323,35 @@ def datadog_call(creds: dict, tool: str, args: dict) -> dict:
             "content": [{"type": "text", "text": text}]}
 
 
+def _databricks_signin_test(creds: dict) -> dict:
+    """Each person signs in later, so there is no token to run SQL with yet:
+    check the workspace's sign-in endpoint answers, and that the OAuth app's
+    client id + secret are accepted (a refused client fails with invalid_client)."""
+    t0 = time.time()
+    host = creds.get("host")
+    try:
+        r = requests.get(f"https://{host}/oidc/.well-known/oauth-authorization-server", timeout=_TIMEOUT)
+        if r.status_code != 200:
+            return {"ok": False, "error": f"the workspace's sign-in endpoint answered HTTP {r.status_code}"}
+        r = requests.post(f"https://{host}/oidc/v1/token", auth=(creds.get("client_id", ""), creds.get("client_secret", "")),
+                          data={"grant_type": "authorization_code", "code": "kryex-check", "redirect_uri": "https://invalid.example"},
+                          timeout=_TIMEOUT)
+    except Exception as e:
+        return {"ok": False, "error": f"could not reach {host}: {type(e).__name__}"}
+    ms = int((time.time() - t0) * 1000)
+    err = ""
+    try:
+        err = (r.json() or {}).get("error") or ""
+    except Exception:
+        pass
+    if err in ("invalid_client", "unauthorized_client"):
+        return {"ok": False, "error": "the workspace doesn't accept this OAuth app's client ID and secret", "latency_ms": ms}
+    return {"ok": True, "latency_ms": ms, "note": "Workspace reachable and OAuth app accepted. Each person signs in on first use."}
+
+
 def test(ctype: str, creds: dict) -> dict:
+    if ctype == DATABRICKS and creds.get("auth_method") == "user_oauth":
+        return _databricks_signin_test(creds)
     if ctype == DATABRICKS:
         t0 = time.time()
         r = databricks_execute(creds, "select 1", row_cap=1)

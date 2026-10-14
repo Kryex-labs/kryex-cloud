@@ -38,6 +38,7 @@ from . import model_config as mc
 from . import quota as quota_mod
 from . import notify
 from . import policy as _model_policy
+from . import crypto_vault as _vault
 
 router = APIRouter(prefix="/admin")
 
@@ -1520,6 +1521,25 @@ def _dict_of(v) -> dict:
     return {}
 
 
+def _open_model(con, r):
+    """A model row with its API key and header values decrypted (stored sealed,
+    see crypto_vault.seal_value). A value that can't be opened reads as unset,
+    so the page shows 'no key' and asks for it again rather than failing."""
+    if r is None:
+        return None
+    org = str(r[15]) if r[15] else _vault.PLATFORM_ORG_ID
+    r = list(r)
+    try:
+        r[6] = _vault.open_value(con, org, r[6] or "")
+    except _vault.VaultError:
+        r[6] = ""
+    try:
+        r[8] = _vault.open_headers(con, org, _dict_of(r[8]))
+    except _vault.VaultError:
+        r[8] = {}
+    return tuple(r)
+
+
 def _public_model(r, usage: dict, grants: dict) -> dict:
     (key, name, provider, kind, base, up, api_key, ver, hdrs, inputs, enabled, open_all,
      cw, mo, created, org_id) = r
@@ -1559,7 +1579,7 @@ def _list_models(con, oid: str) -> dict:
                   join kryex.profiles p on p.user_id = a.user_id
                  where a.model_key = any(:ks) and {_ORG_SCOPE} group by a.model_key""",
             ks=keys, **_org_args(oid))}
-    models = [_public_model(r, usage, grants) for r in rows]
+    models = [_public_model(_open_model(con, r), usage, grants) for r in rows]
     if keys:
         dfl = {r[0]: r for r in con.run(
             "select key, default_limit_tokens, default_reset_hours from kryex.gateway_models where key = any(:ks)",
@@ -1589,7 +1609,7 @@ def _own_model(con, oid: str, key: str):
         raise HTTPException(404, "model not found")
     if rows[0][15] is None:
         raise HTTPException(403, "This is a shared Kryex model. Only Kryex can change it.")
-    return rows[0]
+    return _open_model(con, rows[0])
 
 
 def _assert_model_visible(con, oid: str, key: str, message: str = "model not found") -> None:
@@ -1677,7 +1697,9 @@ def _save_model(con, oid: str, body: ModelBody, admin: dict) -> dict:
     kind = mc.provider_kind(provider)
     base_url = mc.effective_base_url(provider, base_in)
     version = ver_in or (mc.PROVIDERS[provider].get("api_version", "") if provider == "azure-openai" else "")
-    hdr_json = json.dumps(headers)
+    # Stored encrypted: the key and every header value (crypto_vault.seal_value).
+    hdr_json = json.dumps(_vault.seal_headers(con, oid, headers))
+    api_key = _vault.seal_value(con, oid, api_key)
     if existing:
         con.run("""update kryex.gateway_models set
                       display_name=:d, kind=:kd, provider=:pv, base_url=:b, upstream_model=:um,

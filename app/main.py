@@ -833,6 +833,8 @@ app.include_router(_feedback.platform_router)
 app.include_router(_auth_pages.router)
 app.include_router(_oauth_broker.router)
 app.include_router(_connectors.router)
+from . import connection_signin as _connection_signin  # noqa: E402
+app.include_router(_connection_signin.router)
 
 from . import connector_health as _connector_health  # noqa: E402
 # Automatic connector checks: a daemon thread, only on Railway (or with
@@ -843,6 +845,21 @@ from . import signups as _signups  # noqa: E402
 # Staff email for every new account: same rules (Railway only, or
 # KRYEX_SIGNUP_NOTIFY=1; one worker at a time).
 _signups.start()
+
+from . import crypto_vault as _crypto_vault  # noqa: E402
+# Every stored secret encrypted: converts any plaintext connection credential
+# or model key left from before (and re-wraps org keys after a master-key
+# rotation). Background, idempotent, one worker at a time; only where the
+# master key is set.
+_crypto_vault.start()
+
+
+@app.exception_handler(_crypto_vault.VaultError)
+async def _vault_error(request, exc):
+    # A secret couldn't be encrypted or opened (no master key, or a key that
+    # doesn't match): a clear answer, never a stack trace and never plaintext.
+    from fastapi.responses import JSONResponse
+    return JSONResponse(status_code=500, content={"detail": f"Encryption error: {exc}"})
 
 # CORS: the admin panel (Vercel) calls /admin/* from the browser.
 app.add_middleware(

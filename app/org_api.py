@@ -221,10 +221,16 @@ def test_connection(body: TestBody, admin: dict = Depends(admin_auth)):
     creds = dict(body.credentials)
     if body.id:
         with db() as con:
+            oid = _caller_org(con, admin)
+            # Scoped to the caller's org: another tenant's id must not test
+            # (or reveal anything about) that tenant's stored credentials.
             row = con.run("""select credentials from kryex.connections
-                              where id = cast(:id as uuid)""", id=body.id)
-        if row:
-            creds = {**(row[0][0] or {}), **{k: v for k, v in creds.items() if v}}
+                              where id = cast(:id as uuid) and org_id = cast(:o as uuid)""",
+                          id=body.id, o=oid)
+            if not row:
+                raise HTTPException(404, "connection not found")
+            stored = crypto_vault.open_creds(con, oid, row[0][0] or {})
+        creds = {**stored, **{k: v for k, v in creds.items() if v}}
     if body.type == BROWSER_CONN_TYPE:
         _validate_browser_conn_input(creds)
         return {"ok": True}
@@ -268,8 +274,10 @@ def create_connection(body: ConnBody, admin: dict = Depends(admin_auth)):
                values (cast(:org as uuid), :type, :name, :descr,
                        cast(:creds as jsonb), now())
                returning id""",
-            org=_caller_org(con, admin), type=body.type, name=body.name,
-            descr=body.description, creds=json.dumps(body.credentials))
+            org=(org := _caller_org(con, admin)), type=body.type, name=body.name,
+            descr=body.description,
+            # every secret field is stored encrypted (crypto_vault.seal_creds)
+            creds=json.dumps(crypto_vault.seal_creds(con, org, body.credentials)))
         cid = str(row[0][0])
         if body.type == data_sources.DATADOG:
             _insert_api_tools(con, cid, body.type)
@@ -423,7 +431,8 @@ def update_connection(body: ConnUpdateBody, admin: dict = Depends(admin_auth)):
                       id=body.id, org=oid)
         if not row:
             raise HTTPException(404, "connection not found")
-        ctype, old_name, existing_creds = row[0][0], row[0][1], (row[0][2] or {})
+        ctype, old_name = row[0][0], row[0][1]
+        existing_creds = crypto_vault.open_creds(con, oid, row[0][2] or {})
         changed = {}
         if body.credentials is not None:
             if ctype == BROWSER_CONN_TYPE:
@@ -454,6 +463,12 @@ def update_connection(body: ConnUpdateBody, admin: dict = Depends(admin_auth)):
                 t = data_sources.test(ctype, merged)
                 if not t.get("ok"):
                     raise HTTPException(400, f"connection test failed: {t.get('error')}")
+                if any(existing_creds.get(k) != merged.get(k) for k in ("host", "client_id", "auth_method")):
+                    # People's sign-ins belong to the old workspace / app: sign everyone out.
+                    from . import connection_signin
+                    n = connection_signin.sign_out_all(con, body.id)
+                    if n:
+                        changed["signed_out"] = n
             else:
                 merged = {**existing_creds, **{k: v for k, v in body.credentials.items() if v}}
                 _validate_conn_input(ctype, merged)
@@ -464,7 +479,7 @@ def update_connection(body: ConnUpdateBody, admin: dict = Depends(admin_auth)):
                           set credentials = cast(:c as jsonb),
                               last_introspected_at = now()
                         where id = cast(:id as uuid)""",
-                    c=json.dumps(merged), id=body.id)
+                    c=json.dumps(crypto_vault.seal_creds(con, oid, merged)), id=body.id)
             changed["credentials"] = "updated"
         if body.description is not None:
             con.run("""update kryex.connections set description = :d
@@ -621,6 +636,38 @@ def test_connection_rules(connection_id: str, body: ConnRulesTestBody, admin: di
     ev = policy.evaluate_sql_rules(rules, sql)
     return {"op_class": policy.classify_sql(sql), "operations": ops,
             "action": ev["action"], "reason": ev["reason"]}
+
+
+@router.get("/connections/signin-info")
+def connection_signin_info(admin: dict = Depends(admin_auth)):
+    """What an admin registers in the data platform's OAuth app for
+    'each person signs in' (Databricks: Account console > App connections)."""
+    from . import connection_signin
+    return {"redirect_uri": connection_signin.redirect_uri(), "scopes": connection_signin._SCOPES}
+
+
+@router.get("/connections/{connection_id}/signins")
+def connection_signins(connection_id: str, admin: dict = Depends(admin_auth)):
+    from . import connection_signin
+    with db() as con:
+        _org_connection(con, admin, connection_id)
+        return {"signins": connection_signin.signins(con, connection_id)}
+
+
+class SignOutBody(BaseModel):
+    user_id: str
+
+
+@router.post("/connections/{connection_id}/signins/revoke")
+def connection_signin_revoke(connection_id: str, body: SignOutBody, admin: dict = Depends(admin_auth)):
+    from . import connection_signin
+    with db() as con:
+        _ctype, name = _org_connection(con, admin, connection_id)
+        if not connection_signin.sign_out(con, connection_id, body.user_id):
+            raise HTTPException(404, "that person isn't signed in to this connection")
+        policy.audit_event(con, "admin", get_current_admin_email(admin), "connection.signed_out",
+                           {"connection_id": connection_id, "connection": name, "user_id": body.user_id})
+    return {"ok": True}
 
 
 def _bump_all_manifests(con):
@@ -2103,7 +2150,8 @@ def decide_approval(body: DecideBody, admin: dict = Depends(admin_auth)):
                 cid=cid, org=oid)
             if not conn_row:
                 raise HTTPException(404, "connection no longer exists")
-            ctype, creds = conn_row[0][0], conn_row[0][1]
+            ctype = conn_row[0][0]
+            creds = crypto_vault.open_creds(con, oid, conn_row[0][1] or {})
             if ctype == data_sources.DATADOG:
                 result = data_sources.datadog_call(creds or {}, subject.get("tool", ""), subject.get("args") or {})
                 subject = {**subject, "result": result}
@@ -2136,7 +2184,15 @@ def decide_approval(body: DecideBody, admin: dict = Depends(admin_auth)):
                      "ok": result.get("ok")},
                     session_id=subject.get("session_id"))
             else:
-                result = policy.db_execute(ctype, creds, subject.get("sql", ""))
+                if creds.get("auth_method") == "user_oauth":
+                    # Runs as the person who asked, with their own sign-in.
+                    from . import connection_signin
+                    uc = connection_signin.user_creds(con, cid, uid, oid, creds)
+                    result = (policy.db_execute(ctype, uc["creds"], subject.get("sql", "")) if uc["ok"] else
+                              {"ok": False, "error": "the person's sign-in to this connection expired; they need to "
+                                                     "sign in again and repeat the request"})
+                else:
+                    result = policy.db_execute(ctype, creds, subject.get("sql", ""))
                 subject = {**subject, "result": result}
                 policy.audit_event(
                     con, "admin", get_current_admin_email(admin), "tool.decision",
