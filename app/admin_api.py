@@ -928,10 +928,10 @@ def user_overview(user_id: str, audit_limit: int = 40, admin: dict = Depends(adm
                 """select coalesce(tokens_used,0) from kryex.quota_counters
                     where user_id = :u and day = current_date""", u=user_id)
             quota["tokens_today"] = q[0][0] if q else 0
-            ov = con.run(
-                "select daily_token_limit from kryex.user_model_quota where user_id=:u",
-                u=user_id)
-            quota["daily_limit"] = ov[0][0] if ov else None
+            # (A read of user_model_quota.daily_token_limit used to sit here. That
+            # column no longer exists, so it always failed and was swallowed; per-model
+            # limits are on Access & quotas. Nothing in the console read daily_limit.)
+            quota["daily_limit"] = None
         except Exception:
             pass
 
@@ -952,14 +952,14 @@ def user_overview(user_id: str, audit_limit: int = 40, admin: dict = Depends(adm
         try:
             for d in con.run(
                 """select device_id, label, platform, app_version,
-                          first_seen_at::text, last_seen_at::text, last_ip,
-                          revoked_at::text
+                          first_seen_at, last_seen_at, last_ip, revoked_at
                      from kryex.devices where user_id = cast(:u as uuid)
-                    order by last_seen_at desc""", u=user_id):
+                    order by last_seen_at desc nulls last""", u=user_id):
+                _iso = lambda v: v.isoformat() if hasattr(v, "isoformat") else v
                 devices.append({
                     "device_id": d[0], "label": d[1], "platform": d[2],
-                    "app_version": d[3], "first_seen_at": d[4],
-                    "last_seen_at": d[5], "last_ip": d[6], "revoked_at": d[7]})
+                    "app_version": d[3], "first_seen_at": _iso(d[4]),
+                    "last_seen_at": _iso(d[5]), "last_ip": d[6], "revoked_at": _iso(d[7])})
         except Exception:
             pass
 
@@ -974,7 +974,11 @@ def user_overview(user_id: str, audit_limit: int = 40, admin: dict = Depends(adm
                       "denied_tools_effective": [],
                       "deny_destructive_tools_org": [], "deny_destructive_tools_user": [],
                       "deny_destructive_tools_effective": [],
-                      "deniable_tools": list(_DENIABLE_TOOLS)}
+                      "deniable_tools": list(_DENIABLE_TOOLS),
+                      "command_categories": _cmd_rules.public_categories(),
+                      "command_rules_org": {"categories": {}, "custom": []},
+                      "command_rules_user": {"categories": {}, "custom": []},
+                      "command_rules_effective": {"categories": {}, "custom": []}}
         try:
             from . import policy as _policy
             org_pol = _policy.org_policy(con, r[4] or "") or {}
@@ -989,6 +993,10 @@ def user_overview(user_id: str, audit_limit: int = 40, admin: dict = Depends(adm
             permission["deny_destructive_tools_org"] = org_pol.get("deny_destructive_tools", [])
             permission["deny_destructive_tools_user"] = usr_pol.get("deny_destructive_tools", [])
             permission["deny_destructive_tools_effective"] = eff_pol.get("deny_destructive_tools", [])
+            permission["command_rules_org"] = _policy._tier_command_rules(org_pol)
+            permission["command_rules_user"] = _policy._tier_command_rules(usr_pol)
+            permission["command_rules_effective"] = _cmd_rules.merge(
+                permission["command_rules_org"], _policy._tier_command_rules(usr_pol))
         except Exception:
             pass
 
@@ -996,11 +1004,12 @@ def user_overview(user_id: str, audit_limit: int = 40, admin: dict = Depends(adm
         pending = []
         try:
             for a in con.run(
-                """select a.id, a.resource_id, a.capability, a.reason,
-                          a.created_at::text, c.name
+                """select a.id, a.subject->>'connection_id', a.subject->>'capability', a.subject->>'reason',
+                          a.created_at::text, coalesce(c.name, a.subject->>'connection')
                      from kryex.approvals a
-                     left join kryex.connections c on c.id::text = a.resource_id
-                    where a.requested_by = :u and a.status = 'pending'
+                     left join kryex.connections c on c.id::text = a.subject->>'connection_id'
+                    where a.requested_by = cast(:u as uuid) and a.status = 'pending'
+                      and a.kind = 'access_request'
                     order by a.created_at desc""", u=user_id):
                 pending.append({"id": a[0], "resource_id": a[1],
                                 "capability": a[2], "reason": a[3],
@@ -1127,6 +1136,7 @@ def set_local_models(body: LocalModelsBody, admin: dict = Depends(admin_auth)):
 # off this list; gating them costs developer trust for close to no security
 # benefit, since they're read-only inside a repo already checked out locally.
 _DENIABLE_TOOLS = ("run_command",)
+from . import command_rules as _cmd_rules  # noqa: E402
 
 
 def _validate_denied_tools(tools) -> list:
@@ -1138,11 +1148,36 @@ def _validate_denied_tools(tools) -> list:
     return sorted(set(tools))
 
 
+def _validate_command_rules(raw):
+    """None = the caller didn't send rules (older console): leave them as they are."""
+    if raw is None:
+        return None
+    try:
+        return _cmd_rules.validate(raw)
+    except ValueError as e:
+        raise HTTPException(422, f"command_rules: {e}")
+
+
+def _apply_command_rules(kc: dict, rules, deny_destructive: list) -> None:
+    """Store command rules on one tier. Once a tier has rules they replace its
+    older single 'destructive commands' switch (the effective policy derives
+    that switch for older desktops; see policy.effective_code_policy)."""
+    if rules is None:
+        if deny_destructive:
+            kc["deny_destructive_tools"] = deny_destructive
+        else:
+            kc.pop("deny_destructive_tools", None)
+        return
+    kc["command_rules"] = rules
+    kc.pop("deny_destructive_tools", None)
+
+
 class UserPolicyBody(BaseModel):
     user_id: str
     min_permission_mode: str = ""      # "" clears the per-user override
     denied_tools: list[str] = []       # additive on top of the org list
     deny_destructive_tools: list[str] = []  # additive; blocks only destructive-looking calls
+    command_rules: dict | None = None  # app/command_rules.py; can only make this person stricter
 
 
 @router.post("/user-policy")
@@ -1161,6 +1196,7 @@ def set_user_policy(body: UserPolicyBody, admin: dict = Depends(admin_auth)):
         raise HTTPException(422, f"min_permission_mode must be one of {_MODE_ORDER} or empty")
     denied = _validate_denied_tools(body.denied_tools)
     deny_destructive = _validate_denied_tools(body.deny_destructive_tools)
+    rules = _validate_command_rules(body.command_rules)
     with db() as con:
         # Read-merge-write rather than a blind jsonb_set of the whole
         # 'kryex_code' object: this endpoint only knows about two keys, and a
@@ -1187,10 +1223,7 @@ def set_user_policy(body: UserPolicyBody, admin: dict = Depends(admin_auth)):
             kc["denied_tools"] = denied
         else:
             kc.pop("denied_tools", None)
-        if deny_destructive:
-            kc["deny_destructive_tools"] = deny_destructive
-        else:
-            kc.pop("deny_destructive_tools", None)
+        _apply_command_rules(kc, rules, deny_destructive)
 
         n = con.run(
             """update kryex.profiles
@@ -1207,14 +1240,16 @@ def set_user_policy(body: UserPolicyBody, admin: dict = Depends(admin_auth)):
             _policy.audit_event(con, "admin", get_current_admin_email(admin), "user_policy.updated",
                                 {"user_id": body.user_id, "min_permission_mode": mode,
                                  "denied_tools": denied,
-                                 "deny_destructive_tools": deny_destructive})
+                                 "deny_destructive_tools": deny_destructive,
+                                 **({"command_rules": rules} if rules is not None else {})})
             # Their manifest must re-render, or the change sits invisible until
             # that client's TTL happens to lapse.
             _policy.bump_manifest(con, body.user_id)
         except Exception:
             pass
     return {"ok": True, "user_id": body.user_id, "min_permission_mode": mode,
-            "denied_tools": denied, "deny_destructive_tools": deny_destructive}
+            "denied_tools": denied, "deny_destructive_tools": deny_destructive,
+            **({"command_rules": rules} if rules is not None else {})}
 
 
 # ── Kryex Code org policy ────────────────────────────────────────────────────
@@ -1231,6 +1266,7 @@ class CodePolicyBody(BaseModel):
     min_permission_mode: str = ""
     denied_tools: list[str] = []
     deny_destructive_tools: list[str] = []
+    command_rules: dict | None = None  # app/command_rules.py; None leaves them unchanged
 
 
 def _default_org(con) -> str:
@@ -1249,12 +1285,19 @@ def get_code_policy(org_id: str = "", admin: dict = Depends(admin_auth)):
             import json as _json
             settings = _json.loads(settings)
         kc = (settings.get("kryex_code") or {}) if isinstance(settings, dict) else {}
+    has_rules = isinstance(kc.get("command_rules"), dict)
     return {"org_id": oid,
             "min_permission_mode": kc.get("min_permission_mode", ""),
             "modes": list(_MODE_ORDER),
             "denied_tools": kc.get("denied_tools", []),
             "deny_destructive_tools": kc.get("deny_destructive_tools", []),
-            "deniable_tools": list(_DENIABLE_TOOLS)}
+            "deniable_tools": list(_DENIABLE_TOOLS),
+            # What the org's commands policy is, as rules: its own once saved,
+            # else what the older 'destructive commands' switch meant.
+            "command_rules": _cmd_rules.normalize(kc["command_rules"]) if has_rules
+                             else _cmd_rules.from_legacy("run_command" in (kc.get("deny_destructive_tools") or [])),
+            "command_rules_saved": has_rules,
+            "command_categories": _cmd_rules.public_categories()}
 
 
 @router.post("/code-policy")
@@ -1264,6 +1307,7 @@ def set_code_policy(body: CodePolicyBody, admin: dict = Depends(admin_auth)):
         raise HTTPException(422, f"min_permission_mode must be one of {_MODE_ORDER} or empty")
     denied = _validate_denied_tools(body.denied_tools)
     deny_destructive = _validate_denied_tools(body.deny_destructive_tools)
+    rules = _validate_command_rules(body.command_rules)
     with db() as con:
         oid = _caller_org(con, admin)  # org_id in the request body is now ignored for scoping -- see _caller_org
         if not oid:
@@ -1289,10 +1333,7 @@ def set_code_policy(body: CodePolicyBody, admin: dict = Depends(admin_auth)):
             kc["denied_tools"] = denied
         else:
             kc.pop("denied_tools", None)
-        if deny_destructive:
-            kc["deny_destructive_tools"] = deny_destructive
-        else:
-            kc.pop("deny_destructive_tools", None)
+        _apply_command_rules(kc, rules, deny_destructive)
 
         con.run("""update kryex.orgs
                       set settings = jsonb_set(
@@ -1305,7 +1346,8 @@ def set_code_policy(body: CodePolicyBody, admin: dict = Depends(admin_auth)):
             _policy.audit_event(con, "admin", get_current_admin_email(admin), "code_policy.updated",
                                 {"org_id": oid, "min_permission_mode": mode,
                                  "denied_tools": denied,
-                                 "deny_destructive_tools": deny_destructive})
+                                 "deny_destructive_tools": deny_destructive,
+                                 **({"command_rules": rules} if rules is not None else {})})
             # Every user's manifest must re-render, or an admin's change sits
             # invisible until each client's TTL happens to lapse.
             for (uid,) in con.run(
@@ -1315,7 +1357,34 @@ def set_code_policy(body: CodePolicyBody, admin: dict = Depends(admin_auth)):
         except Exception:
             pass
     return {"ok": True, "org_id": oid, "min_permission_mode": mode,
-            "denied_tools": denied, "deny_destructive_tools": deny_destructive}
+            "denied_tools": denied, "deny_destructive_tools": deny_destructive,
+            **({"command_rules": rules} if rules is not None else {})}
+
+
+class CommandTestBody(BaseModel):
+    command: str
+    command_rules: dict | None = None   # unsaved rules from the editor; None = the org's saved rules
+    user_id: str = ""                   # also apply this person's own rules
+
+
+@router.post("/code-policy/test")
+def test_command(body: CommandTestBody, admin: dict = Depends(admin_auth)):
+    """What the commands policy would do with one command: allow, ask or block,
+    and which rule decided. The same matcher the desktop enforces with
+    (app/command_rules.py is a copy of the desktop's)."""
+    cmd = (body.command or "")[:2000]
+    with db() as con:
+        oid = _caller_org(con, admin)
+        from . import policy as _policy
+        if body.command_rules is not None:
+            org_rules = _validate_command_rules(body.command_rules)
+        else:
+            org_rules = _policy._tier_command_rules(_policy.org_policy(con, oid) or {})
+        rules = org_rules
+        if body.user_id:
+            _assert_user_in_org(con, body.user_id, oid)
+            rules = _cmd_rules.merge(org_rules, _policy._tier_command_rules(_policy.user_code_policy(con, body.user_id) or {}))
+    return _cmd_rules.decide(rules, cmd)
 
 
 # ── Devices (per-device license revocation) ──────────────────────────────────

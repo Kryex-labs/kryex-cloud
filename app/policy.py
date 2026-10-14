@@ -833,7 +833,19 @@ def user_code_policy(con, user_id: str) -> dict:
     for k in _ORG_POLICY_LIST_KEYS:
         if isinstance(kc.get(k), list):
             out[k] = [str(x) for x in kc[k] if isinstance(x, str)]
+    if isinstance(kc.get("command_rules"), dict):
+        from . import command_rules as _cr
+        out["command_rules"] = _cr.normalize(kc["command_rules"])
     return out
+
+
+def _tier_command_rules(pol: dict) -> dict:
+    """One tier's command rules: its own, or what its older single
+    'destructive commands' switch means as rules."""
+    from . import command_rules as _cr
+    if isinstance(pol.get("command_rules"), dict):
+        return _cr.normalize(pol["command_rules"])
+    return _cr.from_legacy("run_command" in (pol.get("deny_destructive_tools") or []))
 
 
 def effective_code_policy(con, org_id: str, user_id: str) -> dict:
@@ -867,6 +879,20 @@ def effective_code_policy(con, org_id: str, user_id: str) -> dict:
         if merged:
             result[k] = sorted(merged)
 
+    # Command rules (app/command_rules.py). Sent only once some tier has
+    # actually saved them, so an org still on the older single switch keeps
+    # exactly its old behaviour on every client. Once present, each tier
+    # without its own rules contributes what its older switch meant, and the
+    # stricter side wins per category. Older desktops don't read command
+    # rules: they still get the older switch whenever a category it covered
+    # is set to block.
+    if "command_rules" in org_pol or "command_rules" in usr_pol:
+        from . import command_rules as _cr
+        rules = _cr.merge(_tier_command_rules(org_pol), _tier_command_rules(usr_pol))
+        result["command_rules"] = rules
+        if _cr.legacy_destructive(rules):
+            result["deny_destructive_tools"] = sorted(set(result.get("deny_destructive_tools") or []) | {"run_command"})
+
     return result
 
 
@@ -893,6 +919,9 @@ def org_policy(con, org_id: str) -> dict:
         for k in _ORG_POLICY_LIST_KEYS:
             if isinstance(kc.get(k), list):
                 out[k] = [str(x) for x in kc[k] if isinstance(x, str)]
+        if isinstance(kc.get("command_rules"), dict):
+            from . import command_rules as _cr
+            out["command_rules"] = _cr.normalize(kc["command_rules"])
         return out
     except Exception:
         return {}

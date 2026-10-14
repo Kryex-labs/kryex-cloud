@@ -2019,8 +2019,10 @@ def local_tool_denied(body: dict, user: dict = Depends(license_user)):
     # rather than rejecting the request — this endpoint only records what
     # already happened locally, it has no basis to validate that value.
     basis = str(body.get("basis") or "deny_all")
-    if basis not in ("deny_all", "deny_destructive"):
+    if basis not in ("deny_all", "deny_destructive", "command_rule"):
         basis = "deny_all"
+    # command_rule: which admin rule refused it (a category id or a custom pattern).
+    rule = str(body.get("rule") or "")[:120] if basis == "command_rule" else ""
     if not tool:
         raise HTTPException(400, "tool required")
     with db() as con:
@@ -2028,7 +2030,7 @@ def local_tool_denied(body: dict, user: dict = Depends(license_user)):
         _policy.audit_event(
             con, "agent", user.get("email", user["sub"]), "tool.decision",
             {"tool": tool, "decision": "deny", "reason": reason,
-             "op_class": "local", "basis": basis},
+             "op_class": "local", "basis": basis, **({"rule": rule} if rule else {})},
             org_id=str(user.get("org_id") or "") or _policy.DEFAULT_ORG,
             session_id=session_id)
     return {"ok": True}
