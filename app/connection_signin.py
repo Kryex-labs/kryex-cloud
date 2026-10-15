@@ -191,6 +191,21 @@ def user_creds(con, cid: str, uid: str, org_id: str, creds: dict, ctype: str = "
     return _need_signin(con, cid, uid, org_id, bool(row))
 
 
+def peek_creds(con, cid: str, uid: str, org_id: str, creds: dict, ctype: str):
+    """The person's own login, if they have one saved -- no sign-in link, no
+    refresh (used only to read the database catalog, e.g. view definitions)."""
+    if person_mode(ctype, creds) != "credentials":
+        return None
+    row = _token_row(con, cid, uid)
+    if not row or row[1] != "active":
+        return None
+    try:
+        login = crypto_vault.decrypt_secret(con, org_id, row[0]).get("login") or {}
+    except crypto_vault.VaultError:
+        return None
+    return {**creds, **login} if login else None
+
+
 def mark_rejected(con, cid: str, uid: str, error: str):
     """The platform refused the person's token (revoked, user removed): ask them to sign in again."""
     con.run("""update kryex.user_connection_tokens set status = 'reauth', last_error = :e, updated_at = now()

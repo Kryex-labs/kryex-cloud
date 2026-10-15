@@ -90,7 +90,7 @@ def _mysql_connect(creds: dict, timeout=10):
         autocommit=True)
 
 
-def db_execute(ctype: str, creds: dict, sql: str, row_cap: int = 200) -> dict:
+def db_execute(ctype: str, creds: dict, sql: str, row_cap: int = 200, read_only: bool = False) -> dict:
     """Execute SQL against a registered connection of any supported type.
     Returns the tool-proxy result shape: {ok, columns, rows, row_count,
     truncated} on success, {ok: False, error} on failure. Never raises."""
@@ -104,20 +104,36 @@ def db_execute(ctype: str, creds: dict, sql: str, row_cap: int = 200) -> dict:
         if fam == "pg":
             con = pg_connect(creds)
             try:
+                if read_only:
+                    # A call graded READ runs where the database itself refuses
+                    # any write (sql_guard layer 4) -- even one hidden in a function.
+                    con.run("START TRANSACTION READ ONLY")
                 rows = con.run(sql)
                 cols = [c["name"] for c in (con.columns or [])]
                 rc = (con.row_count if con.row_count is not None
                       and con.row_count >= 0 else len(rows or []))
+                if read_only:
+                    try:
+                        con.run("ROLLBACK")
+                    except Exception:
+                        pass
             finally:
                 con.close()
         else:
             con = _mysql_connect(creds)
             try:
                 cur = con.cursor()
+                if read_only:
+                    cur.execute("START TRANSACTION READ ONLY")
                 cur.execute(sql)
                 cols = [d[0] for d in (cur.description or [])]
                 rows = list(cur.fetchall()) if cur.description else []
                 rc = cur.rowcount if cur.rowcount >= 0 else len(rows)
+                if read_only:
+                    try:
+                        con.rollback()
+                    except Exception:
+                        pass
                 cur.close()
             finally:
                 con.close()
@@ -339,11 +355,15 @@ def _strip_sql(sql: str) -> str:
     return "".join(out)
 
 
-def classify_sql(sql: str) -> str:
+def classify_sql(sql: str, ctype: str | None = None) -> str:
     """Return 'read' | 'write' | 'admin' for a SQL string (multi-statement =
     the most privileged class of any statement — one governed call can't
-    smuggle a DROP behind a SELECT)."""
-    stmts = sql_statements(sql)
+    smuggle a DROP behind a SELECT). ctype picks the parser's SQL dialect."""
+    return classify_statements(sql_statements(sql, ctype))
+
+
+def classify_statements(stmts: list) -> str:
+    """The op class ('read' | 'write' | 'admin') of an already-analyzed call."""
     if not stmts:
         return "admin"
     worst = "read"
@@ -382,10 +402,18 @@ def _kw_operation(kw: str) -> str:
     return _KW_OPERATION.get(kw, "other")     # unknown verb -> 'other' (an ADMIN class): fail closed
 
 
-def sql_statements(sql: str) -> list:
-    """Each statement's operations and the identifiers it mentions:
-    [{"ops": {"read", ...}, "idents": {"public.orders", "orders", ...}}].
-    Comments and string literals are stripped first (see _strip_sql)."""
+def sql_statements(sql: str, ctype: str | None = None) -> list:
+    """Each statement's operations, the identifiers it mentions and the
+    functions it calls: [{"ops", "idents", "functions", "opaque", "parsed"}].
+    Read by a real SQL parser AND the keyword tokenizer below, stricter wins
+    (app/sql_guard.py has the layers)."""
+    from . import sql_guard
+    return sql_guard.analyze(sql, ctype)
+
+
+def _tokenizer_statements(sql: str) -> list:
+    """The keyword reading: each statement's operations and the identifiers it
+    mentions. Comments and string literals are stripped first (_strip_sql)."""
     out = []
     for stmt in _strip_sql(sql or "").split(";"):
         words = stmt.split()
@@ -411,6 +439,12 @@ def sql_statements(sql: str) -> list:
                 base = w.strip("(),")
                 if base in ("insert", "update", "delete", "merge"):
                     ops.add(_kw_operation(base))
+        elif kw == "explain" and "analyze" in [w.strip("(),") for w in lowered[1:4]]:
+            # EXPLAIN ANALYZE really runs the statement: grade what it runs.
+            inner = next((w.strip("(),") for w in lowered[1:]
+                          if w.strip("(),") not in ("analyze", "verbose", "buffers", "costs", "timing", "format",
+                                                     "true", "false", "on", "off", "json", "text", "summary", "")), "")
+            ops.add(_kw_operation(inner) if inner else "other")
         else:
             ops.add(_kw_operation(kw))
             if kw == "select" and "into" in lowered:
@@ -497,7 +531,8 @@ def evaluate_tool_rule(rules: dict, tool: str, personal: bool = False) -> dict:
             + f"{who} on this connection"}
 
 
-def evaluate_sql_rules(rules: dict, sql: str, personal: bool = False) -> dict:
+def evaluate_sql_rules(rules: dict, sql: str, personal: bool = False, ctype: str | None = None,
+                       statements: list | None = None, view_bases: dict | None = None) -> dict:
     """The connection's own rules for one SQL call, independent of grants:
     {"action": "allow"|"ask"|"block", "reason": str}. Stricter always wins,
     across every statement in the call. personal: the rules set for this one
@@ -513,17 +548,28 @@ def evaluate_sql_rules(rules: dict, sql: str, personal: bool = False) -> dict:
         if _ACTION_RANK[a] > _ACTION_RANK[action]:
             action, reason = a, why
 
-    for st in sql_statements(sql):
+    for st in (statements if statements is not None else sql_statements(sql, ctype)):
         changes = any(op != "read" for op in st["ops"])
+        idents = set(st["idents"])
+        for name in list(idents):
+            # A view names the tables behind it (sql_guard.view_bases).
+            idents |= (view_bases or {}).get(name, set())
         for op in st["ops"]:
             a = op_rules.get(op, "allow")
             if a != "allow":
                 bump(a, f"{SQL_OPERATION_LABELS[op]} "
                         + ("is blocked" if a == "block" else "needs an admin's approval")
                         + f"{who} on this connection")
+        if st.get("opaque") and table_rules:
+            # A function Kryex can't see inside could touch a protected table.
+            # Reads run in a read-only transaction, so only reading an
+            # off-limits table (or any change) is in question.
+            if changes or any(t["rule"] == "blocked" for t in table_rules):
+                bump("ask", "the statement calls a function Kryex can't see inside, and this connection has "
+                            f"protected tables{who}")
         for t in table_rules:
             name = t["name"]
-            if name not in st["idents"]:
+            if name not in idents:
                 continue
             if t["rule"] == "blocked":
                 bump("block", f"table '{name}' is off limits{who} on this connection")

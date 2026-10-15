@@ -2030,16 +2030,29 @@ def tool_call(body: dict, user: dict = Depends(license_user)):
                                           org_policy=tool_org_policy or "allowed")
 
         sql = str(args.get("sql") or "")
-        required = _policy.classify_sql(sql) if tool == "query" else "admin"
+        # Read once, by the parser and the tokenizer (app/sql_guard.py).
+        stmts = _policy.sql_statements(sql, ctype) if tool == "query" else []
+        required = _policy.classify_statements(stmts) if tool == "query" else "admin"
         d = _policy.resolve(con, user["sub"], cid, required,
                             tool_row_id=tool_id)
+        # Table rules see through views: resolve the names this call reads to
+        # the tables behind them (only when there are table rules to apply).
+        vbases = {}
+        if tool == "query" and ((conn_rules or {}).get("tables") or my_rules.get("tables")):
+            from . import sql_guard as _sql_guard, connection_signin as _signin
+            view_creds = (_signin.peek_creds(con, cid, user["sub"], str(conn_org), creds, ctype)
+                          if _signin.person_mode(ctype, creds) else creds)
+            if view_creds:
+                vbases = _sql_guard.view_bases(ctype, view_creds, set().union(*(s["idents"] for s in stmts)) if stmts else set(),
+                                               cache_key=f"{cid}:{view_creds.get('user') or ''}")
         # The connection's own admin rules (Connections > Tools): a ceiling
         # over the grant -- block an operation or a table, or hold it for an
         # admin, whatever the person's capability.
         d, org_blocked = _policy.apply_tool_policy(
             d, tool_org_policy or "allowed",
-            _policy.stricter(_policy.evaluate_sql_rules(conn_rules or {}, sql),
-                             _policy.evaluate_sql_rules(my_rules, sql, personal=True)) if tool == "query" else tool_rule)
+            _policy.stricter(_policy.evaluate_sql_rules(conn_rules or {}, sql, statements=stmts, view_bases=vbases),
+                             _policy.evaluate_sql_rules(my_rules, sql, personal=True, statements=stmts, view_bases=vbases))
+            if tool == "query" else tool_rule)
 
         base = {"connection": cname, "tool": tool, "op_class": required,
                 "capability": d["capability"], "reason": d["reason"]}
@@ -2118,7 +2131,9 @@ def tool_call(body: dict, user: dict = Depends(license_user)):
         # ALLOW — execute against the registered database. db_execute
         # dispatches by connection type (postgres family via pg8000, mysql
         # family via pymysql) and never raises.
-        result = _policy.db_execute(ctype, exec_creds, sql, row_cap=_ROW_CAP)
+        # A call graded READ runs in a read-only transaction: the database
+        # itself refuses any write in it (sql_guard layer 4).
+        result = _policy.db_execute(ctype, exec_creds, sql, row_cap=_ROW_CAP, read_only=(required == "read"))
         if exec_creds is not creds and not result.get("ok") and _login_refused(str(result.get("error"))):
             from . import connection_signin as _signin
             _signin.mark_rejected(con, cid, user["sub"], str(result.get("error")))

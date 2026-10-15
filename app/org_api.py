@@ -664,17 +664,17 @@ def test_connection_rules(connection_id: str, body: ConnRulesTestBody, admin: di
     except ValueError as e:
         raise HTTPException(422, str(e))
     sql = (body.sql or "")[:20000]
-    ops = sorted({op for st in policy.sql_statements(sql) for op in st["ops"]},
-                 key=policy.SQL_OPERATIONS.index)
-    ev = policy.evaluate_sql_rules(rules, sql)
+    stmts = policy.sql_statements(sql, ctype)
+    ops = sorted({op for st in stmts for op in st["ops"]}, key=policy.SQL_OPERATIONS.index)
+    ev = policy.evaluate_sql_rules(rules, sql, statements=stmts)
     if body.user_id:
         with db() as con:
             r = con.run("""select rules from kryex.user_connection_rules
                             where connection_id = cast(:c as uuid) and user_id = cast(:u as uuid)""",
                         c=connection_id, u=_person_in_org(con, admin, body.user_id))
         if r:
-            ev = policy.stricter(ev, policy.evaluate_sql_rules(r[0][0] or {}, sql, personal=True))
-    return {"op_class": policy.classify_sql(sql), "operations": ops,
+            ev = policy.stricter(ev, policy.evaluate_sql_rules(r[0][0] or {}, sql, personal=True, statements=stmts))
+    return {"op_class": policy.classify_statements(stmts), "operations": ops,
             "action": ev["action"], "reason": ev["reason"]}
 
 
@@ -2335,7 +2335,8 @@ def decide_approval(body: DecideBody, admin: dict = Depends(admin_auth)):
                      "ok": result.get("ok")},
                     session_id=subject.get("session_id"))
             else:
-                result = signin_err or policy.db_execute(ctype, run_creds, subject.get("sql", ""))
+                result = signin_err or policy.db_execute(ctype, run_creds, subject.get("sql", ""),
+                                                         read_only=subject.get("op_class") == "read")
                 subject = {**subject, "result": result}
                 policy.audit_event(
                     con, "admin", get_current_admin_email(admin), "tool.decision",
