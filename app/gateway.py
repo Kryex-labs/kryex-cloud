@@ -73,7 +73,8 @@ def license_user(authorization: str = Header(...)) -> dict:
         if device_id:
             rows = con.run(
                 """select p.status, d.revoked_at,
-                          p.settings->'kryex_code'->>'local_models_enabled'
+                          p.settings->'kryex_code'->>'local_models_enabled',
+                          d.signed_out_at
                      from kryex.profiles p
                      left join kryex.devices d
                             on d.user_id = p.user_id and d.device_id = :did
@@ -82,7 +83,8 @@ def license_user(authorization: str = Header(...)) -> dict:
         else:
             rows = con.run(
                 """select status, null::timestamptz,
-                          settings->'kryex_code'->>'local_models_enabled'
+                          settings->'kryex_code'->>'local_models_enabled',
+                          null::timestamptz
                      from kryex.profiles where user_id = :uid""",
                 uid=claims["sub"])
     if not rows or rows[0][0] != "active":
@@ -93,6 +95,17 @@ def license_user(authorization: str = Header(...)) -> dict:
     if rows[0][1] is not None:
         raise HTTPException(401, "This device's access has been revoked. "
                                  "Sign in again on an approved device.")
+    # Signed out (Settings > Account on another device, "Log out of all
+    # devices", or signing out here): every license this device got before that
+    # moment stops working. Signing in again issues a newer one.
+    so = rows[0][3]
+    if so is not None:
+        try:
+            iat = float(claims.get("iat") or 0)
+        except (TypeError, ValueError):
+            iat = 0.0
+        if iat <= so.timestamp():
+            raise HTTPException(401, "This device was signed out of your Kryex account. Sign in again to continue.")
     # Read live rather than trusting the JWT's own claim -- an admin toggling
     # this in the console must take effect on this call, not up to
     # LICENSE_TTL_HOURS later when the token happens to be re-exchanged.

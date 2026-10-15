@@ -246,7 +246,18 @@ def _verify_supabase_bearer_remote(token: str) -> dict:
     if r.status_code != 200:
         raise HTTPException(401, "Invalid or expired session")
     u = r.json()
-    return {"user_id": u["id"], "email": u.get("email") or ""}
+    # The sign-in session this token belongs to (GoTrue puts it in the token;
+    # /auth/v1/user just confirmed the token is genuine). A refreshed token keeps
+    # the same session_id; signing in again makes a new one. Settings > Account
+    # uses it to sign a device out for real (see account_api.py).
+    sid = ""
+    try:
+        import base64 as _b64, json as _json
+        part = token.split(".")[1]
+        sid = str(_json.loads(_b64.urlsafe_b64decode(part + "=" * (-len(part) % 4))).get("session_id") or "")
+    except Exception:
+        pass
+    return {"user_id": u["id"], "email": u.get("email") or "", "session_id": sid}
 
 
 def _org_name_for_signup(email: str) -> str:
@@ -324,7 +335,7 @@ def verify_supabase_user(authorization: str = Header(...), request: Request = No
             "select status from kryex.profiles where user_id = :uid", uid=user_id)[0][0]
     if status != "active":
         raise HTTPException(403, "Account suspended")
-    return {"user_id": user_id, "email": email}
+    return {"user_id": user_id, "email": email, "session_id": ident.get("session_id", "")}
 
 
 # ── Licensing ─────────────────────────────────────────────────────────────────
@@ -597,7 +608,27 @@ def license_exchange(body: ExchangeBody | None = None,
             org_id = str(r[0][0]) if r and r[0][0] else ""
         except Exception:
             pass
+        # Signed out of this device (Settings > Account): the ended session can't
+        # quietly get a new license -- only signing in again (a new session) can.
+        sid = str(user.get("session_id") or "")
+        if device_id:
+            try:
+                so = con.run("""select signed_out_session from kryex.devices
+                                 where user_id = :uid and device_id = :did""",
+                             uid=user["user_id"], did=device_id)
+            except Exception:
+                so = []
+            if so and so[0][0] and (not sid or sid == so[0][0]):
+                raise HTTPException(401, "This device was signed out of your Kryex account. Sign in again to continue.")
         is_new_device = _register_device(con, user["user_id"], device_id, b.model_dump(), ip)
+        if device_id:
+            try:
+                con.run("""update kryex.devices
+                              set session_id = nullif(:sid, ''), signed_out_at = null, signed_out_session = null
+                            where user_id = :uid and device_id = :did""",
+                        sid=sid, uid=user["user_id"], did=device_id)
+            except Exception:
+                pass
         # A device that was revoked must not simply re-arm itself by signing in
         # again -- otherwise "revoke" means "log out once", which is not a
         # security control. Clearing it is an explicit admin action.
@@ -837,6 +868,8 @@ from . import connection_signin as _connection_signin  # noqa: E402
 app.include_router(_connection_signin.router)
 from . import inbox_api as _inbox  # noqa: E402
 app.include_router(_inbox.router)
+from . import account_api as _account  # noqa: E402
+app.include_router(_account.router)
 
 from . import connector_health as _connector_health  # noqa: E402
 # Automatic connector checks: a daemon thread, only on Railway (or with
