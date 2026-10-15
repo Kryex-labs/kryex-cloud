@@ -463,13 +463,46 @@ def normalize_connection_rules(raw) -> dict:
         tables.append({"name": name, "rule": t["rule"]})
     if len(tables) > 200:
         raise ValueError("at most 200 table rules")
-    return {"operations": ops, "tables": tables}
+    tools_in = raw.get("tools") or {}
+    if not isinstance(tools_in, dict):
+        raise ValueError("tools must be an object")
+    tools = {}
+    for k, v in tools_in.items():
+        if not isinstance(k, str) or not re.match(r"^[A-Za-z0-9_.:-]{1,128}$", k):
+            raise ValueError(f"'{k}' is not a tool name")
+        if v not in RULE_ACTIONS:
+            raise ValueError(f"tool '{k}': action must be allow, ask or block")
+        if v != "allow":
+            tools[k] = v
+    out = {"operations": ops, "tables": tables}
+    if tools:
+        out["tools"] = tools
+    return out
 
 
-def evaluate_sql_rules(rules: dict, sql: str) -> dict:
+def stricter(a: dict | None, b: dict | None) -> dict:
+    """The stricter of two rule results ({"action", "reason"}); a tie keeps the first."""
+    a = a or {"action": "allow", "reason": ""}
+    b = b or {"action": "allow", "reason": ""}
+    return b if _ACTION_RANK[b["action"]] > _ACTION_RANK[a["action"]] else a
+
+
+def evaluate_tool_rule(rules: dict, tool: str, personal: bool = False) -> dict:
+    """A per-tool action from a rules dict ("tools": {name: action})."""
+    a = ((rules or {}).get("tools") or {}).get(tool, "allow")
+    if a == "allow":
+        return {"action": "allow", "reason": ""}
+    who = " for you" if personal else ""
+    return {"action": a, "reason": f"{tool} " + ("is blocked" if a == "block" else "needs an admin's approval")
+            + f"{who} on this connection"}
+
+
+def evaluate_sql_rules(rules: dict, sql: str, personal: bool = False) -> dict:
     """The connection's own rules for one SQL call, independent of grants:
     {"action": "allow"|"ask"|"block", "reason": str}. Stricter always wins,
-    across every statement in the call."""
+    across every statement in the call. personal: the rules set for this one
+    person (Connections > Access > a person > Rules); the reason says so."""
+    who = " for you" if personal else ""
     rules = rules or {}
     op_rules = rules.get("operations") or {}
     table_rules = rules.get("tables") or []
@@ -487,24 +520,25 @@ def evaluate_sql_rules(rules: dict, sql: str) -> dict:
             if a != "allow":
                 bump(a, f"{SQL_OPERATION_LABELS[op]} "
                         + ("is blocked" if a == "block" else "needs an admin's approval")
-                        + " on this connection")
+                        + f"{who} on this connection")
         for t in table_rules:
             name = t["name"]
             if name not in st["idents"]:
                 continue
             if t["rule"] == "blocked":
-                bump("block", f"table '{name}' is off limits on this connection")
+                bump("block", f"table '{name}' is off limits{who} on this connection")
             elif changes and t["rule"] == "read_only":
-                bump("block", f"table '{name}' is read-only on this connection")
+                bump("block", f"table '{name}' is read-only{who} on this connection")
             elif changes and t["rule"] == "ask_changes":
-                bump("ask", f"changes to table '{name}' need an admin's approval")
+                bump("ask", f"changes to table '{name}' need an admin's approval{who}")
     return {"action": action, "reason": reason}
 
 
-def describe_connection_rules(rules: dict) -> str:
+def describe_connection_rules(rules: dict, personal: bool = False) -> str:
     """One line the agent reads in its manifest, so it doesn't try what an
     admin rule will refuse anyway. '' when there are no rules."""
     rules = rules or {}
+    tools = rules.get("tools") or {}
     ops = rules.get("operations") or {}
     blocked = [SQL_OPERATION_LABELS[o] for o in SQL_OPERATIONS if ops.get(o) == "block"]
     asked = [SQL_OPERATION_LABELS[o] for o in SQL_OPERATIONS if ops.get(o) == "ask"]
@@ -517,7 +551,14 @@ def describe_connection_rules(rules: dict) -> str:
         parts.append({"blocked": f"table {t['name']} off limits",
                       "read_only": f"table {t['name']} read-only",
                       "ask_changes": f"changes to table {t['name']} need approval"}[t["rule"]])
-    return ("Admin rules: " + "; ".join(parts) + ".") if parts else ""
+    tb = sorted(k for k, v in tools.items() if v == "block")
+    ta = sorted(k for k, v in tools.items() if v == "ask")
+    if tb:
+        parts.append("tools blocked: " + ", ".join(tb))
+    if ta:
+        parts.append("tools needing approval: " + ", ".join(ta))
+    label = "Your own rules (set by your admin): " if personal else "Admin rules: "
+    return (label + "; ".join(parts) + ".") if parts else ""
 
 
 def apply_tool_policy(d: dict, org_policy: str, rule: dict | None = None) -> tuple[dict, bool]:
@@ -899,6 +940,10 @@ def build_manifest(con, user_id: str) -> dict:
                for r in pend_rows if r[0]}
     all_grants, tool_to_conn, tools_by_conn = _all_grants_and_tools(
         con, user_id, [cid for cid, *_ in conns])
+    # This person's own rules per connection (migration 044).
+    my_rules = {str(r[0]): r[1] or {} for r in con.run(
+        """select connection_id, rules from kryex.user_connection_rules
+            where user_id = cast(:u as uuid)""", u=user_id)}
     granted, stubs = [], []
     for cid, name, desc, ctype, conn_rules in conns:
         rows = _grants_for_connection(all_grants, tool_to_conn, str(cid))
@@ -941,7 +986,12 @@ def build_manifest(con, user_id: str) -> dict:
                                  "requires_approval": t[6] == "approval"})
         # The connection's own admin rules ride along in the description the
         # agent already reads, so it doesn't attempt what a rule refuses.
-        rules_note = describe_connection_rules(conn_rules)
+        mine = my_rules.get(str(cid)) or {}
+        rules_note = " ".join(x for x in (describe_connection_rules(conn_rules),
+                                          describe_connection_rules(mine, personal=True)) if x)
+        my_tools = mine.get("tools") or {}
+        tool_entries = [dict(t, requires_approval=t["requires_approval"] or my_tools.get(t["name"]) == "ask")
+                        for t in tool_entries if my_tools.get(t["name"]) != "block"]
         entry = {
             "connection": name, "connection_id": str(cid), "type": ctype,
             "description": f"{desc} {rules_note}".strip() if rules_note else desc,
@@ -1182,6 +1232,19 @@ def unsubscribe_manifest_changes(user_id: str, q) -> None:
             subs.remove(q)
             if not subs:
                 _MANIFEST_SUBSCRIBERS.pop(user_id, None)
+
+
+def notify_user_event(user_id: str, event: dict) -> None:
+    """Push an event down the person's live stream (/v1/manifest/stream): today
+    {"type": "approval", "id", "status"} when an admin decides one of their
+    held calls. Desktops that don't know a type ignore it."""
+    with _MANIFEST_SUBSCRIBERS_LOCK:
+        subs = list(_MANIFEST_SUBSCRIBERS.get(str(user_id)) or [])
+    for q in subs:
+        try:
+            q.put_nowait(dict(event))
+        except Exception:
+            pass
 
 
 def notify_manifest_changed(user_id: str) -> None:

@@ -11,6 +11,7 @@ proxy (pure passthrough for OpenAI-compatible upstreams; live translation for
 Anthropic-style upstreams) → record usage + bump quota counter.
 """
 import base64
+import contextvars
 import hashlib
 import json
 import logging
@@ -1381,10 +1382,12 @@ def _find_connection_and_tool(con, ref: str, tool: str, user_id: str):
     # org's same-named connection could shadow theirs). Still one round trip.
     rows = con.run(
         """select c.id, c.name, c.credentials, c.type,
-                  ct.id, ct.status, ct.op_class, c.org_id, ct.org_policy, c.rules
+                  ct.id, ct.status, ct.op_class, c.org_id, ct.org_policy, c.rules, ucr.rules
              from kryex.connections c
              left join kryex.connection_tools ct
                on ct.connection_id = c.id and ct.tool_name = :tool
+             left join kryex.user_connection_rules ucr
+               on ucr.connection_id = c.id and ucr.user_id = cast(:u as uuid)
             where c.status = 'active'
               and (c.name = :ref or cast(c.id as text) = :ref)
               and c.org_id = coalesce((select p.org_id from kryex.profiles p
@@ -1438,7 +1441,7 @@ def manifest_stream(user: dict = Depends(license_user)):
 
 def _browser_tool_call(con, user: dict, cid: str, cname: str, tool: str,
                        args: dict, tool_row_id, creds: dict,
-                       session_id: str | None, org_policy: str = "allowed") -> dict:
+                       session_id: str | None, org_policy: str = "allowed", rule: dict | None = None) -> dict:
     """The browser_mcp counterpart of the SQL path in tool_call() below —
     same decision shapes (denied/pending_approval/allowed), same approval-
     dance and audit_event calls, but classified by _policy.classify_browser_
@@ -1453,7 +1456,7 @@ def _browser_tool_call(con, user: dict, cid: str, cname: str, tool: str,
     url = str(args.get("url") or "")
     required = _policy.classify_browser_action(tool)
     d = _policy.resolve(con, user["sub"], cid, required, tool_row_id=tool_row_id)
-    d, org_blocked = _policy.apply_tool_policy(d, org_policy)
+    d, org_blocked = _policy.apply_tool_policy(d, org_policy, rule)
     base = {"connection": cname, "tool": tool, "op_class": required,
             "capability": d["capability"], "reason": d["reason"]}
 
@@ -1471,16 +1474,7 @@ def _browser_tool_call(con, user: dict, cid: str, cname: str, tool: str,
     if d["decision"] == "approve":
         # Same retry-dedup pattern as the SQL path (see its own comment) —
         # keyed on url instead of sql.
-        existing = con.run(
-            """select id, status, subject from kryex.approvals
-                where kind = 'action_approval'
-                  and requested_by = cast(:uid as uuid)
-                  and subject->>'session_id' = :sid
-                  and subject->>'connection_id' = :cid
-                  and subject->>'tool' = :tool
-                  and subject->>'url' = :url
-                order by id desc limit 1""",
-            uid=user["sub"], sid=session_id or "", cid=cid, tool=tool, url=url)
+        existing = _held_lookup(con, user["sub"], cid, tool, {"url": url})
         if existing:
             eid, estatus, _esubject = existing[0]
             if estatus == "approved":
@@ -1543,7 +1537,7 @@ def _browser_tool_call(con, user: dict, cid: str, cname: str, tool: str,
 
 def _web_research_tool_call(con, user: dict, cid: str, cname: str, tool: str,
                             args: dict, tool_row_id, creds: dict,
-                            session_id: str | None, org_policy: str = "allowed") -> dict:
+                            session_id: str | None, org_policy: str = "allowed", rule: dict | None = None) -> dict:
     """The web_research counterpart of _browser_tool_call just above — same
     decision shapes, same approval-dance, same audit_event calls, classified
     by _policy.classify_web_research_action instead of classify_browser_
@@ -1567,7 +1561,7 @@ def _web_research_tool_call(con, user: dict, cid: str, cname: str, tool: str,
     url = str(args.get("url") or "")
     required = _policy.classify_web_research_action(tool)
     d = _policy.resolve(con, user["sub"], cid, required, tool_row_id=tool_row_id)
-    d, org_blocked = _policy.apply_tool_policy(d, org_policy)
+    d, org_blocked = _policy.apply_tool_policy(d, org_policy, rule)
     # Real gap caught on review, not shipped: GOVERNED-WEB-RESEARCH.md §7
     # documents `query` and `search_backend` as part of every audit
     # payload, but the query text was never actually included here (only
@@ -1598,16 +1592,7 @@ def _web_research_tool_call(con, user: dict, cid: str, cname: str, tool: str,
                     hint="ask your admin, or send /v1/tools/access-request")
 
     if d["decision"] == "approve":
-        existing = con.run(
-            """select id, status, subject from kryex.approvals
-                where kind = 'action_approval'
-                  and requested_by = cast(:uid as uuid)
-                  and subject->>'session_id' = :sid
-                  and subject->>'connection_id' = :cid
-                  and subject->>'tool' = :tool
-                  and subject->>'url' = :url
-                order by id desc limit 1""",
-            uid=user["sub"], sid=session_id or "", cid=cid, tool=tool, url=url)
+        existing = _held_lookup(con, user["sub"], cid, tool, {"url": url, "query": query})
         if existing:
             eid, estatus, _esubject = existing[0]
             if estatus == "approved":
@@ -1634,7 +1619,7 @@ def _web_research_tool_call(con, user: dict, cid: str, cname: str, tool: str,
                returning id""",
             org=_approval_org(con, cid), uid=user["sub"],
             subj=json.dumps({"connection_id": cid, "connection": cname,
-                             "tool": tool, "op_class": required, "url": url,
+                             "tool": tool, "op_class": required, "url": url, "query": query,
                              "session_id": session_id}))
         _notify.new_approval(con, ap[0][0], user)
         _policy.audit_event(
@@ -1671,6 +1656,53 @@ def _web_research_tool_call(con, user: dict, cid: str, cname: str, tool: str,
         dict(base, decision="allow", url=url, grant_id=d.get("grant_id")),
         session_id=session_id)
     return dict(base, decision="allowed", grant_id=d.get("grant_id"))
+
+
+# The approval a retried call names (the desktop passes back the id it was
+# given), set per request in tool_call.
+_REQ_APPROVAL_ID: contextvars.ContextVar = contextvars.ContextVar("kryex_req_approval_id", default=None)
+
+
+def _held_lookup(con, uid: str, cid: str, tool: str, keys: dict) -> list:
+    """The held call this one repeats, as [(id, status, subject)] or [].
+
+    By the approval id the desktop passes back when it has one; otherwise the
+    same person, connection, tool and key (SQL / url / arguments) -- never
+    the session, which changes with every turn (a retry after an approval
+    used to start a NEW approval, the 2026-10-15 live bug). An approved or
+    denied answer is handed out once (delivered_at), so a later identical
+    request asks again; a pending one older than a day has expired."""
+    aid = _REQ_APPROVAL_ID.get()
+    where = " and ".join(f"subject->>'{k}' = :k_{k}" for k in keys)
+    params = {f"k_{k}": ("" if v is None else str(v)) for k, v in keys.items()}
+    if aid:
+        rows = con.run(f"""select id, status, subject from kryex.approvals
+                            where id = :aid and kind = 'action_approval' and requested_by = cast(:uid as uuid)
+                              and subject->>'connection_id' = :cid and subject->>'tool' = :tool
+                              {('and ' + where) if where else ''}""",
+                       aid=int(aid), uid=uid, cid=cid, tool=tool, **params)
+    else:
+        rows = con.run(f"""select id, status, subject from kryex.approvals
+                            where kind = 'action_approval' and requested_by = cast(:uid as uuid)
+                              and subject->>'connection_id' = :cid and subject->>'tool' = :tool
+                              {('and ' + where) if where else ''}
+                              and not (subject ? 'delivered_at')
+                              and (   (status = 'pending' and created_at > now() - interval '24 hours')
+                                   or (status in ('approved', 'denied') and decided_at > now() - interval '2 hours'))
+                            order by id desc limit 1""",
+                       uid=uid, cid=cid, tool=tool, **params)
+    if not rows:
+        return []
+    eid, status, subject = rows[0]
+    if status == "pending" and con.run("select 1 from kryex.approvals where id = :i and created_at < now() - interval '24 hours'", i=eid):
+        con.run("update kryex.approvals set status = 'expired' where id = :i and status = 'pending'", i=eid)
+        return []
+    if status == "expired":
+        return []
+    if status in ("approved", "denied") and not (subject or {}).get("delivered_at"):
+        con.run("""update kryex.approvals set subject = subject || jsonb_build_object('delivered_at', now()::text)
+                    where id = :i""", i=eid)
+    return [(eid, status, subject)]
 
 
 def _org_blocked(con, user: dict, base: dict, session_id: str | None, **extra) -> dict:
@@ -1714,13 +1746,13 @@ def _person_creds(con, cid: str, ctype: str, user: dict, conn_org: str, creds: d
 
 def _api_tool_call(con, user: dict, cid: str, cname: str, tool: str, args: dict,
                    tool_row_id, required: str, creds: dict, session_id: str | None,
-                   org_policy: str, execute, ctype: str = "", conn_org: str = "") -> dict:
+                   org_policy: str, execute, ctype: str = "", conn_org: str = "", rule: dict | None = None) -> dict:
     """A named tool on an HTTPS data source (Datadog): the tool's fixed op
     class against the caller's grant, the tool's org policy over that, then
     the same approval dance as the other paths, then the real call."""
     args_hash = hashlib.sha256(json.dumps(args, sort_keys=True).encode("utf-8")).hexdigest()[:16]
     d = _policy.resolve(con, user["sub"], cid, required, tool_row_id=tool_row_id)
-    d, org_blocked = _policy.apply_tool_policy(d, org_policy)
+    d, org_blocked = _policy.apply_tool_policy(d, org_policy, rule)
     base = {"connection": cname, "tool": tool, "op_class": required,
             "capability": d["capability"], "reason": d["reason"]}
     if org_blocked:
@@ -1736,16 +1768,7 @@ def _api_tool_call(con, user: dict, cid: str, cname: str, tool: str, args: dict,
     if signin_resp:
         return signin_resp
     if d["decision"] == "approve":
-        existing = con.run(
-            """select id, status, subject from kryex.approvals
-                where kind = 'action_approval'
-                  and requested_by = cast(:uid as uuid)
-                  and subject->>'session_id' = :sid
-                  and subject->>'connection_id' = :cid
-                  and subject->>'tool' = :tool
-                  and subject->>'args_hash' = :ah
-                order by id desc limit 1""",
-            uid=user["sub"], sid=session_id or "", cid=cid, tool=tool, ah=args_hash)
+        existing = _held_lookup(con, user["sub"], cid, tool, {"args_hash": args_hash})
         if existing:
             eid, estatus, esubject = existing[0]
             if estatus == "approved" and "result" in (esubject or {}):
@@ -1860,16 +1883,7 @@ def _generic_mcp_tool_call(con, user: dict, cid: str, cname: str, tool: str,
     if d["decision"] == "approve":
         # Byte-for-byte the same approval-dedup pattern as the SQL path,
         # keyed on args_hash instead of a sql string.
-        existing = con.run(
-            """select id, status, subject from kryex.approvals
-                where kind = 'action_approval'
-                  and requested_by = cast(:uid as uuid)
-                  and subject->>'session_id' = :sid
-                  and subject->>'connection_id' = :cid
-                  and subject->>'tool' = :tool
-                  and subject->>'args_hash' = :ah
-                order by id desc limit 1""",
-            uid=user["sub"], sid=session_id or "", cid=cid, tool=tool, ah=args_hash)
+        existing = _held_lookup(con, user["sub"], cid, tool, {"args_hash": args_hash})
         if existing:
             eid, estatus, esubject = existing[0]
             if estatus == "approved" and "result" in (esubject or {}):
@@ -1964,12 +1978,20 @@ def tool_call(body: dict, user: dict = Depends(license_user)):
     session_id = str(body.get("session_id") or "") or None
     if not ref or not tool:
         raise HTTPException(400, "connection and tool required")
+    try:
+        _REQ_APPROVAL_ID.set(int(body["approval_id"]) if body.get("approval_id") else None)
+    except (TypeError, ValueError):
+        _REQ_APPROVAL_ID.set(None)
 
     with db() as con:
         row = _find_connection_and_tool(con, ref, tool, user["sub"])
         if not row:
             raise HTTPException(404, f"unknown connection '{ref}'")
-        cid, cname, creds, ctype, tool_id, tool_status, tool_op_class, conn_org, tool_org_policy, conn_rules = row
+        cid, cname, creds, ctype, tool_id, tool_status, tool_op_class, conn_org, tool_org_policy, conn_rules, my_rules = row
+        # This person's own rules on this connection (Connections > Access > Rules),
+        # on top of the org-wide ones: the stricter wins.
+        my_rules = my_rules or {}
+        tool_rule = _policy.evaluate_tool_rule(my_rules, tool, personal=True)
         cid = str(cid)
         # Every decision audited below belongs to the caller's org.
         _policy.set_audit_org(conn_org)
@@ -1989,18 +2011,18 @@ def tool_call(body: dict, user: dict = Depends(license_user)):
         if ctype == "browser_mcp":
             return _browser_tool_call(con, user, cid, cname, tool, args,
                                       tool_id, creds, session_id,
-                                      org_policy=tool_org_policy or "allowed")
+                                      org_policy=tool_org_policy or "allowed", rule=tool_rule)
 
         if ctype == "web_research":
             return _web_research_tool_call(con, user, cid, cname, tool, args,
                                            tool_id, creds, session_id,
-                                           org_policy=tool_org_policy or "allowed")
+                                           org_policy=tool_org_policy or "allowed", rule=tool_rule)
 
         if ctype == _data_sources.DATADOG:
             return _api_tool_call(con, user, cid, cname, tool, args, tool_id,
                                   tool_op_class if tool_op_class in ("read", "write", "admin") else "admin",
                                   creds, session_id, tool_org_policy or "allowed",
-                                  _data_sources.datadog_call, ctype=ctype, conn_org=str(conn_org))
+                                  _data_sources.datadog_call, ctype=ctype, conn_org=str(conn_org), rule=tool_rule)
 
         if ctype == "generic_mcp":
             return _generic_mcp_tool_call(con, user, cid, cname, tool, args,
@@ -2016,7 +2038,8 @@ def tool_call(body: dict, user: dict = Depends(license_user)):
         # admin, whatever the person's capability.
         d, org_blocked = _policy.apply_tool_policy(
             d, tool_org_policy or "allowed",
-            _policy.evaluate_sql_rules(conn_rules or {}, sql) if tool == "query" else None)
+            _policy.stricter(_policy.evaluate_sql_rules(conn_rules or {}, sql),
+                             _policy.evaluate_sql_rules(my_rules, sql, personal=True)) if tool == "query" else tool_rule)
 
         base = {"connection": cname, "tool": tool, "op_class": required,
                 "capability": d["capability"], "reason": d["reason"]}
@@ -2047,16 +2070,7 @@ def tool_call(body: dict, user: dict = Depends(license_user)):
             # row. Without this, every retry of an approved call spawned a
             # brand-new pending approval forever, and approving one never
             # actually let anything through (the real bug this replaces).
-            existing = con.run(
-                """select id, status, subject from kryex.approvals
-                    where kind = 'action_approval'
-                      and requested_by = cast(:uid as uuid)
-                      and subject->>'session_id' = :sid
-                      and subject->>'connection_id' = :cid
-                      and subject->>'sql' = :held_sql
-                    order by id desc limit 1""",
-                # not "sql=": pg8000's run() takes the statement as its own `sql` argument
-                uid=user["sub"], sid=session_id or "", cid=cid, held_sql=sql[:2000])
+            existing = _held_lookup(con, user["sub"], cid, "query", {"sql": sql[:2000]})
             if existing:
                 eid, estatus, esubject = existing[0]
                 if estatus == "approved" and "result" in (esubject or {}):
@@ -2115,6 +2129,53 @@ def tool_call(body: dict, user: dict = Depends(license_user)):
                  row_count=result.get("row_count")), session_id=session_id)
         return dict(base, decision="allowed", result=result,
                     grant_id=d.get("grant_id"))
+
+
+def _approval_view(r) -> dict:
+    aid, kind, status, subject, created, decided = r
+    subject = subject or {}
+    out = {"id": aid, "kind": kind, "status": status, "connection": subject.get("connection"),
+           "tool": subject.get("tool"), "op_class": subject.get("op_class"),
+           "url": subject.get("url") or None, "query": subject.get("query") or None,
+           "sql": (subject.get("sql") or "")[:2000] or None, "capability": subject.get("capability"),
+           "created_at": created.isoformat() if created else None,
+           "decided_at": decided.isoformat() if decided else None,
+           "delivered": bool(subject.get("delivered_at"))}
+    return out
+
+
+@router.get("/v1/approvals/{approval_id}")
+def my_approval(approval_id: int, user: dict = Depends(license_user)):
+    """One of MY requests: its status (the desktop's fallback check when the
+    live stream missed the decision, e.g. after a restart). No result here:
+    an approved call's result is delivered by retrying the call with its
+    approval_id, so it is audited like any other call."""
+    with db() as con:
+        rows = con.run("""select id, kind, status, subject, created_at, decided_at from kryex.approvals
+                           where id = :i and requested_by = cast(:u as uuid)""", i=approval_id, u=user["sub"])
+        if not rows:
+            raise HTTPException(404, "approval not found")
+        if rows[0][2] == "pending" and con.run(
+                "select 1 from kryex.approvals where id = :i and created_at < now() - interval '24 hours'", i=approval_id):
+            con.run("update kryex.approvals set status = 'expired' where id = :i and status = 'pending'", i=approval_id)
+            rows = con.run("""select id, kind, status, subject, created_at, decided_at from kryex.approvals
+                               where id = :i""", i=approval_id)
+    return _approval_view(rows[0])
+
+
+@router.post("/v1/approvals/{approval_id}/withdraw")
+def withdraw_my_approval(approval_id: int, user: dict = Depends(license_user)):
+    """The person no longer needs it (they stopped the task): a pending
+    request is withdrawn, so no admin approves something nobody is waiting for."""
+    with db() as con:
+        rows = con.run("""update kryex.approvals
+                             set status = 'expired', decided_by = 'requester (withdrawn)', decided_at = now()
+                           where id = :i and requested_by = cast(:u as uuid) and status = 'pending'
+                           returning org_id::text""", i=approval_id, u=user["sub"])
+        if rows:
+            _policy.audit_event(con, "user", user.get("email", user["sub"]), "approval.withdrawn",
+                                {"approval_id": approval_id}, org_id=rows[0][0])
+    return {"ok": True, "withdrawn": bool(rows)}
 
 
 @router.post("/v1/tools/access-request")

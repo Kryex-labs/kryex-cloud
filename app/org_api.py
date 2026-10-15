@@ -645,6 +645,7 @@ class ConnRulesTestBody(BaseModel):
     sql: str
     operations: dict | None = None     # unsaved editor rules; None = the saved ones
     tables: list | None = None
+    user_id: str = ""                  # also apply this person's own rules (saved)
 
 
 @router.post("/connections/{connection_id}/rules/test")
@@ -666,6 +667,13 @@ def test_connection_rules(connection_id: str, body: ConnRulesTestBody, admin: di
     ops = sorted({op for st in policy.sql_statements(sql) for op in st["ops"]},
                  key=policy.SQL_OPERATIONS.index)
     ev = policy.evaluate_sql_rules(rules, sql)
+    if body.user_id:
+        with db() as con:
+            r = con.run("""select rules from kryex.user_connection_rules
+                            where connection_id = cast(:c as uuid) and user_id = cast(:u as uuid)""",
+                        c=connection_id, u=_person_in_org(con, admin, body.user_id))
+        if r:
+            ev = policy.stricter(ev, policy.evaluate_sql_rules(r[0][0] or {}, sql, personal=True))
     return {"op_class": policy.classify_sql(sql), "operations": ops,
             "action": ev["action"], "reason": ev["reason"]}
 
@@ -718,6 +726,75 @@ def _drop_signin_without_access(con, user_id: str, connection_id: str):
         con.run("""delete from kryex.user_connection_tokens
                     where user_id = cast(:u as uuid) and connection_id = cast(:c as uuid)""",
                 u=user_id, c=connection_id)
+
+
+def _person_in_org(con, admin: dict, user_id: str) -> str:
+    try:
+        user_id = str(uuid.UUID(user_id))
+    except ValueError:
+        raise HTTPException(404, "person not found")
+    if not con.run("""select 1 from kryex.profiles where user_id = cast(:u as uuid)
+                       and org_id = cast(:o as uuid)""", u=user_id, o=_caller_org(con, admin)):
+        raise HTTPException(404, "person not found")
+    return user_id
+
+
+@router.get("/connections/{connection_id}/people-rules")
+def connection_people_rules(connection_id: str, admin: dict = Depends(admin_auth)):
+    """Every person's own rules on this connection: {user_id: rules}."""
+    with db() as con:
+        _org_connection(con, admin, connection_id)
+        rows = con.run("""select user_id::text, rules from kryex.user_connection_rules
+                           where connection_id = cast(:c as uuid)""", c=connection_id)
+    return {"rules": {r[0]: policy.normalize_connection_rules(r[1] or {}) for r in rows}}
+
+
+class PersonRulesBody(BaseModel):
+    operations: dict = {}
+    tables: list = []
+    tools: dict = {}
+
+
+@router.post("/connections/{connection_id}/people/{user_id}/rules")
+def set_person_rules(connection_id: str, user_id: str, body: PersonRulesBody, admin: dict = Depends(admin_auth)):
+    """One person's own rules on one connection (stricter of these and the
+    org-wide rules wins on every call). Empty rules remove the row."""
+    try:
+        rules = policy.normalize_connection_rules(
+            {"operations": body.operations, "tables": body.tables, "tools": body.tools})
+    except ValueError as e:
+        raise HTTPException(422, str(e))
+    with db() as con:
+        ctype, name = _org_connection(con, admin, connection_id)
+        uid = _person_in_org(con, admin, user_id)
+        is_sql = ctype in policy.DB_FAMILIES
+        if ctype == "generic_mcp":
+            raise HTTPException(400, "MCP server tools are managed per person on the MCP Servers page")
+        if is_sql and rules.get("tools"):
+            raise HTTPException(422, "a database is governed by operations and tables, not tools")
+        if not is_sql and (rules["operations"] or rules["tables"]):
+            raise HTTPException(422, "operations and tables apply to SQL connections; use tools here")
+        if rules.get("tools"):
+            known = {r[0] for r in con.run("""select tool_name from kryex.connection_tools
+                                               where connection_id = cast(:c as uuid)""", c=connection_id)}
+            unknown = sorted(set(rules["tools"]) - known)
+            if unknown:
+                raise HTTPException(422, f"unknown tool(s): {', '.join(unknown)}")
+        empty = not (rules["operations"] or rules["tables"] or rules.get("tools"))
+        if empty:
+            con.run("""delete from kryex.user_connection_rules
+                        where connection_id = cast(:c as uuid) and user_id = cast(:u as uuid)""", c=connection_id, u=uid)
+        else:
+            con.run("""insert into kryex.user_connection_rules (user_id, connection_id, org_id, rules, updated_by)
+                       values (cast(:u as uuid), cast(:c as uuid), cast(:o as uuid), cast(:r as jsonb), :by)
+                       on conflict (user_id, connection_id) do update
+                          set rules = excluded.rules, updated_by = excluded.updated_by, updated_at = now()""",
+                    u=uid, c=connection_id, o=_caller_org(con, admin), r=json.dumps(rules),
+                    by=get_current_admin_email(admin))
+        policy.audit_event(con, "admin", get_current_admin_email(admin), "connection.person_rules",
+                           {"connection_id": connection_id, "connection": name, "user_id": uid, "rules": rules})
+        policy.bump_manifests(con, [uid])
+    return {"ok": True, "rules": rules}
 
 
 def _bump_all_manifests(con):
@@ -2217,7 +2294,16 @@ def decide_approval(body: DecideBody, admin: dict = Depends(admin_auth)):
                 else:
                     signin_err = {"ok": False, "error": "the person's sign-in to this connection is missing or expired; "
                                                         "they need to sign in again and repeat the request"}
-            if ctype == data_sources.DATADOG:
+            if ctype in (BROWSER_CONN_TYPE, WEB_RESEARCH_CONN_TYPE):
+                # Nothing runs on the server: approving lets the person's own
+                # desktop perform the action when the agent continues.
+                subject = {**subject, "result": {"ok": True, "approved_action": True}}
+                policy.audit_event(
+                    con, "admin", get_current_admin_email(admin), "tool.decision",
+                    {"connection": subject.get("connection"), "tool": subject.get("tool"),
+                     "decision": "allow", "via": "approval", "approval_id": body.id, "url": subject.get("url")},
+                    session_id=subject.get("session_id"))
+            elif ctype == data_sources.DATADOG:
                 result = signin_err or data_sources.datadog_call(run_creds or {}, subject.get("tool", ""), subject.get("args") or {})
                 subject = {**subject, "result": result}
                 policy.audit_event(
@@ -2279,6 +2365,10 @@ def decide_approval(body: DecideBody, admin: dict = Depends(admin_auth)):
         policy.audit_event(con, "admin", get_current_admin_email(admin), "approval.decided",
                            {"approval_id": body.id, "approved": body.approve,
                             "kind": kind})
+        # Live: the person's desktop is waiting on this (it continues the
+        # conversation by itself). Its own check catches anything missed.
+        policy.notify_user_event(uid, {"type": "approval", "id": body.id,
+                                       "status": "approved" if body.approve else "denied", "kind": kind})
         # Tell the person who asked (approved or declined). Background, never raises, never affects this answer.
         notify.approval_answered(con, body.id, uid, kind, subject, body.approve, body.capability)
     return {"ok": True}

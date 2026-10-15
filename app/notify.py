@@ -247,12 +247,17 @@ def new_approval(con, approval_id, user):
         kind, subject, org_id, uid = row[0]
         subject = subject if isinstance(subject, dict) else {}
         email = (user or {}).get("email") or user_email(con, uid)
+        what = subject.get("sql") or subject.get("url") or subject.get("query") or ""
         if kind == "action_approval":
             data = {"request_type": "action", "user_email": email, "name": subject.get("tool") or "an agent action",
-                    "detail": f"On {subject.get('connection') or 'a connection'} ({subject.get('op_class') or 'write'})."}
+                    "detail": f"On {subject.get('connection') or 'a connection'} ({subject.get('op_class') or 'write'}).",
+                    "what": str(what)[:300]}
         else:
             data = {"request_type": "access", "user_email": email, "name": subject.get("connection") or "a connection",
                     "detail": subject.get("capability") or "read", "reason": subject.get("reason") or ""}
+        # The console opens straight on this request (Connections > that connection > Access).
+        data["approval_id"] = approval_id
+        data["connection_id"] = subject.get("connection_id") or ""
         tell_admins(con, org_id, data, ref=f"approval-{approval_id}")
     except Exception as e:
         log.warning("new_approval skipped: %s", e)
