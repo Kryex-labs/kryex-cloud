@@ -1838,7 +1838,7 @@ def _mcp_semaphore(cid: str) -> threading.Semaphore:
 
 def _generic_mcp_tool_call(con, user: dict, cid: str, cname: str, tool: str,
                            args: dict, tool_row_id, required: str,
-                           session_id: str | None, org_policy: str = "allowed") -> dict:
+                           session_id: str | None, org_policy: str = "allowed", rule: dict | None = None) -> dict:
     """Generic-MCP counterpart of the SQL/browser/web_research paths above.
     One real structural difference from all three: `required` here is the
     tool's PRE-APPROVED op_class (an admin decided it once, during
@@ -1857,10 +1857,17 @@ def _generic_mcp_tool_call(con, user: dict, cid: str, cname: str, tool: str,
     if blocked:
         d = {"decision": "deny", "capability": d["capability"], "grant_id": d.get("grant_id"),
              "reason": "this tool is blocked for everyone by your organization's policy"}
+    elif rule and rule.get("action") == "block":
+        blocked = True
+        d = {"decision": "deny", "capability": d["capability"], "grant_id": d.get("grant_id"),
+             "reason": f"blocked by your organization's rules: {rule['reason']}"}
     elif org_policy == "approval" and d["decision"] == "allow":
         d = dict(d, decision="approve", approve_first=True,
                  reason=f"{d['capability'].upper()} allowed — your organization requires an admin "
                         "to approve every call to this tool")
+    elif rule and rule.get("action") == "ask" and d["decision"] == "allow":
+        d = dict(d, decision="approve", approve_first=True,
+                 reason=f"{d['capability'].upper()} allowed — {rule['reason']}")
     base = {"connection": cname, "tool": tool, "op_class": required,
             "capability": d["capability"], "reason": d["reason"]}
 
@@ -1869,7 +1876,7 @@ def _generic_mcp_tool_call(con, user: dict, cid: str, cname: str, tool: str,
             con, "agent", user.get("email", user["sub"]), "tool.decision",
             dict(base, decision="deny", args_hash=args_hash, org_policy="blocked",
                  grant_id=d.get("grant_id")), session_id=session_id)
-        return dict(base, decision="denied",
+        return dict(base, decision="denied", code="tool_blocked",
                     hint="blocked organization-wide by an admin; don't request access or try another way")
 
     if d["decision"] == "deny":
@@ -1991,7 +1998,11 @@ def tool_call(body: dict, user: dict = Depends(license_user)):
         # This person's own rules on this connection (Connections > Access > Rules),
         # on top of the org-wide ones: the stricter wins.
         my_rules = my_rules or {}
-        tool_rule = _policy.evaluate_tool_rule(my_rules, tool, personal=True)
+        # Argument rules (app/arg_rules.py): what's IN this call, org-wide and for this person.
+        from . import arg_rules as _arg_rules
+        arg_rule = _policy.stricter(_arg_rules.evaluate((conn_rules or {}).get("args"), tool, args),
+                                    _arg_rules.evaluate(my_rules.get("args"), tool, args, personal=True))
+        tool_rule = _policy.stricter(_policy.evaluate_tool_rule(my_rules, tool, personal=True), arg_rule)
         cid = str(cid)
         # Every decision audited below belongs to the caller's org.
         _policy.set_audit_org(conn_org)
@@ -2027,7 +2038,7 @@ def tool_call(body: dict, user: dict = Depends(license_user)):
         if ctype == "generic_mcp":
             return _generic_mcp_tool_call(con, user, cid, cname, tool, args,
                                           tool_id, tool_op_class, session_id,
-                                          org_policy=tool_org_policy or "allowed")
+                                          org_policy=tool_org_policy or "allowed", rule=arg_rule)
 
         sql = str(args.get("sql") or "")
         # Read once, by the parser and the tokenizer (app/sql_guard.py).

@@ -511,6 +511,10 @@ def normalize_connection_rules(raw) -> dict:
     out = {"operations": ops, "tables": tables}
     if tools:
         out["tools"] = tools
+    from . import arg_rules as _arg_rules
+    args = _arg_rules.normalize(raw.get("args"))
+    if args:
+        out["args"] = args
     return out
 
 
@@ -1033,8 +1037,11 @@ def build_manifest(con, user_id: str) -> dict:
         # The connection's own admin rules ride along in the description the
         # agent already reads, so it doesn't attempt what a rule refuses.
         mine = my_rules.get(str(cid)) or {}
+        from . import arg_rules as _arg_rules
         rules_note = " ".join(x for x in (describe_connection_rules(conn_rules),
-                                          describe_connection_rules(mine, personal=True)) if x)
+                                          describe_connection_rules(mine, personal=True),
+                                          _arg_rules.describe((conn_rules or {}).get("args")),
+                                          _arg_rules.describe(mine.get("args"), personal=True)) if x)
         my_tools = mine.get("tools") or {}
         tool_entries = [dict(t, requires_approval=t["requires_approval"] or my_tools.get(t["name"]) == "ask")
                         for t in tool_entries if my_tools.get(t["name"]) != "block"]

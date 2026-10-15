@@ -575,7 +575,7 @@ def connection_tools(connection_id: str, admin: dict = Depends(admin_auth)):
     with db() as con:
         ctype, _name = _org_connection(con, admin, connection_id)
         rows = con.run(
-            """select id, tool_name, description, op_class, status, org_policy
+            """select id, tool_name, description, op_class, status, org_policy, schema_json
                  from kryex.connection_tools
                 where connection_id = cast(:c as uuid) order by id""", c=connection_id)
         rules = con.run("select rules from kryex.connections where id = cast(:c as uuid)",
@@ -584,9 +584,9 @@ def connection_tools(connection_id: str, admin: dict = Depends(admin_auth)):
     return {"type": ctype, "sql": is_sql,
             "operations": [{"id": o, "label": policy.SQL_OPERATION_LABELS[o],
                             "op_class": policy.SQL_OPERATION_CLASS[o]} for o in policy.SQL_OPERATIONS] if is_sql else [],
-            "rules": policy.normalize_connection_rules(rules) if is_sql else {"operations": {}, "tables": []},
+            "rules": policy.normalize_connection_rules(rules),
             "tools": [{"id": r[0], "name": r[1], "description": r[2], "op_class": r[3],
-                       "status": r[4], "org_policy": r[5] or "allowed"} for r in rows]}
+                       "status": r[4], "org_policy": r[5] or "allowed", "schema": r[6] or {}} for r in rows]}
 
 
 class ConnToolPolicyBody(BaseModel):
@@ -633,6 +633,10 @@ def set_connection_rules(connection_id: str, body: ConnRulesBody, admin: dict = 
         ctype, name = _org_connection(con, admin, connection_id)
         if ctype not in policy.DB_FAMILIES:
             raise HTTPException(400, "operation rules apply to SQL connections; use per-tool policy for this one")
+        # Argument rules are saved separately (/arg-rules): keep them.
+        prev = con.run("select rules from kryex.connections where id = cast(:c as uuid)", c=connection_id)[0][0] or {}
+        if prev.get("args"):
+            rules = {**rules, "args": prev["args"]}
         con.run("update kryex.connections set rules = cast(:r as jsonb) where id = cast(:c as uuid)",
                 r=json.dumps(rules), c=connection_id)
         policy.audit_event(con, "admin", get_current_admin_email(admin), "connection.rules",
@@ -753,6 +757,7 @@ class PersonRulesBody(BaseModel):
     operations: dict = {}
     tables: list = []
     tools: dict = {}
+    args: list | None = None          # None = keep the person's argument rules as they are
 
 
 @router.post("/connections/{connection_id}/people/{user_id}/rules")
@@ -761,15 +766,22 @@ def set_person_rules(connection_id: str, user_id: str, body: PersonRulesBody, ad
     org-wide rules wins on every call). Empty rules remove the row."""
     try:
         rules = policy.normalize_connection_rules(
-            {"operations": body.operations, "tables": body.tables, "tools": body.tools})
+            {"operations": body.operations, "tables": body.tables, "tools": body.tools, "args": body.args})
     except ValueError as e:
         raise HTTPException(422, str(e))
     with db() as con:
         ctype, name = _org_connection(con, admin, connection_id)
         uid = _person_in_org(con, admin, user_id)
         is_sql = ctype in policy.DB_FAMILIES
-        if ctype == "generic_mcp":
-            raise HTTPException(400, "MCP server tools are managed per person on the MCP Servers page")
+        if body.args is None:
+            prev = con.run("""select rules from kryex.user_connection_rules
+                               where connection_id = cast(:c as uuid) and user_id = cast(:u as uuid)""",
+                           c=connection_id, u=uid)
+            if prev and (prev[0][0] or {}).get("args"):
+                rules = {**rules, "args": prev[0][0]["args"]}
+        if ctype == "generic_mcp" and (rules["operations"] or rules["tables"] or rules.get("tools")):
+            raise HTTPException(400, "MCP server tools are granted per person on the MCP Servers page; "
+                                     "only argument rules can be set here")
         if is_sql and rules.get("tools"):
             raise HTTPException(422, "a database is governed by operations and tables, not tools")
         if not is_sql and (rules["operations"] or rules["tables"]):
@@ -780,7 +792,9 @@ def set_person_rules(connection_id: str, user_id: str, body: PersonRulesBody, ad
             unknown = sorted(set(rules["tools"]) - known)
             if unknown:
                 raise HTTPException(422, f"unknown tool(s): {', '.join(unknown)}")
-        empty = not (rules["operations"] or rules["tables"] or rules.get("tools"))
+        if rules.get("args"):
+            _check_arg_rule_tools(con, connection_id, rules["args"])
+        empty = not (rules["operations"] or rules["tables"] or rules.get("tools") or rules.get("args"))
         if empty:
             con.run("""delete from kryex.user_connection_rules
                         where connection_id = cast(:c as uuid) and user_id = cast(:u as uuid)""", c=connection_id, u=uid)
@@ -794,6 +808,59 @@ def set_person_rules(connection_id: str, user_id: str, body: PersonRulesBody, ad
         policy.audit_event(con, "admin", get_current_admin_email(admin), "connection.person_rules",
                            {"connection_id": connection_id, "connection": name, "user_id": uid, "rules": rules})
         policy.bump_manifests(con, [uid])
+    return {"ok": True, "rules": rules}
+
+
+def _check_arg_rule_tools(con, connection_id: str, rules: list):
+    known = {r[0] for r in con.run("select tool_name from kryex.connection_tools where connection_id = cast(:c as uuid)",
+                                   c=connection_id)}
+    unknown = sorted({r["tool"] for r in rules if r["tool"] != "*"} - known)
+    if unknown:
+        raise HTTPException(422, f"unknown tool(s): {', '.join(unknown)}")
+
+
+class ArgRulesBody(BaseModel):
+    rules: list = []
+
+
+class ArgRulesTestBody(BaseModel):
+    rules: list = []
+    tool: str
+    arguments: dict = {}
+
+
+@router.post("/arg-rules/test")
+def test_arg_rules(body: ArgRulesTestBody, admin: dict = Depends(admin_auth)):
+    """What these argument rules would do to one call -- nothing runs."""
+    from . import arg_rules
+    try:
+        rules = arg_rules.normalize(body.rules)
+    except ValueError as e:
+        raise HTTPException(422, str(e))
+    return arg_rules.evaluate(rules, body.tool, body.arguments)
+
+
+@router.post("/connections/{connection_id}/arg-rules")
+def set_connection_arg_rules(connection_id: str, body: ArgRulesBody, admin: dict = Depends(admin_auth)):
+    """Org-wide argument rules on a connection or MCP server (app/arg_rules.py):
+    allow / ask / block a tool call by what's in its arguments."""
+    from . import arg_rules
+    try:
+        rules = arg_rules.normalize(body.rules)
+    except ValueError as e:
+        raise HTTPException(422, str(e))
+    with db() as con:
+        _ctype, name = _org_connection(con, admin, connection_id)
+        _check_arg_rule_tools(con, connection_id, rules)
+        prev = con.run("select rules from kryex.connections where id = cast(:c as uuid)", c=connection_id)[0][0] or {}
+        nxt = {k: v for k, v in prev.items() if k != "args"}
+        if rules:
+            nxt["args"] = rules
+        con.run("update kryex.connections set rules = cast(:r as jsonb) where id = cast(:c as uuid)",
+                r=json.dumps(nxt), c=connection_id)
+        policy.audit_event(con, "admin", get_current_admin_email(admin), "connection.arg_rules",
+                           {"connection_id": connection_id, "connection": name, "rules": rules})
+        _bump_all_manifests(con)
     return {"ok": True, "rules": rules}
 
 
@@ -2220,6 +2287,11 @@ def list_grants(connection_id: str = "", resource_kind: str = "", admin: dict = 
 def list_approvals(status: str = "pending", admin: dict = Depends(admin_auth)):
     with db() as con:
         oid = _caller_org(con, admin)
+        # A held agent call nobody decided within a day has expired (the
+        # agent was told; the request no longer waits on anyone).
+        con.run("""update kryex.approvals set status = 'expired'
+                    where org_id = cast(:org as uuid) and kind = 'action_approval' and status = 'pending'
+                      and created_at < now() - interval '24 hours'""", org=oid)
         # LIVE GAP closed: zero org filter previously -- any admin could see
         # every org's pending/decided approvals. kryex.approvals.org_id is
         # NOT NULL, now used to scope this to the caller's own org.
@@ -2270,7 +2342,16 @@ def decide_approval(body: DecideBody, admin: dict = Depends(admin_auth)):
             raise HTTPException(404, "approval not found or already decided")
         kind, subject, uid = row[0][0], row[0][1], str(row[0][2])
 
-        if kind == "action_approval" and body.approve:
+        if kind == "action_approval" and body.approve and subject.get("kind") == "connector":
+            from . import connectors as _connectors
+            result = _connectors.run_approved_call(con, subject, uid)
+            subject = {**subject, "result": result}
+            policy.audit_event(con, "admin", get_current_admin_email(admin), "tool.decision",
+                               {"connection": subject.get("connection"), "tool": subject.get("tool"),
+                                "decision": "allow", "via": "approval", "approval_id": body.id,
+                                "args_hash": subject.get("args_hash"), "ok": result.get("ok")},
+                               session_id=subject.get("session_id"))
+        elif kind == "action_approval" and body.approve:
             cid = subject.get("connection_id")
             # Also confirm the held connection still belongs to this org --
             # otherwise a cross-org connection_id could get its SQL executed

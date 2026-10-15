@@ -143,7 +143,13 @@ def _access(con, org_id: str, user_id: str, connector_id: str) -> dict:
                   u=user_id, c=connector_id)
     user_blocked = bool(row and row[0][0])
     user_tools = list(row[0][1] or []) if row else []
-    return {"org_enabled": org_enabled, "user_blocked": user_blocked,
+    ar = con.run("""select (select arg_rules from kryex.org_connector_policy
+                             where org_id = cast(:o as uuid) and connector_id = cast(:c as uuid)),
+                           (select arg_rules from kryex.user_connector_policy
+                             where user_id = cast(:u as uuid) and connector_id = cast(:c as uuid))""",
+                 o=org_id, u=user_id, c=connector_id)[0]
+    return {"org_arg_rules": ar[0] or [], "user_arg_rules": ar[1] or [],
+            "org_enabled": org_enabled, "user_blocked": user_blocked,
             "enabled": org_enabled and not user_blocked,
             "org_denied": org_denied, "user_denied": user_tools,
             "denied": sorted(set(org_denied) | set(user_tools))}
@@ -715,20 +721,43 @@ class ConnectorCallBody(BaseModel):
     tool: str
     arguments: dict = {}
     session_id: str | None = None
+    approval_id: int | None = None     # repeating a call that was held for approval
 
 
 @router.post("/v1/connectors/{slug}/call")
 def call_my_connector(slug: str, body: ConnectorCallBody, user: dict = Depends(license_user)):
+    from . import gateway as _gw
+    _gw._REQ_APPROVAL_ID.set(body.approval_id)
+    with db() as con:
+        return _connector_call(con, slug, user["sub"], user.get("email") or user["sub"], body.tool,
+                               body.arguments, body.session_id, user=user)
+
+
+def run_approved_call(con, subject: dict, uid: str) -> dict:
+    """An admin approved a held connector call: run it now as the person who
+    asked (their own sign-in), skipping only the rule that held it."""
+    email = (con.run("select email from kryex.profiles where user_id = cast(:u as uuid)", u=uid) or [[uid]])[0][0]
+    resp = _connector_call(con, subject.get("connector_slug") or "", uid, email or uid, subject.get("tool") or "",
+                           subject.get("args") or {}, subject.get("session_id"), approved=True)
+    if resp.get("decision") == "allowed":
+        return resp.get("result") or {"ok": True}
+    return {"ok": False, "error": resp.get("reason") or "the call couldn't run"}
+
+
+def _connector_call(con, slug: str, uid: str, actor: str, tool: str, arguments: dict, session_id,
+                    user: dict | None = None, approved: bool = False) -> dict:
     """Runs one tool as the calling user. Decision order (fail closed):
     published -> org enabled -> user connected -> fresh token -> app
     installed (GitHub Apps) -> tool exists (re-listed once if new) -> tool
     not blocked by the org -> execute (one refresh-and-retry if the provider
     rejects the token; failures diagnosed by connector_health). Every
     outcome is audited under the user's org."""
-    uid = user["sub"]
-    actor = user.get("email") or uid
+    class _B:          # the call, as the body the original code reads
+        pass
+    body = _B()
+    body.tool, body.arguments, body.session_id = tool, arguments or {}, session_id
     args_hash = hashlib.sha256(json.dumps(body.arguments, sort_keys=True, default=str).encode()).hexdigest()[:16]
-    with db() as con:
+    if True:
         cat = _published(con, slug)
         org = _user_org(con, uid)
         cat = _effective(cat, _org_app(con, org, cat["id"]))
@@ -774,6 +803,16 @@ def call_my_connector(slug: str, body: ConnectorCallBody, user: dict = Depends(l
         if body.tool in set(denied):
             who = "Your organization has" if body.tool in set(acc["org_denied"]) else "An admin has, for your account,"
             return _deny("tool_blocked", f"{who} blocked '{body.tool}' on {cat['name']}.", op_class)
+
+        # Argument rules (app/arg_rules.py): what's IN this call, org-wide and for this person.
+        if not approved:
+            from . import arg_rules
+            ar = policy.stricter(arg_rules.evaluate(acc.get("org_arg_rules"), body.tool, body.arguments),
+                                 arg_rules.evaluate(acc.get("user_arg_rules"), body.tool, body.arguments, personal=True))
+            if ar["action"] == "block":
+                return _deny("tool_blocked", f"Blocked by your organization's rules: {ar['reason']}.", op_class)
+            if ar["action"] == "ask":
+                return _held_connector_call(con, cat, org, uid, actor, body, op_class, args_hash, ar, user)
 
         headers = {"Authorization": f"{oauth_broker.auth_scheme(fresh['token_type'])} {fresh['access_token']}"}
         started = time.time()
@@ -857,6 +896,40 @@ def call_my_connector(slug: str, body: ConnectorCallBody, user: dict = Depends(l
                             "ok": out["ok"], "latency_ms": latency_ms, "args_hash": args_hash},
                            org_id=org, session_id=body.session_id)
     return {"decision": "allowed", "op_class": op_class, "result": result}
+
+
+def _held_connector_call(con, cat: dict, org: str, uid: str, actor: str, body, op_class: str, args_hash: str,
+                         ar: dict, user: dict | None) -> dict:
+    """An argument rule says Ask: the same held-call flow as governed
+    connections (approval id passed back, delivered once, live push)."""
+    from . import gateway as _gw, notify as _notify
+    ref = f"connector:{cat['id']}"
+    existing = _gw._held_lookup(con, uid, ref, body.tool, {"args_hash": args_hash})
+    base = {"connection": cat["name"], "tool": body.tool, "op_class": op_class, "reason": ar["reason"]}
+    if existing:
+        eid, estatus, esubject = existing[0]
+        if estatus == "approved" and "result" in (esubject or {}):
+            policy.audit_event(con, "user", actor, "connector.call",
+                               {"connector": cat["slug"], "tool": body.tool, "decision": "allow", "via": "approval",
+                                "approval_id": eid, "args_hash": args_hash}, org_id=org, session_id=body.session_id)
+            return dict(base, decision="allowed", result=esubject["result"], approval_id=eid)
+        if estatus == "denied":
+            return dict(base, decision="denied", reason="the held call was denied by an admin", approval_id=eid)
+        return dict(base, decision="pending_approval", approval_id=eid,
+                    hint="still waiting on admin approval")
+    ap = con.run(
+        """insert into kryex.approvals (org_id, kind, subject, requested_by)
+           values (cast(:org as uuid), 'action_approval', cast(:subj as jsonb), cast(:uid as uuid)) returning id""",
+        org=org, uid=uid,
+        subj=json.dumps({"connection_id": ref, "connection": cat["name"], "connector_slug": cat["slug"],
+                         "kind": "connector", "tool": body.tool, "op_class": op_class, "args": body.arguments,
+                         "args_hash": args_hash, "rule": ar.get("rule"), "session_id": body.session_id}))
+    _notify.new_approval(con, ap[0][0], user or {"email": actor})
+    policy.audit_event(con, "user", actor, "connector.call",
+                       {"connector": cat["slug"], "tool": body.tool, "decision": "approve",
+                        "approval_id": ap[0][0], "args_hash": args_hash}, org_id=org, session_id=body.session_id)
+    return dict(base, decision="pending_approval", approval_id=ap[0][0],
+                hint="an approver has been notified")
 
 
 # ── OAuth callback (dispatched from oauth_broker's shared route) ──────────
@@ -967,6 +1040,8 @@ def admin_list_connectors(admin: dict = Depends(admin_auth)):
             f"select {_CATALOG_COLS} from kryex.connector_catalog where status = 'published' order by name")]
         pol = {str(r[0]): (bool(r[1]), list(r[2] or [])) for r in con.run(
             "select connector_id, enabled, denied_tools from kryex.org_connector_policy where org_id = cast(:o as uuid)", o=oid)}
+        argr = {str(r[0]): r[1] or [] for r in con.run(
+            "select connector_id, arg_rules from kryex.org_connector_policy where org_id = cast(:o as uuid)", o=oid)}
         setup = {str(r[0]): {"done_at": r[1].isoformat() if r[1] else None, "done_by": r[2] or ""} for r in con.run(
             """select connector_id, setup_done_at, setup_done_by from kryex.org_connector_policy
                 where org_id = cast(:o as uuid) and setup_done_at is not null""", o=oid)}
@@ -978,8 +1053,10 @@ def admin_list_connectors(admin: dict = Depends(admin_auth)):
         "id": c["id"], "slug": c["slug"], "name": c["name"], "tagline": c["tagline"], "provider": c["provider"],
         "endpoint": c["endpoint"], "made_by": c["made_by"], "logo": c.get("logo") or "",
         "description": c["description"], "category": c["category"],
-        "tools": [{"name": t["name"], "description": t.get("description", ""), "op_class": t.get("op_class", "admin")} for t in c["tools"]],
+        "tools": [{"name": t["name"], "description": t.get("description", ""), "op_class": t.get("op_class", "admin"),
+                   "schema": t.get("schema") or {}} for t in c["tools"]],
         "enabled": pol.get(c["id"], (True, []))[0], "denied_tools": pol.get(c["id"], (True, []))[1],
+        "arg_rules": argr.get(c["id"], []),
         "connected_users": users.get(c["id"], 0),
         "auth_kind": c["auth_kind"],
         "install_required": bool(c.get("install_url")),
@@ -1010,7 +1087,8 @@ def connector_people(connector_id: str, admin: dict = Depends(admin_auth)):
         rows = con.run(
             """select p.user_id::text, p.email, p.status,
                       t.account_label, t.status, t.connected_at, t.last_used_at, t.last_error,
-                      coalesce(u.blocked, false), coalesce(u.blocked_tools, '{}'), u.updated_by, u.updated_at
+                      coalesce(u.blocked, false), coalesce(u.blocked_tools, '{}'), u.updated_by, u.updated_at,
+                      coalesce(u.arg_rules, '[]'::jsonb)
                  from kryex.profiles p
                  left join kryex.user_connector_tokens t on t.user_id = p.user_id and t.connector_id = cast(:c as uuid)
                  left join kryex.user_connector_policy u on u.user_id = p.user_id and u.connector_id = cast(:c as uuid)
@@ -1024,7 +1102,7 @@ def connector_people(connector_id: str, admin: dict = Depends(admin_auth)):
                         "connected": r[3] is not None or r[5] is not None, "account_label": r[3] or "",
                         "connection_status": r[4] or "", "connected_at": iso(r[5]), "last_used_at": iso(r[6]),
                         "last_error": r[7] or "", "blocked": bool(r[8]), "blocked_tools": list(r[9] or []),
-                        "rule_by": r[10] or "", "rule_at": iso(r[11])} for r in rows]}
+                        "rule_by": r[10] or "", "rule_at": iso(r[11]), "arg_rules": r[12] or []} for r in rows]}
 
 
 def _org_member(con, oid: str, user_id: str) -> str:
@@ -1068,7 +1146,11 @@ def connector_person_rule(connector_id: str, user_id: str, body: PersonConnector
         known = {t["name"] for t in cat["tools"]}
         tools = sorted({t for t in body.blocked_tools if t in known})
         if not body.blocked and not tools:
+            # Removed only when nothing else is set for them (argument rules stay).
             con.run("""delete from kryex.user_connector_policy
+                        where user_id = cast(:u as uuid) and connector_id = cast(:c as uuid)
+                          and arg_rules = '[]'::jsonb""", u=user_id, c=connector_id)
+            con.run("""update kryex.user_connector_policy set blocked = false, blocked_tools = '{}', updated_at = now()
                         where user_id = cast(:u as uuid) and connector_id = cast(:c as uuid)""", u=user_id, c=connector_id)
         else:
             con.run("""insert into kryex.user_connector_policy (user_id, connector_id, blocked, blocked_tools, updated_by)
@@ -1083,6 +1165,74 @@ def connector_person_rule(connector_id: str, user_id: str, body: PersonConnector
         revoked = revoke_connection(con, cat, user_id, "admin", admin.get("email") or "admin",
                                     reason="blocked by admin") if body.revoke else {"removed": False, "revoked_at_provider": False}
     return {"ok": True, "blocked": bool(body.blocked), "blocked_tools": tools, **revoked}
+
+
+class ConnectorArgRulesBody(BaseModel):
+    rules: list = []
+
+
+def _connector_for_admin(con, connector_id: str) -> dict:
+    try:
+        import uuid as _uuid
+        connector_id = str(_uuid.UUID(connector_id))
+    except ValueError:
+        raise HTTPException(404, "connector not found")
+    row = con.run(f"select {_CATALOG_COLS} from kryex.connector_catalog where id = cast(:c as uuid)", c=connector_id)
+    if not row:
+        raise HTTPException(404, "connector not found")
+    return _catalog_dict(row[0])
+
+
+def _valid_arg_rules(cat: dict, rules: list) -> list:
+    from . import arg_rules
+    try:
+        rules = arg_rules.normalize(rules)
+    except ValueError as e:
+        raise HTTPException(422, str(e))
+    known = {t["name"] for t in cat["tools"]}
+    unknown = sorted({r["tool"] for r in rules if r["tool"] != "*"} - known)
+    if unknown:
+        raise HTTPException(422, f"unknown tool(s): {', '.join(unknown)}")
+    return rules
+
+
+@router.post("/admin/connectors/{connector_id}/arg-rules")
+def admin_connector_arg_rules(connector_id: str, body: ConnectorArgRulesBody, admin: dict = Depends(admin_auth)):
+    """Org-wide argument rules for a connector: allow / ask / block a tool call
+    by what's in its arguments (app/arg_rules.py)."""
+    with db() as con:
+        oid = _caller_org(con, admin)
+        cat = _connector_for_admin(con, connector_id)
+        rules = _valid_arg_rules(cat, body.rules)
+        con.run("""insert into kryex.org_connector_policy (org_id, connector_id, enabled, denied_tools, arg_rules, updated_by)
+                   values (cast(:o as uuid), cast(:c as uuid), true, '{}', cast(:r as jsonb), :by)
+                   on conflict (org_id, connector_id) do update
+                      set arg_rules = excluded.arg_rules, updated_by = excluded.updated_by, updated_at = now()""",
+                o=oid, c=cat["id"], r=json.dumps(rules), by=admin.get("email") or "admin")
+        policy.audit_event(con, "admin", admin.get("email") or "admin", "connector.arg_rules",
+                           {"connector": cat["slug"], "rules": rules}, org_id=oid)
+    return {"ok": True, "rules": rules}
+
+
+@router.post("/admin/connectors/{connector_id}/people/{user_id}/arg-rules")
+def admin_connector_person_arg_rules(connector_id: str, user_id: str, body: ConnectorArgRulesBody,
+                                     admin: dict = Depends(admin_auth)):
+    """One person's own argument rules for a connector (stricter of theirs and the org's wins)."""
+    with db() as con:
+        oid = _caller_org(con, admin)
+        email = _org_member(con, oid, user_id)
+        cat = _connector_for_admin(con, connector_id)
+        rules = _valid_arg_rules(cat, body.rules)
+        con.run("""insert into kryex.user_connector_policy (user_id, connector_id, blocked, blocked_tools, arg_rules, updated_by)
+                   values (cast(:u as uuid), cast(:c as uuid), false, '{}', cast(:r as jsonb), :by)
+                   on conflict (user_id, connector_id) do update
+                      set arg_rules = excluded.arg_rules, updated_by = excluded.updated_by, updated_at = now()""",
+                u=user_id, c=cat["id"], r=json.dumps(rules), by=admin.get("email") or "admin")
+        con.run("""delete from kryex.user_connector_policy where user_id = cast(:u as uuid) and connector_id = cast(:c as uuid)
+                    and not blocked and blocked_tools = '{}' and arg_rules = '[]'::jsonb""", u=user_id, c=cat["id"])
+        policy.audit_event(con, "admin", admin.get("email") or "admin", "connector.person_arg_rules",
+                           {"connector": cat["slug"], "user_id": user_id, "user": email, "rules": rules}, org_id=oid)
+    return {"ok": True, "rules": rules}
 
 
 @router.post("/admin/connectors/{connector_id}/setup-done")
