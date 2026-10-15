@@ -870,6 +870,8 @@ from . import inbox_api as _inbox  # noqa: E402
 app.include_router(_inbox.router)
 from . import account_api as _account  # noqa: E402
 app.include_router(_account.router)
+from . import my_requests_api as _my_requests  # noqa: E402
+app.include_router(_my_requests.router)
 
 from . import connector_health as _connector_health  # noqa: E402
 # Automatic connector checks: a daemon thread, only on Railway (or with
