@@ -2439,10 +2439,10 @@ def decide_approval(body: DecideBody, admin: dict = Depends(admin_auth)):
 
         con.run(
             """update kryex.approvals
-                  set status = :st, decided_by = 'admin', decided_at = now(),
+                  set status = :st, decided_by = :who, decided_at = now(),
                       subject = cast(:subj as jsonb)
                 where id = :id""",
-            st="approved" if body.approve else "denied", id=body.id,
+            st="approved" if body.approve else "denied", id=body.id, who=get_current_admin_email(admin),
             subj=json.dumps(subject))
         policy.audit_event(con, "admin", get_current_admin_email(admin), "approval.decided",
                            {"approval_id": body.id, "approved": body.approve,
