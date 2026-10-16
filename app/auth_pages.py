@@ -678,6 +678,18 @@ def auth_login(state: str = Query(default=""), mode: str = Query(default="")):
     btn.disabled = true;
     pendingEmail = email;
     try {{
+      // Work email on an SSO domain: sign in through the organization's
+      // identity provider instead of a Kryex password (sign-up too).
+      try {{
+        var sr = await fetch(CLOUD_URL + '/auth/sso/discover?email=' + encodeURIComponent(email));
+        var sd = await sr.json();
+        if (sd && sd.sso) {{
+          setMsg(msgEl, 'Continuing with ' + (sd.label || 'your organization') + '\u2026', true);
+          window.location = CLOUD_URL + '/auth/sso/start?state=' + encodeURIComponent(STATE)
+                          + '&email=' + encodeURIComponent(email);
+          return;
+        }}
+      }} catch (e) {{ /* discovery unavailable: fall through to the normal path */ }}
       if (mode === 'signup') {{
         var r = await fetch(CLOUD_URL + '/signup/request', {{
           method: 'POST', headers: {{'Content-Type':'application/json'}},
@@ -921,8 +933,19 @@ def _finish_github_session(gh_access_token: str) -> dict | None:
     primary = next((e for e in verified if e.get("primary")), None) or (verified[0] if verified else None)
     if not primary or not primary.get("email"):
         return None
-    email = primary["email"].strip().lower()
+    return mint_session_for_email(primary["email"].strip().lower())
 
+
+def mint_session_for_email(email: str) -> dict | None:
+    """A real Supabase session for an email address the CALLER has already
+    verified (GitHub's verified primary email, or an SSO identity whose token
+    and domain app/sso.py checked). Admin generate_link(magiclink) + an
+    immediate /auth/v1/verify: creates the account for a new email, or signs
+    in the existing one. Returns the session dict, or None (never partial).
+    Never call this for an address nobody verified."""
+    email = (email or "").strip().lower()
+    if not email:
+        return None
     from .admin_api import _supabase_admin_headers
     try:
         gl = requests.post(f"{SUPABASE_URL}/auth/v1/admin/generate_link",

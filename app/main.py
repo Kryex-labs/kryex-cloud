@@ -654,6 +654,12 @@ def license_exchange(body: ExchangeBody | None = None,
         # Signed out of this device (Settings > Account): the ended session can't
         # quietly get a new license -- only signing in again (a new session) can.
         sid = str(user.get("session_id") or "")
+        # "Require SSO" (app/sso.py): only sessions created through the
+        # organization's single sign-on get a licence (org admins excepted).
+        from . import sso as _sso
+        _sso_msg = _sso.sso_gate(con, user["user_id"], sid)
+        if _sso_msg:
+            raise HTTPException(403, _sso_msg)
         if device_id:
             try:
                 so = con.run("""select signed_out_session from kryex.devices
@@ -905,6 +911,8 @@ app.include_router(_platform.router)
 app.include_router(_feedback.user_router)
 app.include_router(_feedback.platform_router)
 app.include_router(_auth_pages.router)
+from . import sso as _sso_mod              # noqa: E402
+app.include_router(_sso_mod.router)
 app.include_router(_oauth_broker.router)
 app.include_router(_connectors.router)
 from . import connection_signin as _connection_signin  # noqa: E402
