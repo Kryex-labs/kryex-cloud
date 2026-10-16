@@ -29,7 +29,7 @@ call; nothing here can raise into a request.
 from __future__ import annotations
 
 import logging
-import os
+import os
 from . import deploy_env as _deploy_env
 import re
 import threading
@@ -119,7 +119,7 @@ def _refresh_open(con) -> None:
 
 
 def enabled() -> bool:
-    """Active on Railway (production), or where KRYEX_MODEL_HEALTH=1. Off in local
+    """Active on the real server (Railway / Cloud Run), or where KRYEX_MODEL_HEALTH=1. Off in local
     runs and tests by default, so a test that fakes upstream errors can never
     write incidents into the real database or email staff."""
     flag = os.environ.get("KRYEX_MODEL_HEALTH")

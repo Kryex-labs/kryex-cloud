@@ -27,7 +27,7 @@ Pieces:
                               with a person's token for "Test connection")
   start()                  -> the automatic check, every few hours, on one
                               worker at a time (advisory lock), only where
-                              KRYEX_CONNECTOR_HEALTH=1 or on Railway
+                              KRYEX_CONNECTOR_HEALTH=1 or on the real server (Railway / Cloud Run)
 
 Nothing here raises into a request path.
 """
@@ -317,7 +317,7 @@ def _loop():
 
 
 def start():
-    """FastAPI startup hook. Off unless on Railway (or KRYEX_CONNECTOR_HEALTH=1)."""
+    """FastAPI startup hook. Off unless on the real server (deploy_env.on_server) or KRYEX_CONNECTOR_HEALTH=1."""
     global _started
     if _started or not _enabled():
         return
