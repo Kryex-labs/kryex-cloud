@@ -500,8 +500,42 @@ def _gc_signup_otp() -> None:
                 f"where created_at < now() - interval '{_SIGNUP_OTP_TTL_MIN} minutes'")
 
 
+# Abuse guard for the public sign-up endpoints: each request creates a
+# Supabase account and/or sends an email, so without a limit anyone could
+# mass-create accounts or flood an inbox. In-memory sliding windows are
+# enough because Kryex Cloud runs as a single instance; limits are generous
+# so real people never notice them.
+_SIGNUP_LIMITS = {"email": (5, 3600), "ip": (30, 3600)}   # (max requests, window seconds)
+_signup_hits: dict = {}
+_signup_hits_lock = __import__("threading").Lock()
+
+
+def _client_ip(request) -> str:
+    if request is None:            # called directly (scripts/tests), not over HTTP
+        return "direct"
+    fwd = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+    return fwd or (request.client.host if request.client else "") or "unknown"
+
+
+def _signup_rate_check(request: Request, email: str) -> None:
+    now = time.time()
+    keys = [("email", email), ("ip", _client_ip(request))]
+    with _signup_hits_lock:
+        for kind, val in keys:
+            limit, window = _SIGNUP_LIMITS[kind]
+            hits = [t for t in _signup_hits.get((kind, val), []) if now - t < window]
+            _signup_hits[(kind, val)] = hits
+            if len(hits) >= limit:
+                raise HTTPException(429, "Too many sign-up attempts. Please wait a while and try again.")
+        for kind, val in keys:
+            _signup_hits[(kind, val)].append(now)
+        if len(_signup_hits) > 50_000:      # keep memory bounded
+            for k in [k for k, v in _signup_hits.items() if not v or now - v[-1] > 3600]:
+                _signup_hits.pop(k, None)
+
+
 @app.post("/signup/request")
-def signup_request(body: SignupRequestBody):
+def signup_request(body: SignupRequestBody, request: Request = None):
     """Creates a Supabase account and emails a verification CODE (not a
     clickable link) -- routed the same reliable way every invite/reset email
     in this codebase already is, NOT Supabase's own /auth/v1/signup, which
@@ -538,6 +572,7 @@ def signup_request(body: SignupRequestBody):
     email = body.email.strip().lower()
     if not email or "@" not in email:
         raise HTTPException(422, "valid email required")
+    _signup_rate_check(request, email)
     if body.password and len(body.password) < 8:
         raise HTTPException(422, "password must be at least 8 characters")
     password = body.password or secrets.token_urlsafe(24)
@@ -572,11 +607,12 @@ class ResendOtpBody(BaseModel):
 
 
 @app.post("/signup/resend-otp")
-def signup_resend_otp(body: ResendOtpBody):
+def signup_resend_otp(body: ResendOtpBody, request: Request = None):
     """Re-sends the SAME code from the cache above -- deliberately not a
     fresh generate_link call (see the cache's docstring for why that's
     rejected outright by Supabase for a still-unconfirmed user)."""
     email = body.email.strip().lower()
+    _signup_rate_check(request, email)
     _gc_signup_otp()
     with db() as con:
         row = con.run("select otp from kryex.pending_signup_otp where email = :e", e=email)
