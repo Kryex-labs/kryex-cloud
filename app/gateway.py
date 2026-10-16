@@ -1644,8 +1644,29 @@ def _web_research_tool_call(con, user: dict, cid: str, cname: str, tool: str,
                          "approval or continue with something else")
 
     # ALLOW on capability — 'fetch' still needs BOTH the domain policy and
-    # the independent SSRF guard before it's actually clear to go; 'search'
-    # has no target URL of its own to check.
+    # the independent SSRF guard before it's actually clear to go. 'search'
+    # has no result URL, but it does reach the search backend: in "blocked"
+    # mode (no external browsing) that is only allowed when the backend is
+    # the org's own local endpoint (SearXNG / custom on localhost) -- before,
+    # search kept going out to DuckDuckGo even with browsing blocked.
+    if tool == "search" and (creds or {}).get("domain_mode") == "blocked":
+        backend = (creds or {}).get("search_backend", "ddgs")
+        target = ""
+        if backend == "searxng":
+            target = (creds or {}).get("searxng_url") or ""
+        elif backend == "custom":
+            target = (creds or {}).get("endpoint_url") or ""
+        local = False
+        if target and (creds or {}).get("allow_localhost", True):
+            from urllib.parse import urlparse as _up
+            local = (_up(target).hostname or "").lower() in _policy._LOCALHOST_HOSTS
+        if not local:
+            reason = "policy mode is blocked — web search to an external service is not permitted"
+            _policy.audit_event(
+                con, "agent", user.get("email", user["sub"]), "tool.decision",
+                dict(base, decision="deny", domain_reason=reason,
+                     grant_id=d.get("grant_id")), session_id=session_id)
+            return dict(base, decision="denied", reason=reason)
     if tool == "fetch" and url:
         domain = _policy.browser_domain_check(creds, url)
         if not domain["allowed"]:
