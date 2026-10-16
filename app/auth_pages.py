@@ -339,7 +339,7 @@ def _password_field_html(field_id: str, label: str, placeholder: str = "") -> st
 
 
 @router.get("/auth/login", response_class=HTMLResponse)
-def auth_login(state: str = Query(default="")):
+def auth_login(state: str = Query(default=""), mode: str = Query(default="")):
     with db() as con:
         exists = con.run("select 1 from kryex.pending_auth_sessions where state = :s", s=state) if state else []
     if not state or not exists:
@@ -609,6 +609,8 @@ def auth_login(state: str = Query(default="")):
   var STATE = {json.dumps(state)};
   var $ = function(id) {{ return document.getElementById(id); }};
   var mode = 'signin';   // 'signin' | 'signup'
+  // ?mode=signup (the desktop's "Create account") opens on the sign-up view.
+  var INITIAL_MODE = {json.dumps("signup" if mode == "signup" else "signin")};
   var pendingEmail = '';
   var verifiedTokens = null;   // {{access_token, refresh_token, expires_in}} — held between
                                 // the OTP step and the password step for a NEW account.
@@ -647,6 +649,7 @@ def auth_login(state: str = Query(default="")):
     setMsg($('msg-email'), '', false);
   }}
   $('btn-switch-mode').addEventListener('click', function() {{ setMode(mode === 'signup' ? 'signin' : 'signup'); }});
+  if (INITIAL_MODE === 'signup') setMode('signup');
 
   async function completeSession(access_token, refresh_token, expires_in) {{
     showView('view-wait');
