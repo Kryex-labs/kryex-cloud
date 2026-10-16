@@ -1031,7 +1031,9 @@ def direct_oauth_callback(provider: str, code: str = Query(default=""), state: s
 
     if not _store_completed_session(state, sd["access_token"], sd.get("refresh_token", ""), sd.get("expires_in")):
         return RedirectResponse(f"{KRYEX_CLOUD_URL}/auth/error?reason=Sign-in+session+expired+%E2%80%94+try+again")
-    return RedirectResponse(f"{KRYEX_CLOUD_URL}/auth/verified?oauth=1")
+    from . import console_auth
+    back = console_auth.console_redirect_for(state)   # "Continue with Google" on the admin console
+    return RedirectResponse(back or f"{KRYEX_CLOUD_URL}/auth/verified?oauth=1")
 
 
 class OAuthInitBody(BaseModel):

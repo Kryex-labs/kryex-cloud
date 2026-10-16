@@ -913,6 +913,10 @@ app.include_router(_feedback.platform_router)
 app.include_router(_auth_pages.router)
 from . import sso as _sso_mod              # noqa: E402
 app.include_router(_sso_mod.router)
+from . import console_auth as _console_auth  # noqa: E402
+_console_auth.register_mfa_routes(_console_auth.router, "/admin", _admin.admin_auth)
+_console_auth.register_mfa_routes(_console_auth.router, "/platform", _platform.platform_admin_auth)
+app.include_router(_console_auth.router)
 app.include_router(_oauth_broker.router)
 app.include_router(_connectors.router)
 from . import connection_signin as _connection_signin  # noqa: E402

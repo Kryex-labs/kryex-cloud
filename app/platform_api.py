@@ -41,9 +41,13 @@ def platform_admin_auth(x_platform_token: str = Header(None),
                 """select status from kryex.platform_admins
                     where user_id = cast(:u as uuid) and status <> 'revoked'""",
                 u=ident["user_id"])
+            if rows:
+                from . import console_auth
+                console_auth.console_gate(con, ident["user_id"], ident["email"], ident.get("session_id", ""))
         if not rows:
             raise HTTPException(403, "This account is not a platform admin")
-        return {"email": ident["email"], "user_id": ident["user_id"], "source": "session"}
+        return {"email": ident["email"], "user_id": ident["user_id"], "source": "session",
+                "session_id": ident.get("session_id", "")}
     raise HTTPException(401, "Bad platform-admin credentials")
 
 
@@ -78,6 +82,16 @@ def platform_session(body: PlatformSessionBody):
     if r.status_code != 200:
         raise HTTPException(401, "Invalid email or password")
     tok = r.json()
+    from . import console_auth
+    ident0 = verify_supabase_bearer(tok["access_token"])
+    with db() as con:
+        if not con.run("""select 1 from kryex.platform_admins where user_id = cast(:u as uuid)
+                           and status <> 'revoked'""", u=ident0["user_id"]):
+            raise HTTPException(403, "This account is not a platform admin")
+        if console_auth.mfa_enabled(con, ident0["user_id"]):
+            ticket = console_auth.start_mfa_ticket(con, ident0["user_id"], tok, "platform")
+            return {"ok": True, "mfa_required": True, "ticket": ticket}
+        console_auth.register_session(con, ident0.get("session_id", ""), ident0["user_id"], "password")
     # Re-validates against kryex.platform_admins with the SAME dependency
     # every subsequent /platform/* request uses -- one place decides who
     # counts, not duplicated logic between login and enforcement.

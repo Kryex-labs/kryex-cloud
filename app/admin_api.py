@@ -264,8 +264,14 @@ def _verify_admin_bearer(token: str, org_hint: str = "") -> dict:
         org_names = con.run(
             """select id, name from kryex.orgs where id = any(cast(:ids as uuid[]))""",
             ids=list(by_org.keys())) if len(by_org) > 1 else []
+        # Two-step verification / "Require SSO for the console" -- enforced on
+        # every request, keyed on how THIS session signed in (app/console_auth.py).
+        from . import console_auth
+        console_auth.console_gate(con, ident["user_id"], ident["email"],
+                                  ident.get("session_id", ""), org_id)
     return {"email": ident["email"], "user_id": ident["user_id"],
             "org_id": org_id, "source": "sso_or_password",
+            "session_id": ident.get("session_id", ""),
             "available_orgs": [{"org_id": str(r[0]), "org_name": r[1]} for r in org_names]}
 
 
@@ -680,6 +686,23 @@ def admin_session(body: AdminSessionBody):
     if r.status_code != 200:
         raise HTTPException(401, "Invalid email or password")
     tok = r.json()
+    # Console sign-in rules (app/console_auth.py): an org may require SSO for
+    # the console; an account with two-step verification answers its
+    # authenticator code first (no session is handed back until it does).
+    from . import console_auth
+    ident0 = verify_supabase_bearer(tok["access_token"])
+    with db() as con:
+        is_admin = bool(con.run("""select 1 from kryex.admins where user_id = cast(:u as uuid)
+                                    and status <> 'revoked'""", u=ident0["user_id"])) or bool(con.run(
+            "select 1 from kryex.pending_org_invites where email = :e and role = 'admin'",
+            e=ident0["email"]))
+        if not is_admin:
+            raise HTTPException(403, "This account is not a console admin")
+        console_auth.password_login_precheck(con, ident0["user_id"], ident0["email"])
+        if console_auth.mfa_enabled(con, ident0["user_id"]):
+            ticket = console_auth.start_mfa_ticket(con, ident0["user_id"], tok, "console")
+            return {"ok": True, "mfa_required": True, "ticket": ticket}
+        console_auth.register_session(con, ident0.get("session_id", ""), ident0["user_id"], "password")
     # This also validates kryex.admins membership and flips invited->active
     # -- reusing _verify_admin_bearer means that logic lives in exactly one
     # place, not duplicated between login and every subsequent request.
@@ -703,6 +726,7 @@ def admin_session(body: AdminSessionBody):
         con.run("""update kryex.admins set last_login_at = now()
                     where user_id = cast(:u as uuid) and status <> 'revoked'""",
                u=identity["user_id"])
+        console_auth._audit_login(con, identity, "password")
     return {"ok": True, "access_token": tok["access_token"],
             "refresh_token": tok.get("refresh_token", ""),
             "expires_in": tok.get("expires_in", 3600),

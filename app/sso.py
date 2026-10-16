@@ -174,7 +174,8 @@ def validate_id_token(id_token: str, meta: dict, client_id: str, nonce: str) -> 
 # ── Config / domains ─────────────────────────────────────────────────────────
 _CFG_COLS = ("org_id", "provider", "issuer", "tenant_id", "client_id", "client_secret", "enabled",
              "require_sso", "jit_provisioning", "auto_create_groups", "groups_claim",
-             "roles_claim", "title_claim", "updated_at", "updated_by", "session_max_hours")
+             "roles_claim", "title_claim", "updated_at", "updated_by", "session_max_hours",
+             "console_require_sso", "console_breakglass")
 
 
 def load_config(con, org_id: str) -> "dict | None":
@@ -184,6 +185,8 @@ def load_config(con, org_id: str) -> "dict | None":
         return None
     cfg = dict(zip(_CFG_COLS, rows[0]))
     cfg["org_id"] = str(cfg["org_id"])
+    if isinstance(cfg.get("console_breakglass"), str):
+        cfg["console_breakglass"] = json.loads(cfg["console_breakglass"] or "[]")
     return cfg
 
 
@@ -546,7 +549,9 @@ def sso_callback(code: str = Query(default=""), state: str = Query(default=""),
     if not _store_completed_session(desktop_state, sess["access_token"], sess.get("refresh_token", ""),
                                     sess.get("expires_in")):
         return _err("Sign-in session expired — try again.")
-    return RedirectResponse(f"{KRYEX_CLOUD_URL}/auth/verified?oauth=1")
+    from . import console_auth
+    back = console_auth.console_redirect_for(desktop_state)   # started on the admin console's login page
+    return RedirectResponse(back or f"{KRYEX_CLOUD_URL}/auth/verified?oauth=1")
 
 
 def sso_gate(con, user_id: str, session_id: str) -> "str | None":
@@ -610,6 +615,8 @@ def admin_sso_get(admin: dict = Depends(admin_auth)):
                          o=org_id)
         domains = _domain_view(con, org_id)
         logins = con.run("select count(*) from kryex.sso_identities where org_id = cast(:o as uuid)", o=org_id)[0][0]
+        admins = [r[0] for r in con.run("select email from kryex.admins where org_id = cast(:o as uuid) "
+                                        "and status <> 'revoked' order by email", o=org_id)]
     view = None
     if cfg:
         view = {k: cfg[k] for k in _CFG_COLS if k not in ("client_secret", "org_id", "updated_at")}
@@ -619,7 +626,8 @@ def admin_sso_get(admin: dict = Depends(admin_auth)):
             "mappings": [{"id": r[0], "kind": r[1], "match_value": r[2], "group_id": str(r[3]),
                           "group_name": r[4]} for r in maps],
             "groups": [{"id": str(r[0]), "name": r[1], "source": r[2]} for r in groups],
-            "providers": PROVIDERS, "linked_users": logins}
+            "providers": PROVIDERS, "linked_users": logins, "admins": admins,
+            "you": get_current_admin_email(admin)}
 
 
 class SsoConfigBody(BaseModel):
@@ -700,10 +708,56 @@ def admin_sso_save(body: SsoConfigBody, admin: dict = Depends(admin_auth)):
                 gc=_clean_claim(body.groups_claim, "groups"), rc=_clean_claim(body.roles_claim, "roles"),
                 tc=_clean_claim(body.title_claim, "") if body.title_claim else "",
                 by=get_current_admin_email(admin), smh=int(body.session_max_hours))
+        if not body.enabled:
+            con.run("update kryex.sso_configs set console_require_sso = false where org_id = cast(:o as uuid)",
+                    o=org_id)
         policy.audit_event(con, "admin", get_current_admin_email(admin), "sso.config_saved",
                            {"provider": p, "enabled": body.enabled, "require_sso": body.require_sso and body.enabled,
                             "jit": body.jit_provisioning, "auto_create_groups": body.auto_create_groups,
                             "secret_changed": bool(body.client_secret)}, org_id=org_id)
+    return {"ok": True}
+
+
+class ConsoleSsoBody(BaseModel):
+    require: bool
+    breakglass: list = []
+
+
+@router.post("/admin/sso/console")
+def admin_sso_console(body: ConsoleSsoBody, admin: dict = Depends(admin_auth)):
+    """"Require SSO for the admin console". Guards against locking the
+    organization out: SSO must be on, at least one break-glass admin (who
+    keeps password + authenticator access) is required, every break-glass
+    entry must be an admin here, and whoever turns it on must either be
+    break-glass or be signed in with SSO right now."""
+    me = (get_current_admin_email(admin) or "").lower()
+    bg = sorted({str(e).strip().lower() for e in (body.breakglass or []) if str(e).strip()})
+    with db() as con:
+        org_id = _require_org_admin(admin, con)
+        cfg = load_config(con, org_id)
+        if body.require:
+            if not cfg or not cfg["enabled"]:
+                raise HTTPException(400, "switch single sign-on on first")
+            if not bg:
+                raise HTTPException(400, "choose at least one break-glass admin, so a provider problem can't lock "
+                                         "your organization out of the console")
+            admins = {r[0].lower() for r in con.run("select email from kryex.admins where org_id = cast(:o as uuid) "
+                                                     "and status <> 'revoked'", o=org_id)}
+            unknown = [e for e in bg if e not in admins]
+            if unknown:
+                raise HTTPException(400, f"not an admin of this organization: {', '.join(unknown)}")
+            via_sso = bool(admin.get("session_id") and con.run(
+                "select 1 from kryex.admin_sessions where session_id = :s and method = 'sso'", s=admin["session_id"]))
+            if me not in bg and not via_sso:
+                raise HTTPException(400, "sign in to the console with SSO first, or add yourself as a break-glass "
+                                         "admin — otherwise this would sign you out")
+        if not cfg:
+            raise HTTPException(400, "set up single sign-on first")
+        con.run("""update kryex.sso_configs set console_require_sso = :r, console_breakglass = cast(:b as jsonb),
+                          updated_at = now(), updated_by = :by where org_id = cast(:o as uuid)""",
+                r=body.require, b=json.dumps(bg), by=me, o=org_id)
+        policy.audit_event(con, "admin", me, "sso.console_rule_saved",
+                           {"require": body.require, "breakglass": bg}, org_id=org_id)
     return {"ok": True}
 
 
