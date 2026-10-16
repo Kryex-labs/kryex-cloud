@@ -975,6 +975,22 @@ def build_manifest(con, user_id: str) -> dict:
         """select id, name, description, type, rules from kryex.connections
             where org_id = cast(:org as uuid) and status = 'active'
             order by name""", org=org_id)
+    # Web research runs its searches on the desktop, so the desktop needs the
+    # admin's search settings (backend, engines, SearXNG / endpoint URL).
+    # Only those plain, non-secret fields ride along -- never a sealed value,
+    # and an endpoint's auth header only as a yes/no.
+    search_cfg = {}
+    for wcid, wcreds in con.run(
+            """select id, credentials from kryex.connections
+                where org_id = cast(:org as uuid) and status = 'active'
+                  and type = 'web_research'""", org=org_id):
+        c = wcreds if isinstance(wcreds, dict) else {}
+        cfg = {k: c[k] for k in ("search_backend", "searxng_url", "endpoint_url")
+               if isinstance(c.get(k), str) and c.get(k) and not c[k].startswith("enc:")}
+        if isinstance(c.get("engines"), list):
+            cfg["engines"] = [e for e in c["engines"] if isinstance(e, str)]
+        cfg["endpoint_needs_key"] = bool(c.get("auth_header"))
+        search_cfg[str(wcid)] = cfg
     # Pending access-requests this user already has open, keyed by connection.
     # Surfaced on every entry so the client can (a) shade the "request access"
     # button instead of letting the user spam it, and (b) tell the agent it
@@ -1054,6 +1070,8 @@ def build_manifest(con, user_id: str) -> dict:
         if pr:
             # A pending upgrade request (e.g. has read, asked for write).
             entry["pending_request"] = pr
+        if ctype == "web_research" and str(cid) in search_cfg:
+            entry["search"] = search_cfg[str(cid)]
         granted.append(entry)
     ver = con.run(
         """insert into kryex.manifest_versions (user_id) values (:uid)
