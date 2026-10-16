@@ -931,17 +931,32 @@ def _resolve_classifier_cfg(con, org_id: str, model_key: str) -> dict | None:
     disabled/not usable by this org."""
     if not model_key:
         return None
+    # Only this org's own models, or Kryex platform models (no org). Another
+    # org's model is never usable here, even if it's open_to_all inside that
+    # org -- that would spend the other tenant's API key.
     model_row = con.run(
-        """select provider, api_key, upstream_model, base_url, api_version, extra_headers
+        """select provider, api_key, upstream_model, base_url, api_version, extra_headers,
+                  org_id::text
            from kryex.gateway_models
            where key = :k and enabled = true
-             and (org_id = cast(:o as uuid) or org_id is null or open_to_all = true)""",
+             and (org_id = cast(:o as uuid) or org_id is null)""",
         k=model_key, o=org_id)
     if not model_row:
         return None
-    provider, api_key, upstream_model, base_url, api_version, extra_headers = model_row[0]
+    provider, api_key, upstream_model, base_url, api_version, extra_headers, owner = model_row[0]
+    # Keys and header values are stored sealed under the owning org's data key
+    # (same as the model gateway): open them, or fall back to the keyword
+    # floor (return None) if they can't be opened.
+    hdrs = extra_headers if isinstance(extra_headers, dict) else (json.loads(extra_headers) if extra_headers else {})
+    if crypto_vault.is_sealed(api_key) or any(crypto_vault.is_sealed(v) for v in hdrs.values()):
+        try:
+            vault_org = owner or crypto_vault.PLATFORM_ORG_ID
+            api_key = crypto_vault.open_value(con, vault_org, api_key)
+            hdrs = crypto_vault.open_headers(con, vault_org, hdrs)
+        except crypto_vault.VaultError:
+            return None
     return {"provider": provider, "api_key": api_key, "model_id": upstream_model,
-            "base_url": base_url, "api_version": api_version, "extra_headers": extra_headers}
+            "base_url": base_url, "api_version": api_version, "extra_headers": hdrs}
 
 
 def _get_classifier_cfg(con, org_id: str, connection_id: str | None = None) -> dict | None:
