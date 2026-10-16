@@ -2,8 +2,6 @@
 .env.*
 !.env.example
 keys/*
-!keys/jwt_private.pem
-!keys/jwt_public.pem
 __pycache__/
 *.pyc
 .venv/

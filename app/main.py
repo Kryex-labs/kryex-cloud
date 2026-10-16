@@ -37,12 +37,19 @@ DATABASE_URL   = os.environ["DATABASE_URL"]
 
 def _load_pem(env_name: str, path_name: str, default_path: str) -> str:
     # Railway-friendly: allow pasting PEM contents directly into env vars.
+    # Production sets the env vars. The key files are NOT in git (they were
+    # once, and that key was rotated out); a local file is only for local dev.
     pem = os.environ.get(env_name, "").strip()
     if pem:
         return pem
     path = os.environ.get(path_name, default_path)
-    with open(path) as f:
-        return f.read()
+    try:
+        with open(path) as f:
+            return f.read()
+    except FileNotFoundError:
+        raise RuntimeError(
+            f"License signing key not configured: set {env_name} "
+            f"(or point {path_name} at a PEM file). Refusing to start without it.")
 
 PRIV_KEY_PEM   = _load_pem("JWT_PRIVATE_KEY_PEM", "JWT_PRIVATE_KEY_PATH", "keys/jwt_private.pem")
 PUB_KEY_PEM    = _load_pem("JWT_PUBLIC_KEY_PEM", "JWT_PUBLIC_KEY_PATH", "keys/jwt_public.pem")

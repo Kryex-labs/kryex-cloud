@@ -8,7 +8,7 @@ This backend is a normal FastAPI app, so the simplest Oracle setup is a small Ub
 - Ubuntu VM
 - Python 3.11+ and `pip`
 - Your existing Supabase and database credentials
-- `keys/jwt_private.pem` and `keys/jwt_public.pem`
+- The license signing key pair (the same one production uses, from your secure store — it is not in git)
 
 ## Install
 
@@ -37,7 +37,7 @@ JWT_PRIVATE_KEY_PATH=keys/jwt_private.pem
 JWT_PUBLIC_KEY_PATH=keys/jwt_public.pem
 ```
 
-Make sure `keys/jwt_private.pem` and `keys/jwt_public.pem` exist on the VM.
+Copy the signing key pair onto the VM yourself (it is not in the repository), or set `JWT_PRIVATE_KEY_PEM` / `JWT_PUBLIC_KEY_PEM` with the PEM contents instead of the paths. The server refuses to start without them.
 
 ## Run
 
