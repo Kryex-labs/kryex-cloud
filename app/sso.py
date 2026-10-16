@@ -174,7 +174,7 @@ def validate_id_token(id_token: str, meta: dict, client_id: str, nonce: str) -> 
 # ── Config / domains ─────────────────────────────────────────────────────────
 _CFG_COLS = ("org_id", "provider", "issuer", "tenant_id", "client_id", "client_secret", "enabled",
              "require_sso", "jit_provisioning", "auto_create_groups", "groups_claim",
-             "roles_claim", "title_claim", "updated_at", "updated_by")
+             "roles_claim", "title_claim", "updated_at", "updated_by", "session_max_hours")
 
 
 def load_config(con, org_id: str) -> "dict | None":
@@ -550,20 +550,35 @@ def sso_callback(code: str = Query(default=""), state: str = Query(default=""),
 
 
 def sso_gate(con, user_id: str, session_id: str) -> "str | None":
-    """"Require SSO": None when this session may get a licence, else the
-    message to show. Org admins keep a password fallback (break-glass), so a
-    misconfigured provider can't lock the organization out."""
+    """None when this session may get a licence, else the message to show.
+
+    * An SSO sign-in is valid for the org's session_max_hours; after that the
+      person signs in through the identity provider again -- so someone IT
+      disabled there loses Kryex access within that time (a refreshed token
+      keeps its session id, so refreshing alone never extends it).
+    * "Require SSO": only SSO sessions pass. Org admins keep a password
+      fallback (break-glass), so a misconfigured provider can't lock the
+      organization out."""
     prow = con.run("select org_id from kryex.profiles where user_id = cast(:u as uuid)", u=user_id)
     if not prow or not prow[0][0]:
         return None
     org_id = str(prow[0][0])
-    cfg = con.run("select enabled, require_sso from kryex.sso_configs where org_id = cast(:o as uuid)", o=org_id)
-    if not cfg or not (cfg[0][0] and cfg[0][1]):
+    cfg = con.run("select enabled, require_sso, session_max_hours from kryex.sso_configs "
+                  "where org_id = cast(:o as uuid)", o=org_id)
+    if not cfg or not cfg[0][0]:
+        return None
+    enabled, require, max_hours = cfg[0][0], cfg[0][1], int(cfg[0][2] or 168)
+    srow = con.run("select created_at < now() - make_interval(hours => :h) from kryex.sso_sessions "
+                   "where session_id = :s", s=session_id, h=max_hours) if session_id else []
+    if srow:
+        if srow[0][0]:
+            return ("Your organization's sign-in has expired. Sign out, then sign in again with your "
+                    "work email to continue.")
+        return None
+    if not require:
         return None
     if con.run("select 1 from kryex.admins where user_id = cast(:u as uuid) and org_id = cast(:o as uuid) "
                "and status = 'active'", u=user_id, o=org_id):
-        return None
-    if session_id and con.run("select 1 from kryex.sso_sessions where session_id = :s", s=session_id):
         return None
     return ("Your organization signs in with single sign-on. Sign out, then sign in again with your "
             "work email to continue.")
@@ -620,6 +635,7 @@ class SsoConfigBody(BaseModel):
     groups_claim: str = "groups"
     roles_claim: str = "roles"
     title_claim: str = ""
+    session_max_hours: int = 168
 
 
 def _clean_claim(v: str, default: str) -> str:
@@ -647,6 +663,8 @@ def admin_sso_save(body: SsoConfigBody, admin: dict = Depends(admin_auth)):
         if not issuer.lower().startswith("https://") and not ALLOW_PRIVATE_ISSUERS:
             raise HTTPException(400, "the issuer must be an https:// address")
     client_id = (body.client_id or "").strip()
+    if not 1 <= int(body.session_max_hours or 0) <= 2160:
+        raise HTTPException(400, "sign-in lifetime must be between 1 hour and 90 days")
     with db() as con:
         org_id = _require_org_admin(admin, con)
         old = load_config(con, org_id)
@@ -664,9 +682,9 @@ def admin_sso_save(body: SsoConfigBody, admin: dict = Depends(admin_auth)):
         con.run("""insert into kryex.sso_configs
                        (org_id, provider, issuer, tenant_id, client_id, client_secret, enabled, require_sso,
                         jit_provisioning, auto_create_groups, groups_claim, roles_claim, title_claim,
-                        updated_at, updated_by)
+                        updated_at, updated_by, session_max_hours)
                    values (cast(:o as uuid), :p, :iss, :t, :cid, :sec, :en, :req, :jit, :auto, :gc, :rc, :tc,
-                           now(), :by)
+                           now(), :by, :smh)
                    on conflict (org_id) do update set
                        provider = excluded.provider, issuer = excluded.issuer, tenant_id = excluded.tenant_id,
                        client_id = excluded.client_id, client_secret = excluded.client_secret,
@@ -674,13 +692,14 @@ def admin_sso_save(body: SsoConfigBody, admin: dict = Depends(admin_auth)):
                        jit_provisioning = excluded.jit_provisioning,
                        auto_create_groups = excluded.auto_create_groups, groups_claim = excluded.groups_claim,
                        roles_claim = excluded.roles_claim, title_claim = excluded.title_claim,
-                       updated_at = now(), updated_by = excluded.updated_by""",
+                       updated_at = now(), updated_by = excluded.updated_by,
+                       session_max_hours = excluded.session_max_hours""",
                 o=org_id, p=p, iss=issuer if p in ("okta", "oidc") else "", t=tenant if p == "entra" else "",
                 cid=client_id, sec=secret or "", en=body.enabled, req=body.require_sso and body.enabled,
                 jit=body.jit_provisioning, auto=body.auto_create_groups,
                 gc=_clean_claim(body.groups_claim, "groups"), rc=_clean_claim(body.roles_claim, "roles"),
                 tc=_clean_claim(body.title_claim, "") if body.title_claim else "",
-                by=get_current_admin_email(admin))
+                by=get_current_admin_email(admin), smh=int(body.session_max_hours))
         policy.audit_event(con, "admin", get_current_admin_email(admin), "sso.config_saved",
                            {"provider": p, "enabled": body.enabled, "require_sso": body.require_sso and body.enabled,
                             "jit": body.jit_provisioning, "auto_create_groups": body.auto_create_groups,
