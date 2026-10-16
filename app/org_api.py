@@ -2063,6 +2063,37 @@ class McpGrantTierBody(BaseModel):
     approve_first: bool = False
 
 
+def _grant_mcp_tools(con, oid: str, user_id: str, tools: "list[tuple[int, str]]",
+                     approve_first: bool = False) -> list:
+    """Write one per-tool grant per (tool_id, capability), superseding any
+    active grant on that tool for this user (one active grant per resource).
+    The single implementation behind the tier grant and an approved Inbox
+    access request for an MCP connection."""
+    granted = []
+    scope = _caller_root_scope(con, oid)
+    for tid, cap in tools:
+        con.run(
+            """update kryex.grants
+                  set revoked_at = now(), revoked_by = 'admin (superseded)'
+                where principal_kind = 'user'
+                  and principal_id = cast(:uid as uuid)
+                  and resource_kind = 'tool'
+                  and resource_id = :rid and revoked_at is null""",
+            uid=user_id, rid=str(tid))
+        con.run(
+            """insert into kryex.grants
+                   (org_id, principal_kind, principal_id, resource_kind,
+                    resource_id, capability, approve_first, scope_id, created_by)
+               values (cast(:org as uuid), 'user', cast(:uid as uuid),
+                       'tool', :rid, :cap, :appr, cast(:scope as uuid), 'admin')""",
+            org=oid, uid=user_id, rid=str(tid), cap=cap, appr=approve_first, scope=scope)
+        granted.append(tid)
+    return granted
+
+
+_MCP_TIER_RANK = {"read": 1, "write": 2, "admin": 3}
+
+
 @router.post("/mcp-connections/{connection_id}/grant-tier")
 def grant_mcp_tier(connection_id: str, body: McpGrantTierBody, admin: dict = Depends(admin_auth)):
     """Bulk per-tier grant: an admin reviewing access for a connection with
@@ -2093,25 +2124,9 @@ def grant_mcp_tier(connection_id: str, body: McpGrantTierBody, admin: dict = Dep
         excluded = {int(x) for x in body.exclude_tool_ids}
         tool_ids = [int(r[0]) for r in tool_rows if int(r[0]) not in excluded]
 
-        granted = []
-        for tid in tool_ids:
-            con.run(
-                """update kryex.grants
-                      set revoked_at = now(), revoked_by = 'admin (superseded)'
-                    where principal_kind = 'user'
-                      and principal_id = cast(:uid as uuid)
-                      and resource_kind = 'tool'
-                      and resource_id = :rid and revoked_at is null""",
-                uid=body.user_id, rid=str(tid))
-            con.run(
-                """insert into kryex.grants
-                       (org_id, principal_kind, principal_id, resource_kind,
-                        resource_id, capability, approve_first, scope_id, created_by)
-                   values (cast(:org as uuid), 'user', cast(:uid as uuid),
-                           'tool', :rid, :cap, :appr, cast(:scope as uuid), 'admin')""",
-                org=oid, uid=body.user_id, rid=str(tid), cap=body.op_class,
-                appr=body.approve_first, scope=_caller_root_scope(con, oid))
-            granted.append(tid)
+        granted = _grant_mcp_tools(con, oid, body.user_id,
+                                   [(tid, body.op_class) for tid in tool_ids],
+                                   approve_first=body.approve_first)
 
         if granted:
             policy.audit_event(con, "admin", get_current_admin_email(admin), "mcp_tier.bulk_granted",
@@ -2452,9 +2467,37 @@ def decide_approval(body: DecideBody, admin: dict = Depends(admin_auth)):
         # of an admin and crashed with a 500 -- and, because the approval used to be marked approved before this ran,
         # left the request "approved" with no grant behind it). If the grant cannot be made the request stays pending.
         if kind == "access_request" and body.approve:
-            create_grant(GrantToolBody(
-                user_id=uid, connection_id=subject["connection_id"],
-                capability=body.capability), admin)
+            ctype_row = con.run(
+                """select type from kryex.connections
+                    where id = cast(:c as uuid) and org_id = cast(:o as uuid)""",
+                c=subject["connection_id"], o=oid)
+            if ctype_row and ctype_row[0][0] == "generic_mcp":
+                # MCP servers are granted per tool (a connection-level grant is
+                # refused for them by create_grant), so this used to fail with a
+                # 400 and grant nothing. Grant every active tool at or below the
+                # approved tier, each at its own tier -- what the server's Access
+                # tab tier grant does.
+                cap_rank = _MCP_TIER_RANK.get(body.capability, 0)
+                if cap_rank == 0:
+                    raise HTTPException(400, "choose read, write or admin to grant an MCP server")
+                tool_rows = con.run(
+                    """select id, op_class from kryex.connection_tools
+                        where connection_id = cast(:c as uuid) and status = 'active'""",
+                    c=subject["connection_id"])
+                tools = [(int(r[0]), r[1]) for r in tool_rows
+                         if 0 < _MCP_TIER_RANK.get(r[1], 0) <= cap_rank]
+                if not tools:
+                    raise HTTPException(400, "this MCP server has no approved tools at or below that tier yet")
+                _grant_mcp_tools(con, oid, uid, tools)
+                policy.audit_event(con, "admin", get_current_admin_email(admin), "mcp_tier.bulk_granted",
+                                   {"connection_id": subject["connection_id"], "user_id": uid,
+                                    "op_class": body.capability, "tool_ids": [t for t, _ in tools],
+                                    "via": "approval", "approval_id": body.id})
+                policy.bump_manifest(con, uid)
+            else:
+                create_grant(GrantToolBody(
+                    user_id=uid, connection_id=subject["connection_id"],
+                    capability=body.capability), admin)
 
         con.run(
             """update kryex.approvals
