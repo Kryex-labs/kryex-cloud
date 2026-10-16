@@ -2362,14 +2362,22 @@ def dismiss_access_request(body: RequestIdBody, admin: dict = Depends(admin_auth
 def coupons(admin: dict = Depends(admin_auth)):
     with db() as con:
         oid = _caller_org(con, admin)
-        # An unredeemed coupon belongs to nobody yet, so it stays visible;
-        # a REDEEMED one carries another person's email, which must not
-        # cross a tenant boundary -- hence the org-scoped join condition.
+        # Coupons are Kryex Labs' own vouchers (minted by staff with
+        # scripts/mint_coupons.py), not any org's. An UNREDEEMED code is a
+        # usable entitlement, so only Kryex staff (platform admins, or the
+        # break-glass token) may see it; an org admin sees only the codes their
+        # own people redeemed. A redeemed code carries that person's email,
+        # which never crosses a tenant boundary -- hence the org-scoped join.
+        uid = (admin or {}).get("user_id")
+        staff = (not uid and (admin or {}).get("source") == "token") or bool(uid and con.run(
+            """select 1 from kryex.platform_admins
+                where user_id = cast(:u as uuid) and status <> 'revoked'""", u=uid))
+        unredeemed = "c.redeemed_by is null or " if staff else ""
         rows = con.run(f"""select c.code, c.entitlement_template, c.minted_at::text,
                                  p.email, c.redeemed_at::text
                             from kryex.coupons c
                             left join kryex.profiles p on p.user_id = c.redeemed_by
-                           where c.redeemed_by is null or {_ORG_SCOPE}
+                           where {unredeemed}(c.redeemed_by is not null and {_ORG_SCOPE})
                            order by c.minted_at desc""", **_org_args(oid))
     return {"coupons": [{"code": r[0], "template": r[1], "minted_at": r[2],
                          "redeemed_by": r[3], "redeemed_at": r[4]} for r in rows]}
