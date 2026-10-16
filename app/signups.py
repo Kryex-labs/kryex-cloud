@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import logging
 import os
+from . import deploy_env as _deploy_env
 import threading
 import time
 
@@ -286,7 +287,7 @@ def _enabled() -> bool:
     flag = os.environ.get("KRYEX_SIGNUP_NOTIFY")
     if flag is not None:
         return flag == "1"
-    return bool(os.environ.get("RAILWAY_ENVIRONMENT") or os.environ.get("RAILWAY_PROJECT_ID"))
+    return _deploy_env.on_server()
 
 
 def _loop():

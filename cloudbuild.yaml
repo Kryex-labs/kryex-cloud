@@ -1,0 +1,12 @@
+# gcloud builds submit --region=asia-southeast1 --config cloudbuild.yaml \
+#   --service-account=projects/$PROJECT/serviceAccounts/kryex-build@$PROJECT.iam.gserviceaccount.com \
+#   --substitutions=_TAG=vN .
+steps:
+  - name: gcr.io/cloud-builders/docker
+    args: ["build", "-t", "asia-southeast1-docker.pkg.dev/$PROJECT_ID/kryex/kryex-cloud:${_TAG}", "."]
+images:
+  - asia-southeast1-docker.pkg.dev/$PROJECT_ID/kryex/kryex-cloud:${_TAG}
+substitutions:
+  _TAG: latest
+options:
+  logging: CLOUD_LOGGING_ONLY

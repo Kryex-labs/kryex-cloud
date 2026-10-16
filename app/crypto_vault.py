@@ -31,7 +31,8 @@ from __future__ import annotations
 
 import base64
 import json
-import os
+import os
+from . import deploy_env as _deploy_env
 import threading
 import time
 import uuid
@@ -402,7 +403,7 @@ def start():
     # local run or a test: one holding a throwaway master key would otherwise
     # seal real rows with a key that is then lost.
     flag = os.environ.get("KRYEX_SEAL_ON_START")
-    on_server = bool(os.environ.get("RAILWAY_ENVIRONMENT") or os.environ.get("RAILWAY_PROJECT_ID"))
+    on_server = _deploy_env.on_server()
     if _started or not os.environ.get("KRYEX_MASTER_KEY_B64") or not (flag == "1" or (flag is None and on_server)):
         return
     _started = True

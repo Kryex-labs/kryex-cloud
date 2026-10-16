@@ -1,0 +1,14 @@
+# Never ship secrets or local state in the image.
+.env
+.env.*
+keys/
+deploy/
+docs/
+scripts/
+migrations/
+.git/
+**/__pycache__/
+*.pyc
+.venv/
+venv/
+uvicorn.log

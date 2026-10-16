@@ -36,6 +36,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+from . import deploy_env as _deploy_env
 import re
 import threading
 import time
@@ -287,16 +288,14 @@ _started = False
 
 def _instance() -> str:
     """Which deployment is speaking, for incident details (Railway sets these)."""
-    parts = [os.environ.get("RAILWAY_PROJECT_NAME", ""), os.environ.get("RAILWAY_SERVICE_NAME", "")]
-    name = " / ".join(p for p in parts if p)
-    return name or os.environ.get("RAILWAY_PUBLIC_DOMAIN", "") or "this server"
+    return _deploy_env.instance_name()
 
 
 def _enabled() -> bool:
     flag = os.environ.get("KRYEX_CONNECTOR_HEALTH")
     if flag is not None:
         return flag == "1"
-    return bool(os.environ.get("RAILWAY_ENVIRONMENT") or os.environ.get("RAILWAY_PROJECT_ID"))
+    return _deploy_env.on_server()
 
 
 def _loop():

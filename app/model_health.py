@@ -29,7 +29,8 @@ call; nothing here can raise into a request.
 from __future__ import annotations
 
 import logging
-import os
+import os
+from . import deploy_env as _deploy_env
 import re
 import threading
 import time
@@ -124,7 +125,7 @@ def enabled() -> bool:
     flag = os.environ.get("KRYEX_MODEL_HEALTH")
     if flag is not None:
         return flag == "1"
-    return bool(os.environ.get("RAILWAY_ENVIRONMENT") or os.environ.get("RAILWAY_PROJECT_ID"))
+    return _deploy_env.on_server()
 
 
 def note_failure(db, model_key: str, user_id: str | None, status: int | None, text: str) -> str:
