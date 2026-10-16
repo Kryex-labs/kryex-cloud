@@ -944,7 +944,11 @@ async def _vault_error(request, exc):
 # CORS: the admin panel (Vercel) calls /admin/* from the browser.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],            # tightened to the Vercel domain at deploy
+    # Comma-separated KRYEX_CORS_ORIGINS (e.g. the admin console and website
+    # origins) restricts browser access; unset keeps "*" (safe here: no
+    # cookies are used and allow_credentials stays off -- every call carries
+    # an explicit bearer token).
+    allow_origins=[o.strip() for o in os.environ.get("KRYEX_CORS_ORIGINS", "").split(",") if o.strip()] or ["*"],
     allow_methods=["*"],
     allow_headers=["*"],
 )
