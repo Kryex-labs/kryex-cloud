@@ -20,7 +20,7 @@ from concurrent.futures import ThreadPoolExecutor
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
-from .admin_api import (admin_auth, get_current_admin_email, _caller_org,
+from .admin_api import (admin_auth, get_current_admin_email, _caller_org, _assert_user_in_org,
                         _issue_invite_link, _send_invite_email)
 from .main import db
 from . import policy, tenancy, notify, crypto_vault, mcp_client, tool_classifier, oauth_broker
@@ -1958,6 +1958,9 @@ def create_grant(body: GrantToolBody, admin: dict = Depends(admin_auth)):
 
     with db() as con:
         oid = _caller_org(con, admin)
+        # The person receiving the grant must be one of this org's people too
+        # (same 404 as an unknown user, so other orgs' members can't be probed).
+        _assert_user_in_org(con, body.user_id, oid)
         # LIVE GAP closed: org was hardcoded to DEFAULT_ORG with no check
         # that the target connection/tool actually belongs to the caller's
         # org -- an admin in org A could grant access to a resource that
@@ -2067,6 +2070,7 @@ def grant_mcp_tier(connection_id: str, body: McpGrantTierBody, admin: dict = Dep
             c=connection_id, o=oid)
         if not owned:
             raise HTTPException(404, "connection not found")
+        _assert_user_in_org(con, body.user_id, oid)
         tool_rows = con.run(
             """select id from kryex.connection_tools
                where connection_id = cast(:c as uuid) and op_class = :op and status = 'active'""",
@@ -2516,6 +2520,9 @@ def assign_user(body: AssignBody, admin: dict = Depends(admin_auth)):
             sid=body.scope_id, org=oid)
         if not scope_row:
             raise HTTPException(404, "scope not found")
+        # ...and the person must be one of this org's people (checked before
+        # their existing placement is removed below).
+        _assert_user_in_org(con, body.user_id, oid)
         # A user sits in ONE scope on the chart: replace prior placements.
         con.run(
             """delete from kryex.role_bindings
