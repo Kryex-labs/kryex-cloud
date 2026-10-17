@@ -59,7 +59,7 @@ Three systems are involved:
 | System | Role |
 |---|---|
 | **kryex-desktop** (Electron + Python) | The app people actually use. Never collects a password or OTP code itself anymore — it opens a browser and waits. |
-| **kryex-cloud** (FastAPI, on Railway, `auth.kryexlabs.com`) | Hosts the actual sign-in page and does all the real work: talks to Google/GitHub directly, talks to Supabase, and hands the finished session back to the desktop app. |
+| **kryex-cloud** (FastAPI, on Google Cloud Run, `auth.kryexlabs.com` — see INFRASTRUCTURE.md) | Hosts the actual sign-in page and does all the real work: talks to Google/GitHub directly, talks to Supabase, and hands the finished session back to the desktop app. |
 | **Supabase** | The underlying identity database. Stores accounts, passwords (hashed), and which sign-in methods are linked to which account. Kryex-cloud is the only thing that ever talks to it directly. |
 
 ### The one idea that makes every method work the same way
@@ -256,7 +256,7 @@ kryex-cloud already holds verified identity straight from Google/GitHub
 
 ## 6. Configuration reference
 
-### 6a. Environment variables (set on Railway, kryex-cloud service)
+### 6a. Environment variables (set on the Cloud Run service — secrets in Secret Manager; see INFRASTRUCTURE.md §5)
 
 | Variable | Purpose | Required for |
 |---|---|---|
