@@ -18,9 +18,11 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
 from .admin_api import _caller_org, admin_auth, get_current_admin_email
+from .gateway import license_user
 from .main import db
 
 router = APIRouter(prefix="/admin")
+member_router = APIRouter()        # what a signed-in member's desktop calls (licence auth)
 
 INSTRUCTIONS_MAX = 8000
 SKILL_CONTENT_MAX = 20000
@@ -190,15 +192,20 @@ _SKILL_COLS = ("id, name, description, content, enabled, audience, group_ids, ve
                "created_by, created_at, updated_by, updated_at")
 
 
-def _validate_skill(con, oid: str, body: SkillBody) -> dict:
-    name = " ".join((body.name or "").split())
+def _validate_basics(name: str, description: str, content: str) -> tuple:
+    name = " ".join((name or "").split())
     if not _NAME_RE.match(name):
         raise HTTPException(422, "Name: 1–64 characters — letters, numbers, spaces, dots, dashes or underscores, "
                                  "starting with a letter or number.")
-    description = _clean_text(body.description, SKILL_DESCRIPTION_MAX, "'When to use'")
-    content = _clean_text(body.content, SKILL_CONTENT_MAX, "The skill")
+    description = _clean_text(description, SKILL_DESCRIPTION_MAX, "'When to use'")
+    content = _clean_text(content, SKILL_CONTENT_MAX, "The skill")
     if not content:
         raise HTTPException(422, "Write what the agent should do — the skill can't be empty.")
+    return name, description, content
+
+
+def _validate_skill(con, oid: str, body: SkillBody) -> dict:
+    name, description, content = _validate_basics(body.name, body.description, body.content)
     audience = (body.audience or "everyone").strip().lower()
     if audience not in ("everyone", "groups"):
         raise HTTPException(422, "Audience must be 'everyone' or 'groups'.")
@@ -254,16 +261,22 @@ def create_skill(body: SkillBody, admin: dict = Depends(admin_auth)):
             raise HTTPException(422, f"This organization already has {SKILLS_PER_ORG_MAX} skills — delete one first.")
         if _name_taken(con, oid, s["name"]):
             raise HTTPException(409, f"A skill named '{s['name']}' already exists.")
-        who = get_current_admin_email(admin)
-        r = con.run(f"""insert into kryex.org_skills
-                          (org_id, name, description, content, enabled, audience, group_ids, created_by, updated_by)
-                        values (cast(:o as uuid), :n, :d, :c, :e, :a, cast(:g as uuid[]), :w, :w)
-                        returning {_SKILL_COLS}""",
-                    o=oid, n=s["name"], d=s["description"], c=s["content"], e=s["enabled"], a=s["audience"],
-                    g=_pg_uuid_array(s["group_ids"]), w=who)
-        _audit(con, admin, oid, "org_skill.created", {"skill_id": str(r[0][0]), "version": 1, **s})
-        _bump_org(con, oid)
-        return _skill_dict(r[0], {g["id"]: g["name"] for g in _org_groups(con, oid)})
+        row = _insert_skill(con, admin, oid, s)
+        return _skill_dict(row, {g["id"]: g["name"] for g in _org_groups(con, oid)})
+
+
+def _insert_skill(con, admin: dict, oid: str, s: dict, extra_audit: dict | None = None):
+    """Create one validated org skill (limit + name checked by the caller), audit it, bump manifests."""
+    who = get_current_admin_email(admin)
+    r = con.run(f"""insert into kryex.org_skills
+                      (org_id, name, description, content, enabled, audience, group_ids, created_by, updated_by)
+                    values (cast(:o as uuid), :n, :d, :c, :e, :a, cast(:g as uuid[]), :w, :w)
+                    returning {_SKILL_COLS}""",
+                o=oid, n=s["name"], d=s["description"], c=s["content"], e=s["enabled"], a=s["audience"],
+                g=_pg_uuid_array(s["group_ids"]), w=who)
+    _audit(con, admin, oid, "org_skill.created", {"skill_id": str(r[0][0]), "version": 1, **s, **(extra_audit or {})})
+    _bump_org(con, oid)
+    return r[0]
 
 
 @router.put("/skills/{skill_id}")
@@ -367,3 +380,225 @@ def agent_context_preview(user_id: str = "", email: str = "", admin: dict = Depe
                                             where gm.user_id = cast(:u as uuid) and g.org_id = cast(:o as uuid)
                                             order by lower(g.name)""", u=uid, o=oid)]
     return {"user_id": uid, "email": em, "groups": groups, **ctx}
+
+
+# ── usage: which organization skills agents actually use ─────────────────────
+_UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+_USAGE_DEDUPE = "10 minutes"
+
+
+def _member_org(con, user_id: str) -> str:
+    r = con.run("select org_id::text from kryex.profiles where user_id = cast(:u as uuid)", u=user_id)
+    return r[0][0] if r and r[0][0] else ""
+
+
+class UsageBody(BaseModel):
+    events: list[dict] = []     # [{skill_id, how: 'loaded' | 'attached'}]
+
+
+@member_router.post("/v1/skills/usage")
+def report_skill_usage(body: UsageBody, user: dict = Depends(license_user)):
+    """The desktop reports organization-skill use (never personal skills). Only skills of the member's own
+    org count; a repeat of the same person + skill + kind within 10 minutes is ignored."""
+    uid = user["sub"]
+    recorded = 0
+    with db() as con:
+        oid = _member_org(con, uid)
+        if not oid:
+            return {"ok": True, "recorded": 0}
+        for e in (body.events or [])[:50]:
+            sid = str((e or {}).get("skill_id") or "")
+            how = str((e or {}).get("how") or "loaded")
+            if not _UUID_RE.match(sid) or how not in ("loaded", "attached"):
+                continue
+            r = con.run(f"""insert into kryex.org_skill_usage (org_id, skill_id, user_id, how)
+                            select cast(:o as uuid), s.id, cast(:u as uuid), :h
+                              from kryex.org_skills s
+                             where s.id = cast(:s as uuid) and s.org_id = cast(:o as uuid)
+                               and not exists (select 1 from kryex.org_skill_usage x
+                                                where x.user_id = cast(:u as uuid) and x.skill_id = s.id and x.how = :h
+                                                  and x.used_at > now() - interval '{_USAGE_DEDUPE}')
+                            returning id""", o=oid, u=uid, s=sid, h=how)
+            recorded += len(r)
+    return {"ok": True, "recorded": recorded}
+
+
+@router.get("/skills/usage")
+def skills_usage(days: int = 30, admin: dict = Depends(admin_auth)):
+    """Per skill over the last N days: uses, distinct people, last used, loaded vs attached."""
+    days = max(1, min(int(days or 30), 365))
+    with db() as con:
+        oid = _require_org(con, admin)
+        rows = con.run("""select skill_id::text, count(*), count(distinct user_id), max(used_at),
+                                 count(*) filter (where how = 'attached')
+                            from kryex.org_skill_usage
+                           where org_id = cast(:o as uuid) and used_at > now() - make_interval(days => :d)
+                           group by skill_id""", o=oid, d=days)
+        people = con.run("""select count(distinct user_id) from kryex.org_skill_usage
+                             where org_id = cast(:o as uuid) and used_at > now() - make_interval(days => :d)""",
+                         o=oid, d=days)[0][0]
+    per = {sid: {"uses": n, "people": p, "last_used": _ts(last), "attached": a, "loaded": n - a}
+           for sid, n, p, last, a in rows}
+    return {"days": days, "skills": per, "total_uses": sum(v["uses"] for v in per.values()), "people": people}
+
+
+# ── suggestions: a member offers a personal skill to the organization ────────
+SUGGESTIONS_PENDING_PER_PERSON = 10
+
+
+class SuggestBody(BaseModel):
+    name: str
+    description: str = ""
+    content: str
+    note: str = ""
+
+
+def _suggestion_dict(r) -> dict:
+    (i, uid, email, n, d, c, note, st, by, at, why, sk, ca) = r
+    return {"id": str(i), "user_id": str(uid), "email": email, "name": n, "description": d or "", "content": c,
+            "note": note or "", "status": st, "decided_by": by or "", "decided_at": _ts(at),
+            "decline_reason": why or "", "skill_id": str(sk) if sk else "", "created_at": _ts(ca)}
+
+
+_SUG_COLS = ("id, user_id, email, name, description, content, note, status, decided_by, decided_at, "
+             "decline_reason, skill_id, created_at")
+
+
+@member_router.post("/v1/skills/suggestions")
+def suggest_skill(body: SuggestBody, user: dict = Depends(license_user)):
+    uid = user["sub"]
+    name, description, content = _validate_basics(body.name, body.description, body.content)
+    note = _clean_text(body.note, 1000, "The note")
+    with db() as con:
+        oid = _member_org(con, uid)
+        if not oid:
+            raise HTTPException(403, "You're not part of an organization, so there's no admin to send this to.")
+        if _name_taken(con, oid, name):
+            raise HTTPException(409, f"Your organization already has a skill named '{name}'. Rename yours to suggest it.")
+        n = con.run("""select count(*) from kryex.org_skill_suggestions
+                        where user_id = cast(:u as uuid) and status = 'pending'""", u=uid)[0][0]
+        if n >= SUGGESTIONS_PENDING_PER_PERSON:
+            raise HTTPException(422, f"You already have {n} suggestions waiting for an admin — wait for a decision first.")
+        if con.run("""select 1 from kryex.org_skill_suggestions where user_id = cast(:u as uuid)
+                        and lower(name) = lower(:n) and status = 'pending'""", u=uid, n=name):
+            raise HTTPException(409, f"You already suggested '{name}' — it's waiting for an admin.")
+        email = (con.run("select email from kryex.profiles where user_id = cast(:u as uuid)", u=uid) or [[""]])[0][0] or ""
+        r = con.run(f"""insert into kryex.org_skill_suggestions (org_id, user_id, email, name, description, content, note)
+                        values (cast(:o as uuid), cast(:u as uuid), :e, :n, :d, :c, :t)
+                        returning {_SUG_COLS}""", o=oid, u=uid, e=email, n=name, d=description, c=content, t=note)
+        sug = _suggestion_dict(r[0])
+        from . import policy as _policy
+        _policy.audit_event(con, "user", email or uid, "org_skill.suggested",
+                            {"suggestion_id": sug["id"], "name": name, "chars": len(content)}, org_id=oid)
+        try:
+            from . import notify
+            notify.tell_admins(con, oid, {"request_type": "skill", "user_email": email, "name": name,
+                                          "detail": description, "reason": note, "suggestion_id": sug["id"]},
+                               ref=f"skillsug-{sug['id']}")
+        except Exception:
+            pass
+    return sug
+
+
+@member_router.get("/v1/skills/suggestions")
+def my_skill_suggestions(user: dict = Depends(license_user)):
+    with db() as con:
+        rows = con.run(f"""select {_SUG_COLS} from kryex.org_skill_suggestions
+                            where user_id = cast(:u as uuid) order by created_at desc limit 100""", u=user["sub"])
+    return {"suggestions": [_suggestion_dict(r) for r in rows]}
+
+
+@member_router.post("/v1/skills/suggestions/{suggestion_id}/withdraw")
+def withdraw_skill_suggestion(suggestion_id: str, user: dict = Depends(license_user)):
+    if not _UUID_RE.match(suggestion_id or ""):
+        raise HTTPException(404, "suggestion not found")
+    with db() as con:
+        r = con.run("""update kryex.org_skill_suggestions set status = 'withdrawn', decided_at = now(),
+                              decided_by = 'requester'
+                        where id = cast(:i as uuid) and user_id = cast(:u as uuid) and status = 'pending'
+                        returning id""", i=suggestion_id, u=user["sub"])
+        if not r:
+            raise HTTPException(409, "That suggestion isn't waiting any more (already decided or withdrawn).")
+    return {"ok": True}
+
+
+@router.get("/skill-suggestions")
+def list_skill_suggestions(status: str = "pending", admin: dict = Depends(admin_auth)):
+    with db() as con:
+        oid = _require_org(con, admin)
+        if status == "pending":
+            rows = con.run(f"""select {_SUG_COLS} from kryex.org_skill_suggestions
+                                where org_id = cast(:o as uuid) and status = 'pending' order by created_at""", o=oid)
+        else:
+            rows = con.run(f"""select {_SUG_COLS} from kryex.org_skill_suggestions
+                                where org_id = cast(:o as uuid) and created_at > now() - interval '90 days'
+                                order by created_at desc limit 200""", o=oid)
+    return {"suggestions": [_suggestion_dict(r) for r in rows]}
+
+
+def _pending_suggestion(con, oid: str, suggestion_id: str):
+    if not _UUID_RE.match(suggestion_id or ""):
+        raise HTTPException(404, "suggestion not found")
+    r = con.run(f"""select {_SUG_COLS} from kryex.org_skill_suggestions
+                     where id = cast(:i as uuid) and org_id = cast(:o as uuid) for update""", i=suggestion_id, o=oid)
+    if not r:
+        raise HTTPException(404, "suggestion not found")
+    sug = _suggestion_dict(r[0])
+    if sug["status"] != "pending":
+        raise HTTPException(409, f"This suggestion was already {sug['status']}"
+                                 + (f" by {sug['decided_by']}" if sug["decided_by"] and sug["decided_by"] != "requester" else "") + ".")
+    return sug
+
+
+def _tell_requester(con, sug: dict, approved: bool, reason: str = "") -> None:
+    try:
+        from . import notify
+        if approved:
+            notify.send_async("request_approved", sug["email"], {"subject_kind": "skill", "name": sug["name"]},
+                              ref=f"skillsug-{sug['id']}")
+        else:
+            notify.send_async("request_declined", sug["email"], {"subject_kind": "skill", "name": sug["name"],
+                                                                 "reason": reason}, ref=f"skillsug-{sug['id']}")
+    except Exception:
+        pass
+
+
+@router.post("/skill-suggestions/{suggestion_id}/approve")
+def approve_skill_suggestion(suggestion_id: str, body: SkillBody, admin: dict = Depends(admin_auth)):
+    """Becomes an organization skill — with whatever edits the admin made in the editor first."""
+    with db() as con:
+        oid = _require_org(con, admin)
+        sug = _pending_suggestion(con, oid, suggestion_id)
+        s = _validate_skill(con, oid, body)
+        n = con.run("select count(*) from kryex.org_skills where org_id = cast(:o as uuid)", o=oid)[0][0]
+        if n >= SKILLS_PER_ORG_MAX:
+            raise HTTPException(422, f"This organization already has {SKILLS_PER_ORG_MAX} skills — delete one first.")
+        if _name_taken(con, oid, s["name"]):
+            raise HTTPException(409, f"A skill named '{s['name']}' already exists — rename this one before approving.")
+        row = _insert_skill(con, admin, oid, s, {"from_suggestion": suggestion_id, "suggested_by": sug["email"]})
+        con.run("""update kryex.org_skill_suggestions set status = 'approved', decided_by = :w, decided_at = now(),
+                          skill_id = cast(:k as uuid) where id = cast(:i as uuid)""",
+                w=get_current_admin_email(admin), k=str(row[0]), i=suggestion_id)
+        _audit(con, admin, oid, "org_skill.suggestion_approved",
+               {"suggestion_id": suggestion_id, "skill_id": str(row[0]), "suggested_by": sug["email"]})
+        _tell_requester(con, sug, True)
+        return {"ok": True, "skill": _skill_dict(row, {g["id"]: g["name"] for g in _org_groups(con, oid)})}
+
+
+class DeclineBody(BaseModel):
+    reason: str = ""
+
+
+@router.post("/skill-suggestions/{suggestion_id}/decline")
+def decline_skill_suggestion(suggestion_id: str, body: DeclineBody, admin: dict = Depends(admin_auth)):
+    reason = _clean_text(body.reason, 500, "The reason")
+    with db() as con:
+        oid = _require_org(con, admin)
+        sug = _pending_suggestion(con, oid, suggestion_id)
+        con.run("""update kryex.org_skill_suggestions set status = 'declined', decided_by = :w, decided_at = now(),
+                          decline_reason = :r where id = cast(:i as uuid)""",
+                w=get_current_admin_email(admin), r=reason, i=suggestion_id)
+        _audit(con, admin, oid, "org_skill.suggestion_declined",
+               {"suggestion_id": suggestion_id, "suggested_by": sug["email"], "reason": reason})
+        _tell_requester(con, sug, False, reason)
+    return {"ok": True}

@@ -89,6 +89,27 @@ def my_requests(days: int = 90, user: dict = Depends(license_user)):
                 "decided_by": "" if withdrawn else _who(resolved_by),
                 "session_id": "", "can_withdraw": status == "pending",
             })
+        # Skills offered to the organization (migration 051).
+        try:
+            rows = con.run("""select id, name, note, status, created_at, decided_at, decided_by, decline_reason
+                                from kryex.org_skill_suggestions
+                               where user_id = cast(:u as uuid)
+                                 and (status = 'pending' or created_at > now() - make_interval(days => :d))
+                               order by created_at desc limit 100""", u=uid, d=days)
+        except Exception:
+            rows = []
+        for sid, name, note, status, created, decided_at, decided_by, why in rows:
+            st = {"declined": "denied"}.get(status, status)
+            items.append({
+                "id": f"skill_suggestion:{sid}", "ref": {"type": "skill_suggestion", "id": str(sid)},
+                "kind": "skill_suggestion", "kind_label": "Skill suggestion",
+                "title": f"Share \u201c{name}\u201d with your organization",
+                "place": "Skills", "source": "skills", "connection": "", "tool": "", "op_class": "", "capability": "",
+                "code": None, "ask": note or "", "reason": why or "",
+                "status": st, "created_at": _ib._iso(created), "decided_at": _ib._iso(decided_at),
+                "decided_by": "" if status == "withdrawn" else _who(decided_by),
+                "session_id": "", "can_withdraw": status == "pending",
+            })
     items.sort(key=lambda i: -_ib._ts(i["created_at"]))
     counts = {}
     for i in items:

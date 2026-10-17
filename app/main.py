@@ -908,6 +908,7 @@ app.include_router(_voice.router)
 app.include_router(_admin.router)
 from . import org_agent as _org_agent  # noqa: E402
 app.include_router(_org_agent.router)   # org instructions + skills (migration 050)
+app.include_router(_org_agent.member_router)   # desktop: skill usage + suggestions (migration 051)
 app.include_router(_org.router)
 app.include_router(_platform.router)
 app.include_router(_feedback.user_router)

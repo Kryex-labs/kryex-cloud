@@ -327,6 +327,12 @@ def collect(con, oid: str, days: int) -> dict:
             "link": {"href": f"/users?open={uid}", "label": "Open in Users"}})
 
     # ── who these people are: team, groups, role ──────────────────────────
+    # ── skill suggestions (migration 051) ─────────────────────────────────
+    try:
+        items.extend(_skill_suggestion_items(con, oid, days))
+    except Exception:
+        pass                    # a problem here must never take the whole inbox down
+
     uids = sorted({i["user_id"] for i in items if i.get("user_id")})
     people, teams, groups = {}, {}, {}
     if uids:
@@ -362,6 +368,37 @@ def collect(con, oid: str, days: int) -> dict:
         "roles": sorted({p["role"] for p in people.values()}),
         "counts": {s: sum(1 for i in items if i["section"] == s) for s in order},
     }
+
+
+def _skill_suggestion_items(con, oid: str, days: int) -> list:
+    """A member offered one of their personal skills to the org: pending ones need a decision, decided
+    ones show for a while like the other requests. Approve / decline: app/org_agent.py."""
+    out = []
+    rows = con.run("""select id, user_id, email, name, description, content, note, status, decided_by,
+                              decided_at, decline_reason, created_at
+                         from kryex.org_skill_suggestions
+                        where org_id = cast(:o as uuid) and status <> 'withdrawn'
+                          and (status = 'pending' or coalesce(decided_at, created_at) > now() - make_interval(days => :d))
+                        order by created_at desc limit 200""", o=oid, d=days)
+    for i, uid, email, name, desc, content, note, status, by, at, why, created in rows:
+        pending = status == "pending"
+        item = {"id": f"skill_suggestion:{i}", "section": "decide" if pending else "fyi", "source": "skills",
+                "user_id": str(uid), "email": email, "created_at": _iso(created if pending else (at or created)),
+                "kind": "skill_suggestion", "kind_label": "Skill suggestion",
+                "title": f"Add \u201c{name}\u201d as an organization skill", "place": "Skills",
+                "skill_suggestion": {"id": str(i), "name": name, "description": desc or "", "content": content},
+                "code": {"label": "The skill", "text": content},
+                "facts": [["Suggested by", email or "\u2014"], ["When to use", _short(desc, 200) or "\u2014"]],
+                "link": {"href": f"/skills?suggestion={i}", "label": "Review in Skills"}}
+        if note:
+            item["ask"] = _short(note, 600)
+        if not pending:
+            item["title"] += f" \u2014 {status}" + (f" by {by}" if by else "")
+            item["status"] = status
+            if why:
+                item["facts"].append(["Reason", _short(why, 200)])
+        out.append(item)
+    return out
 
 
 def _ts(v) -> float:
