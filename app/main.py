@@ -906,6 +906,8 @@ from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
 app.include_router(_gateway.router)
 app.include_router(_voice.router)
 app.include_router(_admin.router)
+from . import org_agent as _org_agent  # noqa: E402
+app.include_router(_org_agent.router)   # org instructions + skills (migration 050)
 app.include_router(_org.router)
 app.include_router(_platform.router)
 app.include_router(_feedback.user_router)

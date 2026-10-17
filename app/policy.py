@@ -1081,7 +1081,14 @@ def build_manifest(con, user_id: str) -> dict:
             # The manifest is already per-user, so this is the natural place to
             # resolve org + individual policy into the ONE answer that applies
             # to this person. The client never has to combine tiers itself.
-            "org_policy": effective_code_policy(con, org_id, user_id)}
+            "org_policy": effective_code_policy(con, org_id, user_id),
+            # Org instructions + the org skills that apply to this person (migration 050).
+            **_org_agent_context(con, org_id, user_id)}
+
+
+def _org_agent_context(con, org_id: str, user_id: str) -> dict:
+    from . import org_agent
+    return org_agent.org_agent_context(con, org_id, user_id)
 
 
 # Keys an admin may set org-wide for Kryex Code. Kept to an explicit allowlist:
