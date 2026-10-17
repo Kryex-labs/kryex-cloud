@@ -28,7 +28,8 @@ import time
 
 import jwt
 import requests
-from fastapi import APIRouter, Body, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request
+from starlette.concurrency import run_in_threadpool
 
 log = logging.getLogger("kryex.background")
 
@@ -128,9 +129,23 @@ router = APIRouter()
 
 
 @router.post("/internal/tasks/notify", include_in_schema=False)
-def run_notify_task(request: Request, payload: dict = Body(...)):
-    """One queued email job. 503 asks Cloud Tasks to retry (the send failed and released its claim)."""
-    _verify(request)
+async def run_notify_task(request: Request):
+    """One queued email job. The caller is checked before the body is even read; the work runs in the
+    thread pool (it does database and HTTP calls)."""
+    await run_in_threadpool(_verify, request)
+    raw = await request.body()
+    return await run_in_threadpool(_run_notify, raw)
+
+
+def _run_notify(raw: bytes):
+    """503 asks Cloud Tasks to retry (the send failed and released its claim)."""
+    try:
+        payload = json.loads(raw or b"{}")
+        if not isinstance(payload, dict):
+            raise ValueError("not an object")
+    except ValueError:
+        log.warning("malformed notify task dropped")
+        return {"ok": False, "dropped": True}        # 2xx: a malformed task never gets better by retrying
     from . import notify
     fn = notify.TASKS.get(str(payload.get("fn", "")))
     if fn is None:
@@ -138,6 +153,9 @@ def run_notify_task(request: Request, payload: dict = Body(...)):
         return {"ok": False, "dropped": True}        # 2xx: retrying an unknown task can never help
     args = payload.get("args") or []
     kwargs = payload.get("kwargs") or {}
+    if not isinstance(args, list) or not isinstance(kwargs, dict):
+        log.warning("notify task %r with malformed arguments dropped", payload.get("fn"))
+        return {"ok": False, "dropped": True}
     res = fn(*args, **kwargs)
     if res == notify.FAILED:
         raise HTTPException(503, "send failed; retry")
