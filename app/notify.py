@@ -5,7 +5,8 @@ How mail leaves: kryex-cloud runs where outbound SMTP is blocked, so it makes on
 in kryex-admin's lib/notify-mail.js; this module decides WHO gets WHAT and WHEN, and it is built so that it can never get
 in the way of the thing that triggered it:
 
-  * never raises, and never blocks a request: sends run on a background thread;
+  * never raises, and never blocks a request: sends run on a background thread -- or, on Cloud Run with request-based
+    billing, as Cloud Tasks pushed back to this service (app/background.py), retried with backoff if a send fails;
   * never sends the same thing twice: a (recipient, kind, ref) row in kryex.email_log is claimed first, and a failed send
     releases the claim so the next natural moment can retry;
   * never floods: every kind has a hard per-recipient cap per 24 hours;
@@ -104,6 +105,10 @@ def send(kind: str, to: str, data: dict, ref: str = "") -> str:
 def _run(fn, *a, **kw):
     if INLINE:
         return fn(*a, **kw)
+    from . import background as _bg
+    name = next((k for k, v in TASKS.items() if v is fn), None)
+    if name and _bg.tasks_enabled() and _bg.enqueue(name, list(a), dict(kw)):
+        return None
     threading.Thread(target=lambda: _safe(fn, *a, **kw), daemon=True, name="kryex-notify").start()
     return None
 
@@ -273,3 +278,8 @@ def account_status(email: str, status: str, ref: str = ""):
 
 def device_revoked(email: str, label: str):
     send_async("device_revoked", email, {"device_label": label})      # no ref: a device can be revoked, restored and revoked again
+
+
+# Jobs that may run as a queued Cloud Task (background.enqueue / POST /internal/tasks/notify), by name.
+# Only these, and only with JSON arguments: a task names one of them, never arbitrary code.
+TASKS = {"send": send, "welcome": _welcome_worker}

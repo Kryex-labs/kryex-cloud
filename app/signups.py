@@ -290,20 +290,29 @@ def _enabled() -> bool:
     return _deploy_env.on_server()
 
 
-def _loop():
+def tick():
+    """One pass of the notifier, one worker at a time. Returns emails sent, or why it didn't run.
+    Called by the loop below, or by Cloud Scheduler (app/background.py)."""
+    if not _enabled():
+        return "disabled"
     from .main import db
+    with db() as con:
+        if not con.run("select pg_try_advisory_lock(hashtext('kryex-signup-notify'))")[0][0]:
+            return "busy"
+        try:
+            n = notify_new_signups(con)
+            if n:
+                log.info("sign-up notifications sent: %s", n)
+            return n
+        finally:
+            con.run("select pg_advisory_unlock(hashtext('kryex-signup-notify'))")
+
+
+def _loop():
     time.sleep(20)
     while True:
         try:
-            with db() as con:
-                got = con.run("select pg_try_advisory_lock(hashtext('kryex-signup-notify'))")[0][0]
-                if got:
-                    try:
-                        n = notify_new_signups(con)
-                        if n:
-                            log.info("sign-up notifications sent: %s", n)
-                    finally:
-                        con.run("select pg_advisory_unlock(hashtext('kryex-signup-notify'))")
+            tick()
         except Exception as e:
             log.warning("sign-up notifier skipped: %s", e)
         time.sleep(NOTIFY_EVERY_S)
@@ -311,7 +320,8 @@ def _loop():
 
 def start():
     global _started
-    if _started or not _enabled():
+    from . import background as _bg
+    if _started or not _enabled() or not _bg.threads_mode():     # cloud mode: Cloud Scheduler calls tick()
         return
     _started = True
     threading.Thread(target=_loop, daemon=True, name="kryex-signup-notify").start()

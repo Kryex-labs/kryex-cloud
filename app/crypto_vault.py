@@ -395,34 +395,50 @@ PLATFORM_ORG_ID = "00000000-0000-0000-0000-00000000ffff"
 _started = False
 
 
+def _seal_enabled() -> bool:
+    # Only on the real server (Railway / Cloud Run), or when explicitly asked. Never from a
+    # local run or a test: one holding a throwaway master key would otherwise
+    # seal real rows with a key that is then lost.
+    flag = os.environ.get("KRYEX_SEAL_ON_START")
+    return bool(os.environ.get("KRYEX_MASTER_KEY_B64")) and (flag == "1" or (flag is None and _deploy_env.on_server()))
+
+
+def tick():
+    """Convert any plaintext secrets left (and re-wrap org keys after a master-key rotation), one worker at
+    a time. Idempotent. Run once after startup, or by Cloud Scheduler (app/background.py)."""
+    import logging
+    from .main import db
+    if not _seal_enabled():
+        return "disabled"
+    log = logging.getLogger("kryex.vault")
+    with db() as con:
+        if not con.run("select pg_try_advisory_lock(hashtext('kryex-seal-existing'))")[0][0]:
+            return "busy"
+        try:
+            n = seal_existing(con)
+            if n["connections"] or n["models"] or n["rewrapped"] or n["failed"]:
+                log.warning("vault: encrypted %s connection(s), %s model(s); re-wrapped %s org key(s); %s failed",
+                            n["connections"], n["models"], n["rewrapped"], n["failed"])
+            return n
+        finally:
+            con.run("select pg_advisory_unlock(hashtext('kryex-seal-existing'))")
+
+
 def start():
     """FastAPI startup: convert existing plaintext secrets once, in the
     background, one worker at a time. Only where the master key is set."""
     global _started
-    # Only on the real server (Railway), or when explicitly asked. Never from a
-    # local run or a test: one holding a throwaway master key would otherwise
-    # seal real rows with a key that is then lost.
-    flag = os.environ.get("KRYEX_SEAL_ON_START")
-    on_server = _deploy_env.on_server()
-    if _started or not os.environ.get("KRYEX_MASTER_KEY_B64") or not (flag == "1" or (flag is None and on_server)):
+    from . import background as _bg
+    if _started or not _seal_enabled() or not _bg.threads_mode():   # cloud mode: Cloud Scheduler calls tick()
         return
     _started = True
 
     def run():
         import logging
-        from .main import db
-        log = logging.getLogger("kryex.vault")
         time.sleep(20)
         try:
-            with db() as con:
-                if con.run("select pg_try_advisory_lock(hashtext('kryex-seal-existing'))")[0][0]:
-                    try:
-                        n = seal_existing(con)
-                        log.warning("vault: encrypted %s connection(s), %s model(s); re-wrapped %s org key(s); %s failed",
-                                    n["connections"], n["models"], n["rewrapped"], n["failed"])
-                    finally:
-                        con.run("select pg_advisory_unlock(hashtext('kryex-seal-existing'))")
+            tick()
         except Exception as e:
-            log.warning("vault: converting stored secrets failed: %s", e)
+            logging.getLogger("kryex.vault").warning("vault: converting stored secrets failed: %s", e)
 
     threading.Thread(target=run, daemon=True, name="kryex-seal-existing").start()

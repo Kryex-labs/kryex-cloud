@@ -298,19 +298,29 @@ def _enabled() -> bool:
     return _deploy_env.on_server()
 
 
-def _loop():
+def tick():
+    """One round of the due checks, one worker at a time. Returns how many connectors were checked, or a
+    reason it didn't run. Called by the loop below, or by Cloud Scheduler (app/background.py)."""
+    if not _enabled():
+        return "disabled"
     from .main import db
+    with db() as con:
+        if not con.run("select pg_try_advisory_lock(hashtext('kryex-connector-health'))")[0][0]:
+            return "busy"
+        try:
+            n = run_scheduled_checks(con)
+            if n:
+                log.info("connector health: checked %s connector(s)", n)
+            return n
+        finally:
+            con.run("select pg_advisory_unlock(hashtext('kryex-connector-health'))")
+
+
+def _loop():
     time.sleep(90)       # let the service finish starting
     while True:
         try:
-            with db() as con:
-                if con.run("select pg_try_advisory_lock(hashtext('kryex-connector-health'))")[0][0]:
-                    try:
-                        n = run_scheduled_checks(con)
-                        if n:
-                            log.info("connector health: checked %s connector(s)", n)
-                    finally:
-                        con.run("select pg_advisory_unlock(hashtext('kryex-connector-health'))")
+            tick()
         except Exception as e:
             log.warning("connector health check skipped: %s", e)
         time.sleep(_TICK_S)
@@ -319,7 +329,8 @@ def _loop():
 def start():
     """FastAPI startup hook. Off unless on the real server (deploy_env.on_server) or KRYEX_CONNECTOR_HEALTH=1."""
     global _started
-    if _started or not _enabled():
+    from . import background as _bg
+    if _started or not _enabled() or not _bg.threads_mode():     # cloud mode: Cloud Scheduler calls tick()
         return
     _started = True
     threading.Thread(target=_loop, daemon=True, name="kryex-connector-health").start()

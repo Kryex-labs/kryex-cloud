@@ -1,12 +1,31 @@
-# gcloud builds submit --region=asia-southeast1 --config cloudbuild.yaml \
-#   --service-account=projects/$PROJECT/serviceAccounts/kryex-build@$PROJECT.iam.gserviceaccount.com \
-#   --substitutions=_TAG=vN .
+# Build + deploy kryex-cloud to Cloud Run (asia-southeast1).
+#
+# Runs automatically on every push to `main` (Cloud Build trigger "kryex-cloud-main", service account
+# kryex-build). Manual run from this folder:
+#   gcloud builds submit --region=asia-southeast1 --config cloudbuild.yaml \
+#     --service-account=projects/$PROJECT/serviceAccounts/kryex-build@$PROJECT.iam.gserviceaccount.com .
+#
+# The deploy only swaps the image: env vars, secrets, scaling and billing settings stay as configured on
+# the service. If the new revision fails to start, Cloud Run keeps serving the previous one.
 steps:
-  - name: gcr.io/cloud-builders/docker
-    args: ["build", "-t", "asia-southeast1-docker.pkg.dev/$PROJECT_ID/kryex/kryex-cloud:${_TAG}", "."]
-images:
-  - asia-southeast1-docker.pkg.dev/$PROJECT_ID/kryex/kryex-cloud:${_TAG}
+  - id: compile
+    name: python:3.13-slim
+    entrypoint: python
+    args: ["-m", "compileall", "-q", "app"]
+  - id: build
+    name: gcr.io/cloud-builders/docker
+    args: ["build", "-t", "${_IMAGE}:${_TAG}", "."]
+  - id: push
+    name: gcr.io/cloud-builders/docker
+    args: ["push", "${_IMAGE}:${_TAG}"]
+  - id: deploy
+    name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
+    entrypoint: gcloud
+    args: ["run", "deploy", "kryex-cloud", "--image", "${_IMAGE}:${_TAG}", "--region", "asia-southeast1", "--quiet"]
 substitutions:
-  _TAG: latest
+  _IMAGE: asia-southeast1-docker.pkg.dev/${PROJECT_ID}/kryex/kryex-cloud
+  _TAG: ${SHORT_SHA:-manual-${BUILD_ID}}
 options:
   logging: CLOUD_LOGGING_ONLY
+  dynamicSubstitutions: true
+timeout: 1200s
