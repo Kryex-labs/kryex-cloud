@@ -493,13 +493,47 @@ def _params(activity: str, sort: str, order: str, limit: int, offset: int):
 
 
 # ── Endpoints ────────────────────────────────────────────────────────────────
+def _model_options(con, oid: str, used: list) -> list:
+    """Every model the model filter should offer: all models configured for the org in view
+    (its own, shared ones; for "all", every model), plus anything that has usage in range --
+    so a configured model with no calls yet (e.g. just added) can still be picked.
+    Same display name twice (e.g. a Kryex model and an org's own copy) gets its key appended."""
+    try:
+        if oid == "all":
+            rows = con.run("select key, display_name, enabled from kryex.gateway_models")
+        else:
+            rows = con.run("""select key, display_name, enabled from kryex.gateway_models
+                               where org_id = cast(:o as uuid) or org_id is null""", o=oid)
+    except Exception:
+        rows = []
+    opts = {k: {"key": k, "name": (n or k), "enabled": bool(en), "used": False} for k, n, en in rows}
+    for m in used or []:
+        k = m.get("model")
+        if not k:
+            continue
+        o = opts.setdefault(k, {"key": k, "name": m.get("display_name") or k, "enabled": True, "used": False})
+        o["used"] = True
+    names = {}
+    for o in opts.values():
+        names[o["name"].lower()] = names.get(o["name"].lower(), 0) + 1
+    out = []
+    for o in opts.values():
+        label = o["name"] if names[o["name"].lower()] == 1 else f'{o["name"]} · {o["key"]}'
+        if not o["enabled"]:
+            label += " (off)"
+        out.append({"key": o["key"], "label": label, "enabled": o["enabled"], "used": o["used"]})
+    return sorted(out, key=lambda o: (not o["used"], o["label"].lower()))
+
+
 @router.get("/insights")
 def insights(frm: str = Query("", alias="from"), to: str = "", model: str = "", user: str = "",
              group: str = "", activity: str = "all", sort: str = "tokens", order: str = "",
              limit: int = 50, offset: int = 0, org: str = "", who: dict = Depends(insights_auth)):
     activity, sort, order, limit, offset = _params(activity, sort, order, limit, offset)
     with db() as con:
-        return _payload(con, who, frm, to, model, user, group, activity, sort, order, limit, offset, org)
+        out = _payload(con, who, frm, to, model, user, group, activity, sort, order, limit, offset, org)
+        out["model_options"] = _model_options(con, out["scope"]["org_id"], out["models"])
+        return out
 
 
 CSV_COLUMNS = [
