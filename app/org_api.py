@@ -2700,13 +2700,33 @@ def org_tree(admin: dict = Depends(admin_auth)):
     }
 
 
+_SEAL_ON_READ = {"at": 0.0}
+
+
+def _seal_now(force: bool = False) -> None:
+    """Seal anything pending before the log is read, so what an admin sees is sealed.
+    At most every few seconds per server (the page polls every 5s); always when forced
+    (verify, export). Its own connection: sealing commits its own transaction. Never raises."""
+    import time as _t
+    if not force and _t.time() - _SEAL_ON_READ["at"] < 4:
+        return
+    _SEAL_ON_READ["at"] = _t.time()
+    try:
+        from . import audit_seal as _audit_seal
+        with db() as c:
+            _audit_seal.seal_all(c, max_rounds=5)
+    except Exception:
+        pass
+
+
 @router.get("/audit")
 def audit_log(limit: int = 100, kind: str = "", session_id: str = "", admin: dict = Depends(admin_auth)):
     # LIVE GAP closed: zero org filter previously -- any admin could see
     # every org's entire audit trail. audit_events.org_id is NOT NULL,
     # now used to scope this to the caller's own org.
+    _seal_now()
     q = """select id, ts, actor_kind, actor_id, kind, session_id, payload,
-                  prev_hash, hash
+                  prev_hash, hash, seq, seal_hash, sealed_at
              from kryex.audit_events where org_id = cast(:org as uuid)"""
     with db() as con:
         args = {"org": _caller_org(con, admin)}
@@ -2718,8 +2738,73 @@ def audit_log(limit: int = 100, kind: str = "", session_id: str = "", admin: dic
         rows = con.run(q, **args)
     return [{"id": r[0], "ts": str(r[1]), "actor_kind": r[2],
              "actor_id": r[3], "kind": r[4], "session_id": r[5],
-             "payload": r[6], "prev_hash": r[7], "hash": r[8]}
+             "payload": r[6], "prev_hash": r[7], "hash": r[8],
+             "seq": r[9], "seal": r[10], "sealed_at": str(r[11]) if r[11] else None}
             for r in rows]
+
+
+@router.get("/audit/integrity")
+def audit_integrity(manual: bool = False, admin: dict = Depends(admin_auth)):
+    """Check this org's whole audit chain: every event's seal recomputed, the numbering and
+    links, and every signed checkpoint. Seals anything pending first. Read-only otherwise."""
+    from . import audit_seal as _audit_seal
+    _seal_now(force=True)
+    with db() as con:
+        oid = _caller_org(con, admin)
+        res = _audit_seal.verify(con, oid, seal_first=False)
+        # The page's automatic check on open isn't worth an event; a click, or a break, is.
+        if manual or res["status"] == "broken":
+            try:
+                from . import policy as _policy
+                _policy.audit_event(con, "admin", get_current_admin_email(admin), "audit.verified",
+                                    {"status": res["status"], "events": res["events"],
+                                     "problems": len(res["problems"])}, org_id=oid)
+            except Exception:
+                pass
+    return res
+
+
+@router.get("/audit/export")
+def audit_export(date_from: str = "", date_to: str = "", admin: dict = Depends(admin_auth)):
+    """A signed JSON-lines export of this org's audit chain (optionally a date range), with
+    every checkpoint and the public key, for scripts/verify_audit_export.py or an auditor."""
+    from fastapi.responses import StreamingResponse
+    from . import audit_seal as _audit_seal
+    from datetime import date as _date
+    def _d(v):
+        if not v:
+            return None
+        try:
+            return _date.fromisoformat(v[:10]).isoformat()
+        except ValueError:
+            raise HTTPException(422, "Dates must be YYYY-MM-DD.")
+    f, t = _d(date_from), _d(date_to)
+    with db() as con:
+        oid = _caller_org(con, admin)
+        try:
+            from . import policy as _policy
+            _policy.audit_event(con, "admin", get_current_admin_email(admin), "audit.exported",
+                                {"from": f, "to": t}, org_id=oid)
+        except Exception:
+            pass
+    _seal_now(force=True)
+
+    def gen():
+        with db() as con:
+            yield from _audit_seal.export_lines(con, oid, f, t)
+
+    name = f"kryex-audit-{oid[:8]}-{(f or 'start')}-{(t or 'now')}.jsonl"
+    return StreamingResponse(gen(), media_type="application/x-ndjson",
+                             headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+
+@router.get("/audit/public-key")
+def audit_public_key(admin: dict = Depends(admin_auth)):
+    """The key checkpoints and exports are signed with -- keep a copy outside Kryex."""
+    from .main import PUB_KEY_PEM
+    pem = PUB_KEY_PEM if isinstance(PUB_KEY_PEM, str) else PUB_KEY_PEM.decode()
+    import hashlib as _h
+    return {"public_key_pem": pem, "fingerprint": _h.sha256(pem.strip().encode()).hexdigest()[:32]}
 
 
 def _anomaly_acks(con, org_id: str) -> dict:

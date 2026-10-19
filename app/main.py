@@ -930,6 +930,8 @@ from . import account_api as _account  # noqa: E402
 app.include_router(_account.router)
 from . import my_requests_api as _my_requests  # noqa: E402
 app.include_router(_my_requests.router)
+from . import insights_api as _insights  # noqa: E402
+app.include_router(_insights.router)   # /admin/insights: who uses which model, how much
 
 from . import background as _background  # noqa: E402
 # /internal/tasks/notify + /internal/jobs/<name>: Cloud Tasks / Cloud Scheduler on Cloud Run
@@ -952,6 +954,12 @@ from . import crypto_vault as _crypto_vault  # noqa: E402
 # rotation). Background, idempotent, one worker at a time; only where the
 # master key is set.
 _crypto_vault.start()
+
+# Tamper-evident audit log: seal new events into each org's hash chain (app/audit_seal.py).
+# Self-hosted: a background thread every few seconds. Cloud: Cloud Scheduler calls the
+# audit-seal job every minute, and every read of the log seals first.
+from . import audit_seal as _audit_seal  # noqa: E402
+_audit_seal.start()
 
 
 @app.exception_handler(_crypto_vault.VaultError)

@@ -19,7 +19,7 @@ No secret values are in this file — only where each one lives and how to chang
               image from Artifact Registry  asia-southeast1-docker.pkg.dev/<project>/kryex/kryex-cloud
               secrets from Secret Manager, plain settings as env vars
                │                     ▲                        ▲
-               │          Cloud Tasks queue          Cloud Scheduler (3 jobs)
+               │          Cloud Tasks queue          Cloud Scheduler (4 jobs)
                │          "kryex-notify" (emails)    signup alerts / connector health / seal secrets
                ▼
         Supabase (ap-southeast-1 / Singapore) — Postgres + Supabase Auth (accounts, sign-in)
@@ -170,6 +170,8 @@ See what's set (names only for secrets):
 & $g run services describe kryex-cloud --region asia-southeast1 --format=yaml | Select-String "name:|key:"
 ```
 
+**Audit log (tamper-evident)**: `app/audit_seal.py`, migration 053. Events are written with one INSERT and sealed within a minute into one hash chain per org (`seq`, `seal_prev`, `seal_hash` cover every field); the chain head is signed with the licence key (`JWT_PRIVATE_KEY_PEM`) every 15 min into `kryex.audit_checkpoints`. Admin console → Audit log → Verify now / Export signed log; auditors run `scripts/verify_audit_export.py export.jsonl --public-key key.pem`. Sealing runs only on a server (`K_SERVICE` / Railway / `KRYEX_ON_SERVER=1`; `KRYEX_AUDIT_SEAL=0|1` overrides) -- never from a laptop or a test run, because a checkpoint signed with any other key reads as broken forever. **When rotating the licence key, append the old public key to `KRYEX_AUDIT_TRUSTED_KEYS`** (keep every retired one) or older checkpoints stop verifying.
+
 **Master key rotation** (still owed): add `KRYEX_MASTER_KEY_PREVIOUS_B64` (old value) and a new `KRYEX_MASTER_KEY_B64`, deploy, let the hourly `kryex-seal-existing` job re-wrap every org key, then remove the previous one.
 
 ---
@@ -223,6 +225,7 @@ The server only gets CPU while it's answering a request, so nothing is left runn
 | New-signup alert to staff | Scheduler `kryex-signup-notify` → `POST /internal/jobs/signup-notify` | every 2 min |
 | Connector health checks | Scheduler `kryex-connector-health` → `/internal/jobs/connector-health` | every 30 min (each connector every 6 h) |
 | Encrypt leftover plaintext secrets / re-wrap after key rotation | Scheduler `kryex-seal-existing` → `/internal/jobs/seal-existing` | hourly at :17 |
+| Seal new audit events into each org's tamper-evident chain + signed checkpoints | Scheduler `kryex-audit-seal` → `/internal/jobs/audit-seal` (also on every read of the audit log) | every minute |
 
 `/internal/*` accepts only a Google-signed token for `kryex-invoker` with the run.app URL as audience — anything else gets 401/403. Each job takes a database lock, so two copies can never run at once.
 

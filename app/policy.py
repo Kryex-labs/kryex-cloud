@@ -1482,32 +1482,19 @@ def set_audit_org(org_id) -> None:
 def audit_event(con, actor_kind: str, actor_id: str, kind: str,
                 payload: dict, org_id: str = None,
                 session_id: str = None, scope_id: str = None):
-    """Append one hash-chained event. Chain key = session_id when present,
-    else the org (admin/policy events chain org-wide). org_id defaults to
-    the org the current request resolved (set_audit_org), else DEFAULT_ORG."""
+    """Append one audit event: a single INSERT, nothing read first, so recording costs
+    what one insert costs. The tamper-evident seal (org-wide hash chain over every field,
+    signed checkpoints) is added moments later by app/audit_seal.py, in batches.
+    org_id defaults to the org the current request resolved (set_audit_org), else
+    DEFAULT_ORG. (Rows written before migration 053 also carry the older per-session
+    prev_hash/hash; new rows leave those empty -- the seal covers everything.)"""
     if not org_id:
         org_id = _AUDIT_ORG.get() or DEFAULT_ORG
-    if session_id:
-        prev = con.run(
-            """select hash from kryex.audit_events
-                where session_id = :sid order by id desc limit 1""",
-            sid=session_id)
-    else:
-        prev = con.run(
-            """select hash from kryex.audit_events
-                where org_id = cast(:org as uuid) and session_id is null
-                order by id desc limit 1""", org=org_id)
-    prev_hash = prev[0][0] if prev else ""
     body = json.dumps(payload, sort_keys=True, default=str)
-    digest = hashlib.sha256(
-        (prev_hash + kind + actor_id + body).encode()).hexdigest()
     con.run(
         """insert into kryex.audit_events
-               (org_id, actor_kind, actor_id, kind, scope_id, session_id,
-                payload, prev_hash, hash)
+               (org_id, actor_kind, actor_id, kind, scope_id, session_id, payload)
            values (cast(:org as uuid), :ak, :aid, :kind,
-                   cast(:scope as uuid), :sid, cast(:payload as jsonb),
-                   :prev, :hash)""",
+                   cast(:scope as uuid), :sid, cast(:payload as jsonb))""",
         org=org_id, ak=actor_kind, aid=actor_id, kind=kind,
-        scope=scope_id, sid=session_id, payload=body,
-        prev=prev_hash, hash=digest)
+        scope=scope_id, sid=session_id, payload=body)
