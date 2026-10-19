@@ -302,16 +302,32 @@ def usage_limits(user: dict = Depends(license_user)):
     }
 
 
+REQUEST_KINDS = ("access", "more_usage")
+NOTE_MAX = 500
+
+
 @router.post("/v1/access-request")
 def request_access(body: dict, user: dict = Depends(license_user)):
-    """Extension calls this when a chat call hits a quota 429 and the user
-    clicks "Request more access". Idempotent — a second click while one
-    request is still pending is a no-op (enforced by the DB's partial
-    unique index), so the admin never sees duplicate notifications for the
-    same user+model."""
-    model_key = str(body.get("model_key") or "")
+    """The person asks their admin for something about a model:
+        {model_key, kind?, note?}
+        kind 'access'      let me use a model I can't use yet
+        kind 'more_usage'  I need more of a model I already use (Kryex Code sends this from the
+                           limit-reached sheet and the 70% strip)
+    An older Kryex Code sends no kind: a request for a model the person can ALREADY use is then a
+    request for more usage (that is the only place it asked from), anything else is for access.
+    Idempotent per (person, model, kind): asking again while one is open changes nothing (the DB's
+    partial unique index), so the admin is never notified twice -- the answer says created=false
+    and the open request's id. A note sent with a repeat fills in an open request's empty note.
+
+    Answer: {ok, created, status, id, kind}."""
+    model_key = str(body.get("model_key") or "").strip()
     if not model_key:
         raise HTTPException(422, "model_key required")
+    kind = body.get("kind")
+    if kind is not None and kind not in REQUEST_KINDS:
+        raise HTTPException(422, "kind must be 'access' or 'more_usage'")
+    note = str(body.get("note") or "").replace(chr(13), "").strip()[:NOTE_MAX]
+    uid = user["sub"]
     with db() as con:
         if not con.run(
                 """select 1 from kryex.gateway_models m
@@ -321,29 +337,59 @@ def request_access(body: dict, user: dict = Depends(license_user)):
                           or m.org_id = coalesce(p.org_id, cast(:dorg as uuid))
                           or exists (select 1 from kryex.user_model_access a
                                       where a.model_key = m.key and a.user_id = p.user_id))""",
-                k=model_key, u=user["sub"], dorg=_DEFAULT_ORG):
+                k=model_key, u=uid, dorg=_DEFAULT_ORG):
             raise HTTPException(404, f"Unknown model '{model_key}'")
-        row = con.run(
-            """insert into kryex.access_requests(user_id, model_key)
-               values (:u, :m)
-               on conflict (user_id, model_key) where status = 'pending' do nothing
-               returning id""",
-            u=user["sub"], m=model_key)
+        has_access = any(r[0] == model_key for r in _allowed_models(con, uid))
+        if kind is None or (kind == "more_usage" and not has_access):
+            # (more of a model they can't use at all is, in fact, a request for access to it)
+            kind = "more_usage" if has_access else "access"
+        new_schema = _quota.has_more_usage_schema(con)
+        if new_schema:
+            row = con.run(
+                """insert into kryex.access_requests(user_id, model_key, kind, note)
+                   values (:u, :m, :k, :n)
+                   on conflict (user_id, model_key, kind) where status = 'pending' do nothing
+                   returning id""",
+                u=uid, m=model_key, k=kind, n=note)
+        else:
+            row = con.run(
+                """insert into kryex.access_requests(user_id, model_key)
+                   values (:u, :m)
+                   on conflict (user_id, model_key) where status = 'pending' do nothing
+                   returning id""",
+                u=uid, m=model_key)
         if row:
+            rid = row[0][0]
             try:
                 org = con.run("select coalesce(org_id, cast(:d as uuid))::text, email from kryex.profiles where user_id = cast(:u as uuid)",
-                              u=user["sub"], d=_DEFAULT_ORG)
-                _notify.new_model_request(con, user["sub"], (org[0][1] if org else "") or user.get("email", ""),
-                                          org[0][0] if org else _DEFAULT_ORG, model_key, row[0][0])
+                              u=uid, d=_DEFAULT_ORG)
+                usage = None
+                if kind == "more_usage" and has_access:
+                    st = _quota.states(con, uid, [model_key])[model_key]
+                    usage = {"used": st["used"], "limit": st["limit"], "scope": st["scope"],
+                             "reset_at": st["reset_at"]}
+                _notify.new_model_request(con, uid, (org[0][1] if org else "") or user.get("email", ""),
+                                          org[0][0] if org else _DEFAULT_ORG, model_key, rid,
+                                          kind=kind if new_schema else None, note=note, usage=usage)
             except Exception:
                 pass
-            return {"ok": True, "created": True}
-        existing = con.run(
-            """select status from kryex.access_requests
-                where user_id=:u and model_key=:m order by created_at desc limit 1""",
-            u=user["sub"], m=model_key)
+            return {"ok": True, "created": True, "status": "pending", "id": rid, "kind": kind}
+        if new_schema:
+            existing = con.run(
+                """select id, status, note from kryex.access_requests
+                    where user_id=:u and model_key=:m and kind=:k and status = 'pending'
+                    order by created_at desc limit 1""", u=uid, m=model_key, k=kind)
+            if existing and note and not existing[0][2]:
+                con.run("update kryex.access_requests set note = :n where id = :i and status = 'pending'",
+                        n=note, i=existing[0][0])
+        else:
+            existing = con.run(
+                """select id, status from kryex.access_requests
+                    where user_id=:u and model_key=:m order by created_at desc limit 1""",
+                u=uid, m=model_key)
     return {"ok": True, "created": False,
-            "status": existing[0][0] if existing else "pending"}
+            "status": existing[0][1] if existing else "pending",
+            "id": existing[0][0] if existing else None, "kind": kind}
 
 
 @router.post("/v1/chat/completions")

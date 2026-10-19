@@ -13,7 +13,9 @@ in the way of the thing that triggered it:
   * never mails test / reserved addresses (`.invalid`, `.test`, `example.*` ...), so fixtures and demos stay silent;
   * one switch turns it all off: NOTIFICATIONS_DISABLED=1.
 
-Emails carry model NAMES and facts, never token counts.
+Emails carry model NAMES and facts. The one exception is a request for more usage: the admin deciding it needs to
+see where the person stands (used / limit / reset), and the person is told what they were given ("+500k tokens until
+18:00 UTC", "a new limit of 2M") -- that IS the answer to their request.
 """
 import logging
 import os
@@ -180,15 +182,19 @@ def model_name(con, key: str) -> str:
     return (r[0][0] if r else "") or key
 
 
-def request_answered(con, user_id: str, model_key: str, request_id, approved: bool, detail: str = ""):
-    """A model request (access or a raised limit) was answered by an admin."""
+def request_answered(con, user_id: str, model_key: str, request_id, approved: bool, detail: str = "",
+                     reason: str = "", kind: str = "access"):
+    """A model request (access, or more usage) was answered by an admin. `detail` says what they were given,
+    `reason` why it was declined (both shown as written)."""
     try:
         email = user_email(con, user_id)
         name = model_name(con, model_key)
+        sk = "usage" if kind == "more_usage" else "model"
         if approved:
-            send_async("request_approved", email, {"subject_kind": "model", "name": name, "detail": detail}, ref=f"modelreq-{request_id}")
+            send_async("request_approved", email, {"subject_kind": sk, "name": name, "detail": detail}, ref=f"modelreq-{request_id}")
         else:
-            send_async("request_declined", email, {"subject_kind": "model", "name": name}, ref=f"modelreq-{request_id}")
+            send_async("request_declined", email, {"subject_kind": sk, "name": name, "reason": reason or ""},
+                       ref=f"modelreq-{request_id}")
     except Exception as e:
         log.warning("request_answered skipped: %s", e)
 
@@ -238,9 +244,31 @@ def tell_admins(con, org_id: str, data: dict, ref: str):
         log.warning("tell_admins skipped: %s", e)
 
 
-def new_model_request(con, user_id: str, email: str, org_id: str, model_key: str, request_id):
-    tell_admins(con, org_id, {"request_type": "model", "user_email": email, "name": model_name(con, model_key)},
-                ref=f"modelreq-{request_id}")
+def usage_line(usage) -> str:
+    """'Used 480k of 500k tokens (96%) · resets 2026-10-19 18:00 UTC' -- or '' when not known."""
+    try:
+        from . import quota as _q
+        used, limit = int(usage.get("used") or 0), int(usage.get("limit") or 0)
+        when = usage.get("reset_at")
+        when = when.strftime("%Y-%m-%d %H:%M UTC") if hasattr(when, "strftime") else str(when or "")
+        if not limit:
+            return f"Used {_q.fmt_tokens(used)} tokens (no limit)"
+        pct = min(100, round(used * 100 / limit))
+        return f"Used {_q.fmt_tokens(used)} of {_q.fmt_tokens(limit)} tokens ({pct}%)" + (f" · resets {when}" if when else "")
+    except Exception:
+        return ""
+
+
+def new_model_request(con, user_id: str, email: str, org_id: str, model_key: str, request_id,
+                      kind: str | None = None, note: str = "", usage: dict | None = None):
+    """kind None = a database without migration 054 (the email reads as before)."""
+    data = {"request_type": "model" if kind is None else ("more_usage" if kind == "more_usage" else "model_access"),
+            "user_email": email, "name": model_name(con, model_key), "request_id": request_id}
+    if note:
+        data["reason"] = note
+    if usage:
+        data["detail"] = usage_line(usage)
+    tell_admins(con, org_id, data, ref=f"modelreq-{request_id}")
 
 
 def new_approval(con, approval_id, user):

@@ -2154,18 +2154,46 @@ class GrantBody(BaseModel):
     model_key: str
 
 
-def _auto_resolve_requests(con, user_id: str, model_key: str, detail: str = "You now have access to it."):
-    """Granting access or extending a quota for (user, model) implicitly
-    answers any pending access request for that same pair — the admin
-    shouldn't have to separately dismiss it too. The user is told by email,
-    but only if there really was a request waiting (a plain grant sends nothing)."""
-    answered = con.run("""update kryex.access_requests set status='granted', resolved_at=now(),
-                 resolved_by='admin'
-               where user_id=:u and model_key=:m and status='pending' returning id""",
-            u=user_id, m=model_key)
+def _auto_resolve_requests(con, user_id: str, model_key: str, detail: str = "You now have access to it.",
+                           kind: str = "access", mode: str = "access", amount=None, admin: dict | None = None):
+    """Granting access, or raising a limit, for (user, model) implicitly answers the pending request
+    it is the answer to -- the admin shouldn't have to separately dismiss it too. Only the matching
+    KIND (migration 054): granting access answers an access request, never a request for more usage
+    (the person already had access and their limit would not move -- the bug this replaced). The
+    user is told by email, but only if there really was a request waiting (a plain grant sends
+    nothing), and their Kryex Code learns at once (manifest push)."""
+    if quota_mod.has_more_usage_schema(con):
+        answered = con.run("""update kryex.access_requests set status='granted', resolved_at=now(),
+                     resolved_by='admin', decided_mode=:md, decided_amount=:a
+                   where user_id=:u and model_key=:m and status='pending' and kind=:k returning id""",
+                u=user_id, m=model_key, k=kind, md=mode, a=amount)
+    else:
+        answered = con.run("""update kryex.access_requests set status='granted', resolved_at=now(),
+                     resolved_by='admin'
+                   where user_id=:u and model_key=:m and status='pending' returning id""",
+                u=user_id, m=model_key)
     for r in answered or []:
-        notify.request_answered(con, user_id, model_key, r[0], True, detail)
+        notify.request_answered(con, user_id, model_key, r[0], True, detail, kind=kind)
+        _model_policy.audit_event(con, "admin", get_current_admin_email(admin), f"model_request.{mode}",
+                                  {"request_id": r[0], "user_id": user_id, "model_key": model_key, "kind": kind,
+                                   "amount": amount})
+    if answered:
+        _tell_desktop(con, user_id, [r[0] for r in answered], "granted")
     return len(answered or [])
+
+
+def _tell_desktop(con, user_id: str, request_ids, status: str):
+    """The person's Kryex Code learns about a decision at once: the manifest push makes it re-check
+    their requests (and re-sync model limits); the typed event says which request."""
+    try:
+        _model_policy.bump_manifest(con, user_id)
+    except Exception:
+        pass
+    for rid in request_ids or []:
+        try:
+            _model_policy.notify_user_event(user_id, {"type": "model_request", "id": rid, "status": status})
+        except Exception:
+            pass
 
 
 @router.post("/access/grant")
@@ -2177,7 +2205,7 @@ def grant(body: GrantBody, admin: dict = Depends(admin_auth)):
         added = con.run("""insert into kryex.user_model_access(user_id, model_key)
                    values (:u,:m) on conflict do nothing returning user_id""",
                 u=body.user_id, m=body.model_key)
-        answered = _auto_resolve_requests(con, body.user_id, body.model_key)
+        answered = _auto_resolve_requests(con, body.user_id, body.model_key, admin=admin)
         # A model added on the admin's own initiative: tell the user (a grant that answered a request already did).
         if added and not answered:
             notify.model_access(con, body.user_id, body.model_key)
@@ -2338,10 +2366,18 @@ def set_quota_override(body: QuotaOverrideBody, admin: dict = Depends(admin_auth
                      limit_tokens=:lt, reset_hours=:rh, window_start=now(),
                      tokens_used=0, updated_at=now(), updated_by='admin'""",
                 u=body.user_id, m=body.model_key, lt=body.limit_tokens, rh=body.reset_hours)
-        answered = _auto_resolve_requests(con, body.user_id, body.model_key, "Your usage limit was updated.")
+        quota_mod.end_bonuses(con, body.user_id, body.model_key)   # fresh window: extra given for the old one ends
         raised = prev is not None and prev != 0 and (body.limit_tokens == 0 or body.limit_tokens > prev)
+        answered = 0
+        if raised or not quota_mod.has_more_usage_schema(con):
+            answered = _auto_resolve_requests(con, body.user_id, body.model_key, _raise_detail(body.limit_tokens),
+                                              kind="more_usage", mode="raise", amount=body.limit_tokens, admin=admin)
         if raised and not answered:
             notify.limit_raised(con, body.user_id, body.model_key)
+            try:
+                _model_policy.bump_manifest(con, body.user_id)
+            except Exception:
+                pass
     return {"ok": True}
 
 
@@ -2477,52 +2513,216 @@ def set_quota_default(body: DefaultBody, admin: dict = Depends(admin_auth)):
     return {"ok": True}
 
 
-# ── Access requests (user asked admin for more, from the extension) ─────────
+# ── Requests from people: access to a model, or more usage of one ────────────
+_FMT = quota_mod.fmt_tokens
+
+
+def _when(d) -> str:
+    return d.strftime("%Y-%m-%d %H:%M UTC") if hasattr(d, "strftime") else str(d or "")
+
+
+def _raise_detail(limit_tokens: int) -> str:
+    return ("This model no longer has a limit for you." if not limit_tokens
+            else f"Your limit on this model is now {_FMT(limit_tokens)} tokens.")
+
+
+def usage_view(st: dict) -> dict:
+    """Where a person stands on one model, for the admin deciding a request for more (JSON-safe)."""
+    return {"used": st["used"], "limit": st["limit"], "base_limit": st.get("base_limit", st["limit"]),
+            "bonus": st.get("bonus", 0),
+            "bonus_until": st["bonus_until"].isoformat() if st.get("bonus_until") else None,
+            "scope": st["scope"], "scope_label": quota_mod.SCOPE_LABELS.get(st["scope"], st["scope"]),
+            "pool_source": st.get("source") if st["scope"] == "pool" else None,
+            "hours": st["hours"], "mode": st["mode"], "reset_at": st["reset_at"].isoformat()}
+
+
+def _request_rows(con, oid: str, where: str, **args):
+    """Requests in the caller's org, with the fields the console shows. Works with or without
+    migration 054 (kind reads 'access' without it)."""
+    extra = ("r.kind, r.note, r.decided_mode, r.decided_amount, r.decided_until, r.decline_reason"
+             if quota_mod.has_more_usage_schema(con)
+             else "'access', '', null, null, null::timestamptz, null")
+    return con.run(
+        f"""select r.id, r.user_id::text, p.email, r.model_key, coalesce(m.display_name, r.model_key),
+                  r.status, r.created_at::text, r.resolved_at::text, {extra}
+             from kryex.access_requests r
+             join kryex.profiles p on p.user_id = r.user_id
+             left join kryex.gateway_models m on m.key = r.model_key
+            where {where} and {_ORG_SCOPE}
+            order by r.created_at desc""", **args, **_org_args(oid))
+
+
+def request_json(r, usage=None) -> dict:
+    out = {"id": r[0], "user_id": r[1], "email": r[2], "model_key": r[3], "model_display_name": r[4],
+           "status": r[5], "created_at": r[6], "resolved_at": r[7], "kind": r[8] or "access", "note": r[9] or "",
+           "decision": ({"mode": r[10], "amount": r[11],
+                         "until": r[12].isoformat() if hasattr(r[12], "isoformat") else r[12],
+                         "reason": r[13] or ""} if r[10] else None)}
+    if usage is not None:
+        out["usage"] = usage
+    return out
+
+
+def usage_for_requests(con, rows) -> dict:
+    """{request id: usage_view} for the pending more-usage requests among `rows`, batched per person."""
+    by_user = {}
+    for r in rows:
+        if r[5] == "pending" and (r[8] or "access") == "more_usage":
+            by_user.setdefault(r[1], []).append(r)
+    out = {}
+    for uid, rs in by_user.items():
+        sts = quota_mod.states(con, uid, sorted({r[3] for r in rs}))
+        for r in rs:
+            if r[3] in sts:
+                out[r[0]] = usage_view(sts[r[3]])
+    return out
+
+
 @router.get("/access-requests")
 def access_requests(status: str = "pending", admin: dict = Depends(admin_auth)):
+    """Requests in the caller's org with this status. Each says what it is for (kind: 'access' or
+    'more_usage'), the person's note, the decision once made, and -- for a pending request for more
+    usage -- where they stand now (used / limit / which limit governs / reset)."""
     with db() as con:
         oid = _caller_org(con, admin)
-        rows = con.run(
-            f"""select r.id, r.user_id::text, p.email, r.model_key, m.display_name,
-                      r.status, r.created_at::text, r.resolved_at::text
-                 from kryex.access_requests r
-                 join kryex.profiles p on p.user_id = r.user_id
-                 join kryex.gateway_models m on m.key = r.model_key
-                where r.status = :s and {_ORG_SCOPE}
-                order by r.created_at desc""",
-            s=status, **_org_args(oid))
-    return {"requests": [{
-        "id": r[0], "user_id": r[1], "email": r[2], "model_key": r[3],
-        "model_display_name": r[4], "status": r[5], "created_at": r[6],
-        "resolved_at": r[7],
-    } for r in rows]}
+        rows = _request_rows(con, oid, "r.status = :s", s=status)
+        usage = usage_for_requests(con, rows)
+    return {"requests": [request_json(r, usage.get(r[0])) for r in rows]}
 
 
 class RequestIdBody(BaseModel):
     id: int
+    reason: str = ""
+
+
+def _pending_request(con, oid: str, rid: int):
+    """The pending request `rid` in the caller's org -- 404 for anything else (another org's id reads
+    exactly like a missing one)."""
+    rows = _request_rows(con, oid, "r.id = :i and r.status = 'pending'", i=rid)
+    if not rows:
+        raise HTTPException(404, "No pending request with that id")
+    return rows[0]
+
+
+def _decline(con, oid: str, admin: dict, rid: int, reason: str) -> dict:
+    reason = (reason or "").strip()[:500]
+    new_schema = quota_mod.has_more_usage_schema(con)
+    sets = ", decided_mode='decline', decline_reason=:why" if new_schema else ""
+    n = con.run(
+        f"""update kryex.access_requests set status='dismissed', resolved_at=now(),
+             resolved_by='admin'{sets}
+           where id=:i and status='pending'
+             and exists (select 1 from kryex.profiles p
+                          where p.user_id = kryex.access_requests.user_id
+                            and {_ORG_SCOPE})
+           returning id, user_id::text, model_key{", kind" if new_schema else ""}""",
+        i=rid, **({"why": reason} if new_schema else {}), **_org_args(oid))
+    if not n:
+        raise HTTPException(404, "No pending request with that id")
+    kind = n[0][3] if new_schema else "access"
+    notify.request_answered(con, n[0][1], n[0][2], n[0][0], False, reason=reason, kind=kind)
+    _model_policy.audit_event(con, "admin", get_current_admin_email(admin), "model_request.declined",
+                              {"request_id": rid, "user_id": n[0][1], "model_key": n[0][2], "kind": kind,
+                               "reason": reason}, org_id=oid)
+    _tell_desktop(con, n[0][1], [rid], "dismissed")
+    return {"ok": True, "status": "dismissed", "decision": {"mode": "decline", "reason": reason}}
 
 
 @router.post("/access-requests/dismiss")
 def dismiss_access_request(body: RequestIdBody, admin: dict = Depends(admin_auth)):
+    """Decline a request (optionally with a reason the person sees). Scoped via the requesting
+    user's own org -- access_requests has no org_id column of its own, so the subquery is what keeps
+    an admin from dismissing another tenant's pending request by id."""
     with db() as con:
         oid = _caller_org(con, admin)
-        # Scoped via the requesting user's own org -- access_requests has no
-        # org_id column of its own, so the subquery is what keeps an admin
-        # from dismissing another tenant's pending request by id.
-        n = con.run(
-            f"""update kryex.access_requests set status='dismissed', resolved_at=now(),
-                 resolved_by='admin'
-               where id=:i and status='pending'
-                 and exists (select 1 from kryex.profiles p
-                              where p.user_id = kryex.access_requests.user_id
-                                and {_ORG_SCOPE})
-               returning id, user_id::text, model_key""",
-            i=body.id, **_org_args(oid))
-        if n:
-            notify.request_answered(con, n[0][1], n[0][2], n[0][0], False)
-    if not n:
-        raise HTTPException(404, "No pending request with that id")
-    return {"ok": True}
+        return _decline(con, oid, admin, body.id, body.reason)
+
+
+class DecideBody(BaseModel):
+    id: int
+    decision: str                     # 'extra' | 'raise' | 'decline'
+    amount: int | None = None         # extra: tokens to add for this period
+    limit_tokens: int | None = None   # raise: the new per-person limit on this model (0 = no limit)
+    reset_hours: int | None = None    # raise: its window; default = the window that governs today
+    reason: str = ""                  # decline: shown to the person
+
+
+@router.post("/access-requests/decide")
+def decide_access_request(body: DecideBody, admin: dict = Depends(admin_auth)):
+    """Answer a request for more usage:
+        extra    give `amount` tokens on top of their current limit until it next resets
+        raise    set their own limit on this model to `limit_tokens` (the per-user override; a
+                 fresh window starts now, exactly like Access & quotas' "Set limit")
+        decline  with a `reason` they see (any request)
+    Each one resolves the request, writes an audit event, emails the person what was decided and
+    pushes it to their Kryex Code at once."""
+    if body.decision not in ("extra", "raise", "decline"):
+        raise HTTPException(422, "decision must be 'extra', 'raise' or 'decline'")
+    with db() as con:
+        oid = _caller_org(con, admin)
+        if body.decision == "decline":
+            return _decline(con, oid, admin, body.id, body.reason)
+        if not quota_mod.has_more_usage_schema(con):
+            raise HTTPException(409, "This needs database migration 054 (more-usage requests). Until it is applied, "
+                                     "raise the limit in Access & quotas.")
+        r = _pending_request(con, oid, body.id)
+        rid, uid, mkey, kind = r[0], r[1], r[3], r[8]
+        if kind != "more_usage":
+            raise HTTPException(422, "This is a request for access to the model. Grant access instead.")
+        _assert_model_visible(con, oid, mkey, f"Unknown model '{mkey}'")
+        st = quota_mod.states(con, uid, [mkey])[mkey]
+        who = get_current_admin_email(admin)
+        if body.decision == "extra":
+            amount = int(body.amount or 0)
+            if not (0 < amount <= 10**12):
+                raise HTTPException(422, "amount must be a positive number of tokens")
+            if not st["limit"]:
+                raise HTTPException(409, "They have no limit on this model right now, so there is nothing to add to.")
+            until = quota_mod.add_bonus(con, uid, mkey, st, amount, request_id=rid, granted_by=who)
+            mode, value = "extra", amount
+            detail = (f"You have {_FMT(amount)} more tokens on {r[4]} until your limit resets "
+                      f"({_when(until)}).")
+            event = {"amount": amount, "until": until.isoformat(), "scope": st["scope"],
+                     "limit_before": st["limit"], "used": st["used"]}
+        else:
+            lt = body.limit_tokens
+            if lt is None or not (0 <= lt <= 10**12):
+                raise HTTPException(422, "limit_tokens must be 0 (no limit) or a positive number of tokens")
+            base = st.get("base_limit", st["limit"])
+            if not base:
+                raise HTTPException(409, "They have no limit on this model right now.")
+            if lt != 0 and lt <= base:
+                raise HTTPException(422, f"That isn't higher than their current limit ({_FMT(base)} tokens).")
+            hrs = int(body.reset_hours or (st["hours"] if st["scope"] in ("override", "model") else 24))
+            if not (1 <= hrs <= 24 * 365):
+                raise HTTPException(422, "reset_hours must be between 1 and 8760")
+            con.run("""insert into kryex.user_model_quota
+                         (user_id, model_key, limit_tokens, reset_hours, window_start, tokens_used, updated_by)
+                       values (:u,:m,:lt,:rh,now(),0,'admin')
+                       on conflict (user_id, model_key) do update set
+                         limit_tokens=:lt, reset_hours=:rh, window_start=now(),
+                         tokens_used=0, updated_at=now(), updated_by='admin'""",
+                    u=uid, m=mkey, lt=lt, rh=hrs)
+            quota_mod.end_bonuses(con, uid, mkey)      # a fresh window starts; extra given for the old one ends
+            until, mode, value = None, "raise", lt
+            detail = _raise_detail(lt)
+            event = {"limit_tokens": lt, "reset_hours": hrs, "scope_before": st["scope"],
+                     "limit_before": base, "used": st["used"]}
+        n = con.run("""update kryex.access_requests
+                          set status='granted', resolved_at=now(), resolved_by='admin',
+                              decided_mode=:md, decided_amount=:a, decided_until=:t
+                        where id=:i and status='pending' returning id""",
+                    md=mode, a=value, t=until, i=rid)
+        if not n:
+            raise HTTPException(404, "No pending request with that id")
+        notify.request_answered(con, uid, mkey, rid, True, detail, kind="more_usage")
+        _model_policy.audit_event(con, "admin", who, f"model_request.{mode}",
+                                  {"request_id": rid, "user_id": uid, "model_key": mkey, **event}, org_id=oid)
+        _tell_desktop(con, uid, [rid], "granted")
+        new_st = quota_mod.states(con, uid, [mkey])[mkey]
+    return {"ok": True, "status": "granted",
+            "decision": {"mode": mode, "amount": value, "until": until.isoformat() if until else None},
+            "usage": usage_view(new_st)}
 
 
 @router.get("/coupons")

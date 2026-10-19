@@ -24,8 +24,9 @@ from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends
 
-from .admin_api import admin_auth, _caller_org, _ORG_SCOPE, _org_args
+from .admin_api import admin_auth, _caller_org, _ORG_SCOPE, _org_args, usage_view
 from .main import db
+from . import quota as _quota
 
 router = APIRouter(prefix="/admin")
 
@@ -168,28 +169,8 @@ def collect(con, oid: str, days: int) -> dict:
         section = "decide" if r[5] == "pending" else "fyi"
         items.append(_approval_item(r, ctypes.get(str(s.get("connection_id") or "")), section))
 
-    # ── model access requests ──────────────────────────────────────────────
-    rows = con.run(
-        f"""select r.id, r.user_id, p.email, r.model_key, coalesce(m.display_name, r.model_key),
-                   r.status, r.created_at, r.resolved_at
-              from kryex.access_requests r
-              join kryex.profiles p on p.user_id = r.user_id
-              left join kryex.gateway_models m on m.key = r.model_key
-             where {_ORG_SCOPE}
-               and (r.status = 'pending' or coalesce(r.resolved_at, r.created_at) > now() - make_interval(days => :d))
-             order by r.created_at desc limit 200""", d=days, **_org_args(oid))
-    for rid, uid, email, mkey, mname, status, created, resolved in rows:
-        pending = status == "pending"
-        items.append({
-            "id": f"model_request:{rid}", "section": "decide" if pending else "fyi", "source": "models",
-            "kind": "model_request", "kind_label": "Model request",
-            "title": f"Use {mname}" if pending else f"{mname} request — {'granted' if status == 'granted' else 'dismissed'}",
-            "user_id": str(uid), "email": email, "created_at": _iso(created if pending else (resolved or created)),
-            "place": "Access & quotas", "status": None if pending else status,
-            "model_request": {"id": rid, "model_key": mkey},
-            "facts": [["Requested by", email], ["Model", mname], ["Model key", mkey]],
-            "link": {"href": f"/manage-models?request={rid}&user={uid}&model={quote(str(mkey), safe='')}",
-                     "label": "Open in Access & quotas"}})
+    # ── model requests: access to a model, or more usage of one ────────────
+    items.extend(model_request_items(con, oid, days))
 
     # ── security findings ──────────────────────────────────────────────────
     try:
@@ -368,6 +349,105 @@ def collect(con, oid: str, days: int) -> dict:
         "roles": sorted({p["role"] for p in people.values()}),
         "counts": {s: sum(1 for i in items if i["section"] == s) for s in order},
     }
+
+
+def _fmt(n) -> str:
+    return _quota.fmt_tokens(int(n or 0))
+
+
+def _usage_facts(u: dict) -> list:
+    """Plain facts about where a person stands, for the admin deciding a request for more."""
+    if not u:
+        return []
+    if not u["limit"]:
+        used = f"{_fmt(u['used'])} tokens (no limit)"
+    else:
+        pct = min(100, round(u["used"] * 100 / u["limit"])) if u["limit"] else 0
+        used = f"{_fmt(u['used'])} of {_fmt(u['limit'])} tokens ({pct}%)"
+    facts = [["Used this period", used], ["Limit set by", u["scope_label"]]]
+    if u.get("bonus"):
+        facts.append(["Extra this period", f"+{_fmt(u['bonus'])} tokens (included above)"])
+    facts.append(["Resets", u["reset_at"]])
+    return facts
+
+
+def _decision_text(mode, amount, until, reason) -> str:
+    if mode == "extra":
+        return f"gave +{_fmt(amount)} tokens for this period"
+    if mode == "raise":
+        return "removed the limit" if not amount else f"raised the limit to {_fmt(amount)} tokens"
+    if mode == "decline":
+        return "declined"
+    if mode == "access":
+        return "granted access"
+    return ""
+
+
+def model_request_items(con, oid: str, days: int) -> list:
+    """Inbox items for kryex.access_requests. kind 'access' = "let me use this model" (granted from
+    Access & quotas / the Inbox's Grant); kind 'more_usage' = "I need more of a model I already use"
+    (decided with POST /admin/access-requests/decide: extra for this period, a raised limit, or a
+    decline with a reason). A pending request for more usage carries where the person stands now."""
+    new_schema = _quota.has_more_usage_schema(con)
+    extra = ("r.kind, r.note, r.decided_mode, r.decided_amount, r.decided_until, r.decline_reason" if new_schema
+             else "'access', '', null, null, null::timestamptz, null")
+    rows = con.run(
+        f"""select r.id, r.user_id, p.email, r.model_key, coalesce(m.display_name, r.model_key),
+                   r.status, r.created_at, r.resolved_at, {extra}
+              from kryex.access_requests r
+              join kryex.profiles p on p.user_id = r.user_id
+              left join kryex.gateway_models m on m.key = r.model_key
+             where {_ORG_SCOPE}
+               and (r.status = 'pending' or coalesce(r.resolved_at, r.created_at) > now() - make_interval(days => :d))
+             order by r.created_at desc limit 200""", d=days, **_org_args(oid))
+    # Where each person waiting on more usage stands now -- one states() call per person.
+    usage = {}
+    by_user = {}
+    for r in rows:
+        if r[5] == "pending" and r[8] == "more_usage":
+            by_user.setdefault(str(r[1]), set()).add(r[3])
+    for uid, keys in by_user.items():
+        try:
+            for k, st in _quota.states(con, uid, sorted(keys)).items():
+                usage[(uid, k)] = usage_view(st)
+        except Exception:
+            pass
+    out = []
+    for rid, uid, email, mkey, mname, status, created, resolved, kind, note, dmode, damount, duntil, dreason in rows:
+        pending = status == "pending"
+        more = kind == "more_usage"
+        link = {"href": f"/manage-models?request={rid}&user={uid}&model={quote(str(mkey), safe='')}",
+                "label": "Open in Access & quotas"}
+        item = {
+            "id": f"model_request:{rid}", "section": "decide" if pending else "fyi", "source": "models",
+            "user_id": str(uid), "email": email, "created_at": _iso(created if pending else (resolved or created)),
+            "place": "Access & quotas", "status": None if pending else status, "link": link,
+        }
+        if more:
+            u = usage.get((str(uid), mkey)) if pending else None
+            item.update(kind="usage_request", kind_label="More usage",
+                        title=f"More usage on {mname}",
+                        facts=[["Requested by", email], ["Model", mname], *_usage_facts(u)])
+            item["usage_request"] = {"id": rid, "model_key": mkey, "model_name": mname, "usage": u}
+            if not pending:
+                what = _decision_text(dmode, damount, duntil, dreason) or (
+                    "granted" if status == "granted" else "declined")
+                item["title"] = f"More usage on {mname} — {what}"
+                if dreason:
+                    item["facts"].append(["Reason given", _short(dreason, 300)])
+                if dmode == "extra" and duntil:
+                    item["facts"].append(["Extra until", _iso(duntil)])
+        else:
+            item["model_request"] = {"id": rid, "model_key": mkey}
+            item.update(kind="model_request", kind_label="Model request",
+                        title=f"Use {mname}" if pending else f"{mname} request — {'granted' if status == 'granted' else 'dismissed'}",
+                        facts=[["Requested by", email], ["Model", mname], ["Model key", mkey]])
+            if not pending and dreason:
+                item["facts"].append(["Reason given", _short(dreason, 300)])
+        if note:
+            item["ask"] = _short(note, 600)
+        out.append(item)
+    return out
 
 
 def _skill_suggestion_items(con, oid: str, days: int) -> list:

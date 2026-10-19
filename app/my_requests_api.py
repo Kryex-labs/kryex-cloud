@@ -2,7 +2,8 @@
 asked their admin for, and what happened to it. License-authenticated, always
 the caller's own requests only.
 
-  GET  /v1/my/requests?days=90           held agent calls, access requests, model requests
+  GET  /v1/my/requests?days=90           held agent calls, access requests, model requests (access to a
+                                         model, or more usage of one -- with the note and the decision)
   POST /v1/my/requests/model/{id}/withdraw   withdraw a pending model request
   (a pending approval is withdrawn with POST /v1/approvals/{id}/withdraw)
 
@@ -18,6 +19,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from .main import db
 from .gateway import license_user
 from . import inbox_api as _ib
+from . import quota as _quota
 
 router = APIRouter()
 
@@ -69,21 +71,31 @@ def my_requests(days: int = 90, user: dict = Depends(license_user)):
                 "session_id": s.get("session_id") or "",
                 "can_withdraw": status == "pending",
             })
-        rows = con.run("""select r.id, r.model_key, coalesce(m.display_name, r.model_key), r.status, r.created_at,
-                                 r.resolved_at, r.resolved_by
-                            from kryex.access_requests r
-                            left join kryex.gateway_models m on m.key = r.model_key
-                           where r.user_id = cast(:u as uuid)
-                             and (r.status = 'pending' or r.created_at > now() - make_interval(days => :d))
-                           order by r.created_at desc limit 200""", u=uid, d=days)
-        for rid, mkey, mname, status, created, resolved, resolved_by in rows:
+        new_schema = _quota.has_more_usage_schema(con)
+        extra = ("r.kind, r.note, r.decided_mode, r.decided_amount, r.decided_until, r.decline_reason" if new_schema
+                 else "'access', '', null, null, null::timestamptz, null")
+        rows = con.run(f"""select r.id, r.model_key, coalesce(m.display_name, r.model_key), r.status, r.created_at,
+                                  r.resolved_at, r.resolved_by, {extra}
+                             from kryex.access_requests r
+                             left join kryex.gateway_models m on m.key = r.model_key
+                            where r.user_id = cast(:u as uuid)
+                              and (r.status = 'pending' or r.created_at > now() - make_interval(days => :d))
+                            order by r.created_at desc limit 200""", u=uid, d=days)
+        for rid, mkey, mname, status, created, resolved, resolved_by, kind, note, dmode, damount, duntil, dreason in rows:
             withdrawn = status == "dismissed" and str(resolved_by or "").startswith("requester")
             st = {"pending": "pending", "granted": "approved", "dismissed": "denied"}.get(status, status)
+            more = kind == "more_usage"
+            decision = None
+            if dmode and not withdrawn:
+                decision = {"mode": dmode, "amount": damount, "until": _ib._iso(duntil), "reason": dreason or ""}
             items.append({
                 "id": f"model_request:{rid}", "ref": {"type": "model_request", "id": rid},
-                "kind": "model_request", "kind_label": "Model request", "title": f"Use {mname}",
+                "kind": "usage_request" if more else "model_request",
+                "kind_label": "More usage" if more else "Model request",
+                "title": f"More usage on {mname}" if more else f"Use {mname}",
                 "place": "Models", "source": "models", "connection": "", "tool": "", "op_class": "", "capability": "",
-                "code": None, "ask": "", "model": mname, "model_key": mkey,
+                "code": None, "ask": note or "", "model": mname, "model_key": mkey,
+                "request_kind": kind or "access", "decision": decision, "reason": (dreason or "") if not withdrawn else "",
                 "status": "withdrawn" if withdrawn else st,
                 "created_at": _ib._iso(created), "decided_at": _ib._iso(resolved),
                 "decided_by": "" if withdrawn else _who(resolved_by),
