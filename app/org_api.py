@@ -2807,6 +2807,434 @@ def audit_public_key(admin: dict = Depends(admin_auth)):
     return {"public_key_pem": pem, "fingerprint": _h.sha256(pem.strip().encode()).hexdigest()[:32]}
 
 
+# ── Audit search: the whole history, server-side ────────────────────────────
+# GET /audit above returns the latest <=500 rows and the console used to filter that window
+# in the browser, so anything older was unreachable. /audit/search filters, counts and pages
+# the caller's ENTIRE org history in SQL: keyset pages on id desc, exact totals while cheap,
+# and per-dimension facets (each facet ignores its own filter, so a dropdown always shows what
+# picking another value would give). Every query is pinned to the caller's org by
+# _caller_org; user input only ever travels as bind parameters -- the SQL text below is built
+# from fixed fragments chosen by which filters are present, never from the values themselves.
+AUDIT_GROUPS = ("tool", "access", "connection", "approval", "mcp", "connector", "other")
+AUDIT_ACTOR_KINDS = ("agent", "admin", "user", "system")
+AUDIT_SEARCH_MAX = 500
+AUDIT_EXACT_TOTAL_MAX = 50_000      # count exactly up to here; beyond it, the planner's estimate
+AUDIT_FACET_WINDOW = 50_000         # facets scan at most this many (most recent) matching rows
+AUDIT_SEARCH_TIMEOUT = "20s"        # a pathological payload search can't hold a connection forever
+AUDIT_SESSION_MAX = 10_000
+
+# Same bucketing as the console's kindGroup() (app/audit/page.jsx) -- keep the two in step.
+_AU_GROUP = """(case when starts_with(e.kind, 'tool.') then 'tool'
+       when starts_with(e.kind, 'grant.') or starts_with(e.kind, 'access_request.') then 'access'
+       when starts_with(e.kind, 'connection.') then 'connection'
+       when starts_with(e.kind, 'approval.') then 'approval'
+       when e.kind ~ '^mcp_(connection|tool|tier|user_tools)\\.' then 'mcp'
+       when starts_with(e.kind, 'connector.') then 'connector'
+       else 'other' end)"""
+# Same as the console's isDenial().
+_AU_DENY = "(lower(coalesce(e.payload->>'decision', '')) in ('deny', 'denied', 'denied_by_policy'))"
+# Team = the actor's scope name, exactly as the console derived it from /admin/org/tree:
+# actor email -> kryex.profiles (this org; NULL org = DEFAULT_ORG) -> role_bindings scope ->
+# that org's scope name; the root scope, no placement or an unknown email is 'Unassigned';
+# admin actors have no placement and form their own pseudo-team '__admin__'.
+_AU_TEAM = "(case when e.actor_kind = 'admin' then '__admin__' else coalesce(tm.team, 'Unassigned') end)"
+_AU_TEAM_CTE = """team_map as (
+    select distinct on (lower(p.email)) lower(p.email) as email,
+           case when s.id is null or s.name = 'root' then 'Unassigned' else s.name end as team
+      from kryex.profiles p
+      left join kryex.role_bindings rb
+             on rb.principal_kind = 'user' and rb.principal_id = p.user_id
+      left join kryex.scopes s
+             on s.id = rb.scope_id and s.org_id = cast(:org as uuid)
+     where p.email is not null
+       and (p.org_id = cast(:org as uuid)
+            or (p.org_id is null and cast(:org as uuid) = cast(:default_org as uuid)))
+     order by lower(p.email), (s.id is null or s.name = 'root'), s.name)"""
+_AU_TEAM_JOIN = " left join team_map tm on tm.email = lower(e.actor_id)"
+_AU_COLS = ("e.id, e.ts, e.actor_kind, e.actor_id, e.kind, e.session_id, e.payload, "
+            "e.prev_hash, e.hash, e.seq, e.seal_hash, e.sealed_at")
+
+
+def _au_event(r) -> dict:
+    """One event in the exact shape GET /admin/audit returns."""
+    return {"id": r[0], "ts": str(r[1]), "actor_kind": r[2], "actor_id": r[3], "kind": r[4],
+            "session_id": r[5], "payload": r[6], "prev_hash": r[7], "hash": r[8],
+            "seq": r[9], "seal": r[10], "sealed_at": str(r[11]) if r[11] else None}
+
+
+def _au_like(text: str) -> str:
+    """A case-insensitive 'contains' pattern with LIKE's own wildcards taken literally."""
+    return "%" + text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+
+
+def _au_day(v: str, name: str):
+    from datetime import date as _date
+    v = (v or "").strip()
+    if not v:
+        return None
+    try:
+        return _date.fromisoformat(v[:10])
+    except ValueError:
+        raise HTTPException(422, f"{name} must be YYYY-MM-DD.")
+
+
+def _au_filters(org: str, q: str = "", kind: str = "", group: str = "", actor_kind: str = "",
+                actor: str = "", outcome: str = "", session_id: str = "", date_from: str = "",
+                date_to: str = "", team: str = "") -> dict:
+    """Validated filters -> {'shared': [sql], 'dims': {dimension: sql}, 'args': {...}, 'team': bool}.
+    'shared' always applies (org, text, session, date range); each 'dims' entry is one facet
+    dimension, left out when computing that dimension's own facet."""
+    from datetime import timedelta as _td
+    group, actor_kind, outcome = (group or "").strip(), (actor_kind or "").strip(), (outcome or "").strip().lower()
+    if group and group not in AUDIT_GROUPS:
+        raise HTTPException(422, f"group must be one of {', '.join(AUDIT_GROUPS)}")
+    if actor_kind and actor_kind not in AUDIT_ACTOR_KINDS:
+        raise HTTPException(422, f"actor_kind must be one of {', '.join(AUDIT_ACTOR_KINDS)}")
+    if outcome and outcome not in ("deny", "allow"):
+        raise HTTPException(422, "outcome must be deny or allow")
+    d_from, d_to = _au_day(date_from, "date_from"), _au_day(date_to, "date_to")
+    if d_from and d_to and d_from > d_to:
+        raise HTTPException(422, "date_from is after date_to")
+    shared = ["e.org_id = cast(:org as uuid)"]
+    args = {"org": org}
+    q = (q or "").strip()[:200]
+    if q:
+        shared.append("(e.kind ilike :q or e.actor_id ilike :q or coalesce(e.session_id, '') ilike :q"
+                      " or e.payload::text ilike :q)")
+        args["q"] = _au_like(q)
+    if session_id:
+        shared.append("e.session_id = :sid"); args["sid"] = session_id
+    if d_from:   # whole UTC days, both ends inclusive
+        shared.append("e.ts >= cast(:dfrom as timestamptz)"); args["dfrom"] = f"{d_from.isoformat()}T00:00:00+00:00"
+    if d_to:
+        shared.append("e.ts < cast(:dto as timestamptz)"); args["dto"] = f"{(d_to + _td(days=1)).isoformat()}T00:00:00+00:00"
+    dims = {}
+    if kind:
+        dims["group"] = "e.kind = :kind"; args["kind"] = kind
+    elif group:
+        dims["group"] = f"{_AU_GROUP} = :grp"; args["grp"] = group
+    if actor_kind:
+        dims["actor_kind"] = "e.actor_kind = :akind"; args["akind"] = actor_kind
+    if outcome:
+        dims["outcome"] = _AU_DENY if outcome == "deny" else f"not {_AU_DENY}"
+    if actor:
+        dims["actor"] = "e.actor_id = :actor"; args["actor"] = actor
+    if team:
+        dims["team"] = f"{_AU_TEAM} = :team"; args["team"] = team; args["default_org"] = DEFAULT_ORG
+    return {"shared": shared, "dims": dims, "args": args, "team": bool(team), "range": (d_from, d_to)}
+
+
+def _au_from(f: dict, with_team: bool) -> tuple:
+    """(cte prefix, from clause) -- the team join only when something needs it."""
+    if with_team:
+        return "with " + _AU_TEAM_CTE + " ", "from kryex.audit_events e" + _AU_TEAM_JOIN
+    return "", "from kryex.audit_events e"
+
+
+def _au_where(f: dict) -> str:
+    return " and ".join(f["shared"] + list(f["dims"].values()))
+
+
+def _au_page(con, f: dict, limit: int, cursor: int = 0, since_id: int = 0) -> tuple:
+    """One keyset page, newest first. Returns (events, next_cursor)."""
+    args = dict(f["args"])
+    cte, frm = _au_from(f, f["team"])
+    where = _au_where(f)
+    if cursor:
+        where += " and e.id < :cursor"; args["cursor"] = cursor
+    if since_id:
+        where += " and e.id > :since"; args["since"] = since_id
+    args["lim"] = limit + 1
+    rows = con.run(f"{cte}select {_AU_COLS} {frm} where {where} order by e.id desc limit :lim", **args)
+    more = len(rows) > limit
+    rows = rows[:limit]
+    return [_au_event(r) for r in rows], (rows[-1][0] if more and rows else None)
+
+
+def _au_estimate(con, sql: str, args: dict) -> int | None:
+    try:
+        plan = con.run("explain (format json) " + sql, **args)[0][0]
+        if isinstance(plan, str):
+            plan = json.loads(plan)
+        return int(plan[0]["Plan"]["Plan Rows"])
+    except Exception:
+        return None
+
+
+def _au_total(con, f: dict):
+    """Exact count up to AUDIT_EXACT_TOTAL_MAX; past that {'approx': n} (planner estimate)."""
+    args = dict(f["args"])
+    cte, frm = _au_from(f, f["team"])
+    where = _au_where(f)
+    args["cap"] = AUDIT_EXACT_TOTAL_MAX + 1
+    n = con.run(f"{cte}select count(*) from (select 1 {frm} where {where} limit :cap) x", **args)[0][0]
+    if n <= AUDIT_EXACT_TOTAL_MAX:
+        return int(n)
+    est = _au_estimate(con, f"{cte}select 1 {frm} where {where}", {k: v for k, v in args.items() if k != "cap"})
+    return {"approx": max(int(n), est or 0)}
+
+
+def _au_facets(con, f: dict) -> tuple:
+    """Every facet in ONE scan of the rows matching the shared filters (most recent
+    AUDIT_FACET_WINDOW of them): each row carries one flag per active dimension, and each
+    facet counts the rows whose OTHER flags all hold. Returns (facets, total_or_None, sampled);
+    the total is exact whenever the window covered every row."""
+    args = dict(f["args"]); args["default_org"] = DEFAULT_ORG; args["win"] = AUDIT_FACET_WINDOW + 1
+    dims = ("group", "actor_kind", "outcome", "actor", "team")
+    flags = ", ".join(f"({f['dims'].get(d, 'true')}) as f_{d}" for d in dims)
+    def others(d):
+        return " and ".join(f"f_{o}" for o in dims if o != d)
+    every = " and ".join(f"f_{d}" for d in dims)
+    sql = f"""with {_AU_TEAM_CTE},
+        base as (
+          select {_AU_GROUP} as g, e.actor_kind as ak,
+                 case when {_AU_DENY} then 'deny' else 'allow' end as o,
+                 e.actor_id as a, {_AU_TEAM} as t, {flags}
+            from kryex.audit_events e{_AU_TEAM_JOIN}
+           where {" and ".join(f["shared"])}
+           order by e.id desc limit :win)
+        select case when grouping(g) = 0 then 'group' when grouping(ak) = 0 then 'actor_kind'
+                    when grouping(o) = 0 then 'outcome' when grouping(a) = 0 then 'actor'
+                    when grouping(t) = 0 then 'team' else 'all' end as facet,
+               coalesce(g, ak, o, a, t) as val,
+               count(*) filter (where {others('group')}),
+               count(*) filter (where {others('actor_kind')}),
+               count(*) filter (where {others('outcome')}),
+               count(*) filter (where {others('actor')}),
+               count(*) filter (where {others('team')}),
+               count(*) filter (where {every}),
+               count(*)
+          from base
+         group by grouping sets ((g), (ak), (o), (a), (t), ())"""
+    col = {"group": 2, "actor_kind": 3, "outcome": 4, "actor": 5, "team": 6}
+    out = {"groups": {}, "actor_kinds": {}, "outcomes": {"deny": 0, "allow": 0}, "actors": [], "teams": []}
+    total, scanned = 0, 0
+    for r in con.run(sql, **args):
+        facet, val = r[0], r[1]
+        if facet == "all":
+            total, scanned = int(r[7]), int(r[8])
+            continue
+        n = int(r[col[facet]])
+        if not n:
+            continue
+        if facet == "group":
+            out["groups"][val] = n
+        elif facet == "actor_kind":
+            out["actor_kinds"][val] = n
+        elif facet == "outcome":
+            out["outcomes"][val] = n
+        elif facet == "actor" and val is not None:
+            out["actors"].append({"actor_id": val, "n": n})
+        elif facet == "team":
+            out["teams"].append({"team": val, "n": n})
+    out["actors"] = sorted(out["actors"], key=lambda x: (-x["n"], x["actor_id"]))[:50]
+    out["teams"].sort(key=lambda x: (-x["n"], x["team"]))
+    sampled = scanned > AUDIT_FACET_WINDOW
+    if sampled:
+        out["window"] = AUDIT_FACET_WINDOW
+    return out, (None if sampled else total), sampled
+
+
+class _au_timeout:
+    """Bound the search queries on this connection when a free-text search is in play (the
+    one filter whose cost grows with payload size; everything else is org-indexed and cheap),
+    then put the setting back -- the pooled connection outlives the request. No BEGIN/COMMIT
+    here: the caller's transaction (if any) is left exactly as it was."""
+    def __init__(self, con, active: bool = True):
+        self.con, self.prev, self.active = con, None, active
+
+    def __enter__(self):
+        if not self.active:
+            return self
+        self.prev = self.con.run("select current_setting('statement_timeout'), "
+                                 "set_config('statement_timeout', :t, false)", t=AUDIT_SEARCH_TIMEOUT)[0][0]
+        return self
+
+    def __exit__(self, et, ev, tb):
+        if self.active and et is None:
+            self.con.run("select set_config('statement_timeout', :t, false)", t=self.prev or "0")
+        # On an error db() discards the connection, setting and all.
+        return False
+
+
+@router.get("/audit/search")
+def audit_search(q: str = "", kind: str = "", group: str = "", actor_kind: str = "", actor: str = "",
+                 outcome: str = "", session_id: str = "", date_from: str = "", date_to: str = "",
+                 team: str = "", cursor: int = 0, since_id: int = 0, limit: int = 100,
+                 facets: bool = True, admin: dict = Depends(admin_auth)):
+    """Search the caller's whole audit history. Newest first; `cursor` (an event id) returns
+    the page after it, `since_id` only events newer than it (the console's live poll).
+    Totals and facets cover every page (skip them with facets=false when only paging)."""
+    limit = max(1, min(int(limit or 100), AUDIT_SEARCH_MAX))
+    _seal_now()
+    with db() as con:
+        org = _caller_org(con, admin)
+        f = _au_filters(org, q, kind, group, actor_kind, actor, outcome, session_id, date_from, date_to, team)
+        with _au_timeout(con, "q" in f["args"]):
+            events, next_cursor = _au_page(con, f, limit, max(0, int(cursor or 0)), max(0, int(since_id or 0)))
+            out = {"events": events, "next_cursor": next_cursor}
+            if facets:
+                fac, total, sampled = _au_facets(con, f)
+                out["facets"] = fac
+                out["total"] = total if total is not None else _au_total(con, f)
+    return out
+
+
+@router.get("/audit/session/{session_id}")
+def audit_session(session_id: str, admin: dict = Depends(admin_auth)):
+    """Every event of one session in the caller's org, oldest first (the session timeline)."""
+    with db() as con:
+        org = _caller_org(con, admin)
+        rows = con.run(f"""select {_AU_COLS} from kryex.audit_events e
+                            where e.org_id = cast(:org as uuid) and e.session_id = :sid
+                            order by e.id limit :lim""", org=org, sid=session_id, lim=AUDIT_SESSION_MAX + 1)
+    return {"session_id": session_id, "events": [_au_event(r) for r in rows[:AUDIT_SESSION_MAX]],
+            "truncated": len(rows) > AUDIT_SESSION_MAX}
+
+
+def audit_check_event(row: dict, prev_seal: str | None, org_id: str) -> dict:
+    """Pure check of ONE sealed event (audit_seal row dict): its seal recomputed with
+    audit_seal.row_seal, and its seal_prev against the seal of the event before it in the org
+    chain (`prev_seal`; the org's genesis value for #1; None when that event is missing)."""
+    from . import audit_seal as _audit_seal
+    seq = row.get("seq")
+    if seq is None:
+        return {"id": row.get("id"), "sealed": False, "seq": None, "seal_ok": None, "link_ok": None, "prev_seq": None}
+    seq = int(seq)
+    seal_ok = _audit_seal.row_seal(row, seq, row.get("seal_prev") or "") == (row.get("seal_hash") or "")
+    expected = _audit_seal.genesis(org_id) if seq == 1 else prev_seal
+    link_ok = expected is not None and (row.get("seal_prev") or "") == expected
+    out = {"id": row.get("id"), "sealed": True, "seq": seq, "seal_ok": seal_ok, "link_ok": link_ok,
+           "prev_seq": seq - 1 if seq > 1 else None}
+    if not seal_ok:
+        out["detail"] = "the event's contents no longer match its seal"
+    elif not link_ok:
+        out["detail"] = ("the event before it is missing" if expected is None
+                         else "this event does not point at the event before it")
+    return out
+
+
+@router.get("/audit/event/{event_id}/verify")
+def audit_event_verify(event_id: int, admin: dict = Depends(admin_auth)):
+    """Re-check one event: its seal and its link to the previous event. Read-only."""
+    from . import audit_seal as _audit_seal
+    with db() as con:
+        org = _caller_org(con, admin)
+        rows = con.run(f"select {_audit_seal._COLS} from kryex.audit_events "
+                       "where id = :i and org_id = cast(:org as uuid)", i=event_id, org=org)
+        row, prev_seal = (_audit_seal._row(rows[0]) if rows else None), None
+        if row and row.get("seq") is not None and int(row["seq"]) > 1:
+            p = con.run("select seal_hash from kryex.audit_events where org_id = cast(:org as uuid) and seq = :s",
+                        org=org, s=int(row["seq"]) - 1)
+            prev_seal = p[0][0] if p else None
+    if not row:
+        raise HTTPException(404, "No such event in this organization.")
+    return audit_check_event(row, prev_seal, org)
+
+
+def audit_summary(payload) -> str:
+    """One-line payload summary -- the console's summarize(), for the CSV."""
+    if isinstance(payload, str):
+        try:
+            payload = json.loads(payload)
+        except ValueError:
+            return payload[:110]
+    if not isinstance(payload, dict):
+        return ""
+    p, bits = payload, []
+    for k, up in (("connection", False), ("tool", False), ("decision", True), ("capability", True),
+                  ("url", False)):
+        if p.get(k):
+            bits.append(str(p[k]).upper() if up else str(p[k]))
+    if p.get("sql_head"):
+        bits.append(f"sql: {p['sql_head']}")
+    if p.get("name") and not p.get("connection"):
+        bits.append(str(p["name"]))
+    for k in ("scope", "role", "status"):
+        if p.get(k):
+            bits.append(str(p[k]))
+    if bits:
+        return " · ".join(bits)
+    s = json.dumps(p, separators=(",", ":"), ensure_ascii=False)
+    return s[:110] + "…" if len(s) > 110 else s
+
+
+AUDIT_CSV_COLUMNS = ("ID", "Timestamp", "Actor kind", "Actor", "Event kind", "Outcome", "Summary",
+                     "Payload", "Session", "Chain #", "Seal", "Sealed at")
+
+
+def audit_csv_rows(con, f: dict, batch: int = 2000):
+    """Every row matching `f`, newest first, as CSV cell lists (formula-injection-safe)."""
+    from .insights_api import _cell
+    cursor = 0
+    while True:
+        events, cursor = _au_page(con, f, batch, cursor)
+        for e in events:
+            p = e["payload"]
+            if isinstance(p, str):
+                try:
+                    p = json.loads(p)
+                except ValueError:
+                    pass
+            d = str((p or {}).get("decision") or "").lower() if isinstance(p, dict) else ""
+            yield [_cell(v) for v in (
+                e["id"], e["ts"], e["actor_kind"], e["actor_id"], e["kind"],
+                "deny" if d in ("deny", "denied", "denied_by_policy") else "allow",
+                audit_summary(p), json.dumps(p, ensure_ascii=False, sort_keys=True),
+                e["session_id"] or "", e["seq"] if e["seq"] is not None else "", e["seal"] or "",
+                e["sealed_at"] or "")]
+        if not cursor:
+            break
+
+
+@router.get("/audit/search/export")
+def audit_search_export(q: str = "", kind: str = "", group: str = "", actor_kind: str = "", actor: str = "",
+                        outcome: str = "", session_id: str = "", date_from: str = "", date_to: str = "",
+                        team: str = "", format: str = "csv", admin: dict = Depends(admin_auth)):
+    """Every event matching the search filters as CSV, streamed (the signed, verifiable
+    export is /audit/export -- this one is for spreadsheets)."""
+    import csv as _csv
+    import io as _io
+    from datetime import datetime as _dt, timezone as _tz
+    from fastapi.responses import StreamingResponse
+    if (format or "csv").lower() != "csv":
+        raise HTTPException(422, "format must be csv")
+    with db() as con:
+        org = _caller_org(con, admin)
+        f = _au_filters(org, q, kind, group, actor_kind, actor, outcome, session_id, date_from, date_to, team)
+        try:
+            policy.audit_event(con, "admin", get_current_admin_email(admin), "audit.exported_csv",
+                               {"filters": {k: v for k, v in (
+                                   ("q", q), ("kind", kind), ("group", group), ("actor_kind", actor_kind),
+                                   ("actor", actor), ("outcome", outcome), ("session_id", session_id),
+                                   ("date_from", date_from), ("date_to", date_to), ("team", team)) if v}},
+                               org_id=org)
+        except Exception:
+            pass
+    _seal_now()
+
+    def gen():
+        buf = _io.StringIO()
+        w = _csv.writer(buf, lineterminator="\n")
+        w.writerow(AUDIT_CSV_COLUMNS)
+        yield "﻿" + buf.getvalue()
+        with db() as con:
+            with _au_timeout(con, "q" in f["args"]):
+                for cells in audit_csv_rows(con, f):
+                    buf.seek(0); buf.truncate()
+                    w.writerow(cells)
+                    yield buf.getvalue()
+
+    stamp = _dt.now(_tz.utc).strftime("%Y%m%d-%H%M")
+    d_from, d_to = f["range"]   # validated dates only -- nothing raw reaches the header
+    rng = (f"-{d_from.isoformat() if d_from else 'start'}-to-{d_to.isoformat() if d_to else 'now'}"
+           if (d_from or d_to) else "")
+    name = f"kryex-audit-search-{org[:8]}{rng}-{stamp}.csv"
+    return StreamingResponse(gen(), media_type="text/csv; charset=utf-8",
+                             headers={"Content-Disposition": f'attachment; filename="{name}"',
+                                      "Cache-Control": "no-store"})
+
+
 def _anomaly_acks(con, org_id: str) -> dict:
     rows = con.run(
         """select fingerprint, status, note, acted_by, acted_at
