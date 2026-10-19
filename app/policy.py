@@ -1112,8 +1112,50 @@ def _org_agent_context(con, org_id: str, user_id: str) -> dict:
 #                            block for orgs that want `npm install` and
 #                            `python --version` to keep working while `rm -rf`
 #                            and its many equivalents stay blocked outright.
-_ORG_POLICY_KEYS = ("min_permission_mode",)
+#
+# max_effort is the third shape: a SCALAR ceiling on reasoning effort (one of
+# effort_caps.CAPPABLE). Org and user combine by taking the lower level, like
+# min_permission_mode. The gateway enforces it for Kryex models; the desktop
+# applies it to people's own keys too.
+_ORG_POLICY_KEYS = ("min_permission_mode", "max_effort")
 _ORG_POLICY_LIST_KEYS = ("denied_tools", "deny_destructive_tools")
+
+
+def _valid_max_effort(v) -> str:
+    """A stored max_effort -> a level from effort_caps.CAPPABLE, or '' (no limit).
+    A typo is ignored rather than read as the strictest level."""
+    from . import effort_caps as _ec
+    s = str(v or "").strip().lower()
+    return s if s in _ec.CAPPABLE else ""
+
+
+def _clean_scalar_keys(out: dict) -> dict:
+    if "max_effort" in out:
+        me = _valid_max_effort(out["max_effort"])
+        if me:
+            out["max_effort"] = me
+        else:
+            out.pop("max_effort")
+    return out
+
+
+def effort_cap(con, user_id: str) -> str:
+    """The org + user maximum effort that applies to this person ('' = none), in ONE
+    query: the gateway asks on every call that requested a level. Same merge as
+    effective_code_policy (the lower level wins); never raises."""
+    from . import effort_caps as _ec
+    try:
+        rows = con.run(
+            """select o.settings->'kryex_code'->>'max_effort',
+                      p.settings->'kryex_code'->>'max_effort'
+                 from kryex.profiles p
+                 left join kryex.orgs o on o.id = coalesce(p.org_id, cast(:dorg as uuid))
+                where p.user_id = cast(:u as uuid)""", u=user_id, dorg=DEFAULT_ORG)
+    except Exception:
+        return ""
+    if not rows:
+        return ""
+    return _ec.stricter(_valid_max_effort(rows[0][0]), _valid_max_effort(rows[0][1]))
 
 
 # Least to most permissive. A "floor" is a CEILING on permissiveness, so the
@@ -1137,7 +1179,7 @@ def _read_kryex_code_settings(con, table: str, id_col: str, id_val: str) -> dict
 def user_code_policy(con, user_id: str) -> dict:
     """One person's own Kryex Code settings, from profiles.settings."""
     kc = _read_kryex_code_settings(con, "profiles", "user_id", user_id)
-    out = {k: kc[k] for k in _ORG_POLICY_KEYS if k in kc}
+    out = _clean_scalar_keys({k: kc[k] for k in _ORG_POLICY_KEYS if k in kc})
     for k in _ORG_POLICY_LIST_KEYS:
         if isinstance(kc.get(k), list):
             out[k] = [str(x) for x in kc[k] if isinstance(x, str)]
@@ -1182,6 +1224,11 @@ def effective_code_policy(con, org_id: str, user_id: str) -> dict:
                 result["min_permission_mode"] = name
                 break
 
+    from . import effort_caps as _ec
+    max_effort = _ec.stricter(org_pol.get("max_effort"), usr_pol.get("max_effort"))
+    if max_effort:
+        result["max_effort"] = max_effort
+
     for k in _ORG_POLICY_LIST_KEYS:
         merged = set(org_pol.get(k) or []) | set(usr_pol.get(k) or [])
         if merged:
@@ -1223,7 +1270,7 @@ def org_policy(con, org_id: str) -> dict:
     """
     try:
         kc = _read_kryex_code_settings(con, "orgs", "id", org_id)
-        out = {k: kc[k] for k in _ORG_POLICY_KEYS if k in kc}
+        out = _clean_scalar_keys({k: kc[k] for k in _ORG_POLICY_KEYS if k in kc})
         for k in _ORG_POLICY_LIST_KEYS:
             if isinstance(kc.get(k), list):
                 out[k] = [str(x) for x in kc[k] if isinstance(x, str)]

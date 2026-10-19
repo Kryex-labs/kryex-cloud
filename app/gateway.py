@@ -31,6 +31,7 @@ from . import quota as _quota
 from . import notify as _notify
 from . import model_health as _model_health
 from . import crypto_vault as _crypto_vault
+from . import effort_caps as _effort
 
 log = logging.getLogger("kryex.gateway")
 
@@ -123,10 +124,12 @@ def _allowed_models(con, user_id: str) -> list:
     with no owner (org_id null) keeps the old behaviour: shared across all orgs. An explicit
     per-user grant is always honoured, so access an admin already gave never silently vanishes.
     Row: key, display_name, kind, base_url, upstream_model, api_key, api_version,
-         extra_headers, inputs."""
+         extra_headers, inputs, provider, org_id (text or None).
+    New columns go at the END: callers unpack the first nine by position."""
     return con.run(
         """select m.key, m.display_name, m.kind, m.base_url, m.upstream_model,
-                  m.api_key, m.api_version, m.extra_headers, m.inputs
+                  m.api_key, m.api_version, m.extra_headers, m.inputs,
+                  m.provider, m.org_id::text
              from kryex.gateway_models m
              join kryex.profiles p on p.user_id = cast(:uid as uuid)
             where """ + _quota.ALLOWED_SQL + """
@@ -192,11 +195,32 @@ def _usage_chunk(rid, created, model_key, tin, tout, cached=None) -> bytes:
 def list_models(user: dict = Depends(license_user)):
     with db() as con:
         rows = _allowed_models(con, user["sub"])
+        # Effort levels each model offers this person, with the highest they may use. One
+        # extra query at most (the org/user cap), and only when some model has levels.
+        specs = {r[0]: _effort_spec(r[2], r[9], r[3], r[4]) for r in rows}
+        org_cap = ""
+        if any(specs.values()):
+            try:
+                org_cap = _policy_effort_cap(con, user["sub"])
+            except Exception:
+                org_cap = ""
     limits = _model_limits([r[0] for r in rows])
     return {"object": "list",
             "data": [{"id": r[0], "object": "model", "owned_by": "kryex",
                       "display_name": r[1], **limits.get(r[0], {}),
-                      **({"inputs": r[8]} if r[8] else {})} for r in rows]}
+                      **({"inputs": r[8]} if r[8] else {}),
+                      **_public_effort(specs.get(r[0]), r[10], org_cap)} for r in rows]}
+
+
+def _public_effort(spec, model_org, org_cap) -> dict:
+    """{"effort": public_spec} for a model with levels, {} for one without."""
+    if not spec:
+        return {}
+    free = _free_cap(model_org)
+    cap = _effort.stricter(free, org_cap)
+    reason = "free" if (free and cap == free) else "org"
+    pub = _effort.public_spec(spec, cap, reason)
+    return {"effort": pub} if pub else {}
 
 
 @router.get("/v1/usage/summary")
@@ -345,7 +369,8 @@ async def chat_completions(request: Request, user: dict = Depends(license_user))
                            "Request access from your admin, or pick another model.",
                 "model": model_key,
             })
-        _, _, kind, base_url, upstream_model, api_key, api_version, extra_headers, _inputs = rows[0]
+        (_, _, kind, base_url, upstream_model, api_key, api_version, extra_headers, _inputs,
+         provider, model_org) = rows[0]
         api_key, extra_headers = _open_model_secrets(con, model_key, api_key, extra_headers)
 
         # Which limit governs this model (most specific wins): the admin's per-user override, the
@@ -359,6 +384,20 @@ async def chat_completions(request: Request, user: dict = Depends(license_user))
         if st["limit"] and st["used"] >= st["limit"]:
             names = {r[0]: r[1] for r in _allowed_models(con, user_id)}
             blocked = _quota.blocked_response(con, user_id, model_key, names, list(names), st)
+
+        # Effort level (effort_caps.py). Reasoning fields from the client never reach the upstream
+        # as-is; a requested level is clamped to what the model supports and the free/org caps,
+        # then translated for this model. Nothing requested = no DB work and the upstream body
+        # is exactly what it was before effort levels existed.
+        body, requested = _strip_effort(body)
+        effort = None
+        if requested and not blocked:
+            effort = _resolve_effort(model_key, requested, kind, provider, base_url, upstream_model,
+                                     model_org, _policy_effort_cap(con, user_id))
+        elif not blocked:
+            # No level asked for, but a cap still holds: a model whose own default is above
+            # it is sent the capped level instead (no DB work: see _default_over_cap).
+            effort = _default_over_cap(user_id, model_key, kind, provider, base_url, upstream_model, model_org)
     if blocked:
         return JSONResponse(status_code=429, content=blocked)
 
@@ -366,13 +405,206 @@ async def chat_completions(request: Request, user: dict = Depends(license_user))
     bd = _prompt_breakdown(body)          # what the prompt is made of, for the console's usage view
     if kind == "anthropic":
         return _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
-                                user_id, model_key, t0, quota_info, extra_headers=extra_headers, breakdown=bd)
+                                user_id, model_key, t0, quota_info, extra_headers=extra_headers, breakdown=bd,
+                                effort=effort)
     if kind == "gemini":
         return _proxy_gemini(body, base_url, upstream_model, api_key,
-                             user_id, model_key, t0, quota_info, extra_headers=extra_headers, breakdown=bd)
+                             user_id, model_key, t0, quota_info, extra_headers=extra_headers, breakdown=bd,
+                             effort=effort)
     return _proxy_openai(body, base_url, upstream_model, api_key,
                          user_id, model_key, t0, quota_info, extra_headers=extra_headers,
-                         azure=(kind == "azure-openai"), api_version=api_version, breakdown=bd)
+                         azure=(kind == "azure-openai"), api_version=api_version, breakdown=bd,
+                         effort=effort)
+
+
+# ── Effort levels ────────────────────────────────────────────────────────────
+# The desktop adds top-level "reasoning_effort": "<canonical level>" (off/low/medium/high/xhigh/
+# max/on) only when the person picked one. effort_caps.py (a byte-identical copy of the
+# desktop's) knows which models take which levels and how to ask each provider for them.
+# Kryex's own free models (org_id null or the free org) are held to medium; an org's own models
+# are only held to the org/user policy (orgs/profiles settings->kryex_code->max_effort).
+_EFFORT_FIELDS = ("reasoning_effort", "reasoning", "thinking", "output_config", "thinking_config",
+                  "extra_body", "include_reasoning")
+_EFFORT_POLICY_TTL = 30                 # seconds an org/user cap is reused in-process
+_EFFORT_POLICY_CACHE: dict = {}         # user_id -> (expires_at, cap)
+_EFFORT_REJECT_TTL = 6 * 3600           # a level a provider refused is not sent again for 6h
+_EFFORT_REJECTED: dict = {}             # (model_key, level) -> expires_at
+_KEEPALIVE_EVERY = 10.0                 # seconds between SSE keepalive comments while a model thinks
+_KEEPALIVE = b": keepalive\n\n"         # an SSE comment: clients skip lines not starting with "data:"
+
+_OPENROUTER_URL = "https://openrouter.ai/api/v1/models"
+_OPENROUTER_TTL = 6 * 3600
+_OPENROUTER = {"data": {}, "at": 0.0, "busy": False}    # {id: entry} from OpenRouter's public list
+_OPENROUTER_LOCK = threading.Lock()
+
+
+def _strip_effort(body: dict):
+    """(the body without any reasoning-ish field or kryex_* key, the level asked for or '')."""
+    level = _effort.normalize_level(body.get("reasoning_effort"))
+    if not level and isinstance(body.get("reasoning"), dict):
+        level = _effort.normalize_level(body["reasoning"].get("effort"))
+    clean = {k: v for k, v in body.items()
+             if k not in _EFFORT_FIELDS and not str(k).startswith("kryex_")}
+    return clean, level
+
+
+def _refresh_openrouter() -> None:
+    try:
+        r = requests.get(_OPENROUTER_URL, timeout=10)
+        r.raise_for_status()
+        data = {str(m["id"]): m for m in (r.json().get("data") or [])
+                if isinstance(m, dict) and m.get("id")}
+        if data:
+            _OPENROUTER["data"] = data
+        _OPENROUTER["at"] = time.time()
+    except Exception as e:
+        # Keep the old catalogue; try again in 10 minutes rather than on every call.
+        log.warning("openrouter catalogue refresh failed: %s: %s", e.__class__.__name__, e)
+        _OPENROUTER["at"] = time.time() - _OPENROUTER_TTL + 600
+    finally:
+        _OPENROUTER["busy"] = False
+
+
+def _openrouter_catalogue() -> dict:
+    """What is cached right now. Never blocks: a stale or cold cache starts a background refresh
+    and this call gets the old data (cold = {} = no effort control for OpenRouter models yet)."""
+    if time.time() - _OPENROUTER["at"] > _OPENROUTER_TTL:
+        with _OPENROUTER_LOCK:
+            start = not _OPENROUTER["busy"]
+            _OPENROUTER["busy"] = True
+        if start:
+            try:
+                threading.Thread(target=_refresh_openrouter, name="openrouter-catalogue", daemon=True).start()
+            except Exception:
+                _OPENROUTER["busy"] = False
+    return _OPENROUTER["data"]
+
+
+def _effort_spec(kind, provider, base_url, upstream_model):
+    """This gateway model's effort spec, or None (no control we trust). Never raises."""
+    try:
+        meta = None
+        if "openrouter.ai" in str(base_url or "").lower() or provider == "openrouter":
+            meta = _effort.openrouter_lookup(_openrouter_catalogue(), upstream_model)
+        return _effort.spec_for_gateway(kind, provider or "", base_url or "", upstream_model or "", meta)
+    except Exception:
+        return None
+
+
+def _free_cap(model_org) -> str:
+    """Kryex's own free models (no owner, or the free-users org) stop at medium."""
+    return "medium" if (not model_org or str(model_org) == _policy.FREE_ORG) else ""
+
+
+def _cached_policy_effort_cap(user_id: str) -> str:
+    """The org/user cap if this process looked it up in the last 30s, else '' (no query)."""
+    hit = _EFFORT_POLICY_CACHE.get(user_id)
+    return hit[1] if (hit and hit[0] > time.time()) else ""
+
+
+def _policy_effort_cap(con, user_id: str) -> str:
+    now = time.time()
+    hit = _EFFORT_POLICY_CACHE.get(user_id)
+    if hit and hit[0] > now:
+        return hit[1]
+    cap = _policy.effort_cap(con, user_id)
+    if len(_EFFORT_POLICY_CACHE) > 20000:
+        _EFFORT_POLICY_CACHE.clear()
+    _EFFORT_POLICY_CACHE[user_id] = (now + _EFFORT_POLICY_TTL, cap)
+    return cap
+
+
+def _effort_wire(kind: str, spec, level: str) -> dict:
+    if not spec or not level:
+        return {}
+    if kind == "anthropic":
+        return _effort.wire_anthropic(spec, level)
+    if kind == "gemini":
+        return _effort.wire_gemini(spec, level)
+    return _effort.wire_openai_body(spec, level)
+
+
+def _resolve_effort(model_key, requested, kind, provider, base_url, upstream_model, model_org, org_cap):
+    """{"key", "applied", "fields", "report"} for a call that asked for a level, else None.
+    `fields` is what to merge into the upstream body for this kind ({} = send nothing);
+    `report` goes back to the client as kryex_effort. Never raises."""
+    try:
+        report = {"requested": requested, "applied": None, "capped_by": None}
+        spec = _effort_spec(kind, provider, base_url, upstream_model)
+        if not spec:
+            report["capped_by"] = "model"
+            return {"key": model_key, "applied": "", "fields": {}, "report": report}
+        free = _free_cap(model_org)
+        cap = _effort.stricter(free, org_cap)
+        applied = _effort.clamp(spec, requested, cap)
+        uncapped = _effort.clamp(spec, requested)
+        if applied and _effort_was_rejected(model_key, applied):
+            applied = ""
+            report["capped_by"] = "model"
+        elif applied != uncapped:
+            report["capped_by"] = "free" if (free and _effort.clamp(spec, requested, free) == applied) else "org"
+        elif applied and _effort.RANK.get(applied) != _effort.RANK.get(requested):
+            report["capped_by"] = "model"            # the model has no such level: nearest one it has
+        report["applied"] = applied or None
+        return {"key": model_key, "applied": applied, "fields": _effort_wire(kind, spec, applied),
+                "report": report}
+    except Exception:
+        log.exception("effort: could not resolve %r for %s; sending none", requested, model_key)
+        return None
+
+
+def _default_over_cap(user_id, model_key, kind, provider, base_url, upstream_model, model_org):
+    """For a call that asked for no level: when a cap is in force and the model's own default
+    ranks above it, resolve as if the default had been asked for (so a free model whose
+    default is "high" gets "medium"). Otherwise None, and the upstream body is untouched.
+    The org/user cap is only used when already cached (a free model's cap needs no lookup);
+    the desktop enforces an org cap on a first, uncached call itself. Never raises."""
+    try:
+        free = _free_cap(model_org)
+        org_cap = _cached_policy_effort_cap(user_id)
+        cap = _effort.stricter(free, org_cap)
+        if not cap:
+            return None
+        spec = _effort_spec(kind, provider, base_url, upstream_model)
+        default = _effort.normalize_level((spec or {}).get("default"))
+        if not spec or not default or _effort.RANK[default] <= _effort.RANK[cap]:
+            return None
+        effort = _resolve_effort(model_key, default, kind, provider, base_url, upstream_model, model_org, org_cap)
+        if not effort or not effort["fields"]:
+            return None                            # e.g. that level was refused before: send nothing
+        effort["report"]["requested"] = None
+        return effort
+    except Exception:
+        return None
+
+
+def _effort_was_rejected(model_key: str, level: str) -> bool:
+    exp = _EFFORT_REJECTED.get((model_key, level))
+    return bool(exp and exp > time.time())
+
+
+def _effort_refused(effort, r) -> bool:
+    """The upstream said no to the effort fields we sent (and only then)."""
+    return bool(effort and effort.get("fields")) and r.status_code in (400, 422) \
+        and _effort.is_effort_rejection(r.text or "")
+
+
+def _note_effort_refused(effort, r) -> None:
+    """Remember the refusal (so later calls skip straight to sending nothing) and say so in
+    kryex_effort. The caller retries once without effort; model health only hears about it
+    if that retry fails too."""
+    _EFFORT_REJECTED[(effort["key"], effort["applied"])] = time.time() + _EFFORT_REJECT_TTL
+    effort["report"].update(applied=None, capped_by="model")
+    log.warning("effort: %s refused level %s (HTTP %s); retrying without it, remembered for 6h: %s",
+                effort["key"], effort["applied"], r.status_code, (r.text or "")[:200])
+    try:
+        r.close()
+    except Exception:
+        pass
+
+
+def _effort_event(effort) -> bytes:
+    return ("data: " + json.dumps({"kryex_effort": effort["report"]}) + "\n\n").encode()
 
 
 # ── Accounting ───────────────────────────────────────────────────────────────
@@ -520,9 +752,13 @@ def _upstream_error(r) -> HTTPException:
 
 # ── OpenAI-compatible upstream: pure passthrough ─────────────────────────────
 def _proxy_openai(body, base_url, upstream_model, api_key, user_id, model_key, t0,
-                  quota_info=None, extra_headers=None, azure=False, api_version="", breakdown=None):
+                  quota_info=None, extra_headers=None, azure=False, api_version="", breakdown=None,
+                  effort=None):
     up_body = dict(body)
     up_body["model"] = upstream_model
+    plain_body = up_body                      # what goes up if the effort fields are refused
+    if effort and effort["fields"]:
+        up_body = {**up_body, **effort["fields"]}
     stream = bool(up_body.get("stream"))
     base = base_url.rstrip("/")
     if azure:
@@ -540,6 +776,10 @@ def _proxy_openai(body, base_url, upstream_model, api_key, user_id, model_key, t
     try:
         r = requests.post(url, headers=headers,
                           json=up_body, stream=stream, timeout=_UPSTREAM_TIMEOUT)
+        if _effort_refused(effort, r):
+            _note_effort_refused(effort, r)
+            r = requests.post(url, headers=headers,
+                              json=plain_body, stream=stream, timeout=_UPSTREAM_TIMEOUT)
     except requests.RequestException as e:
         _upstream_failed(user_id, model_key, t0, breakdown, 0, f"unreachable: {e.__class__.__name__}: {e}")
         raise HTTPException(502, f"Upstream unreachable: {e.__class__.__name__}")
@@ -556,6 +796,8 @@ def _proxy_openai(body, base_url, upstream_model, api_key, user_id, model_key, t
         data["model"] = model_key         # clients see the Kryex id, not upstream
         if quota_info:
             data["kryex_quota"] = quota_info
+        if effort:
+            data["kryex_effort"] = effort["report"]
         return data
 
     def pump():
@@ -589,6 +831,8 @@ def _proxy_openai(body, base_url, upstream_model, api_key, user_id, model_key, t
                     done_seen = True
                     if quota_info:
                         yield ("data: " + json.dumps({"kryex_quota": quota_info}) + "\n\n").encode()
+                    if effort:
+                        yield _effort_event(effort)
                 yield line + b"\n"
             if not done_seen:
                 # Some providers (AWS Bedrock's OpenAI-compatible endpoint is one) simply stop after the usage chunk
@@ -596,6 +840,8 @@ def _proxy_openai(body, base_url, upstream_model, api_key, user_id, model_key, t
                 # supplies it: quota snapshot first, then the terminator.
                 if quota_info:
                     yield ("data: " + json.dumps({"kryex_quota": quota_info}) + "\n\n").encode()
+                if effort:
+                    yield _effort_event(effort)
                 yield b"data: [DONE]\n\n"
         finally:
             if tin == 0:
@@ -881,7 +1127,8 @@ def _post_with_backoff(url, headers, payload, stream):
 
 
 def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
-                     user_id, model_key, t0, quota_info=None, extra_headers=None, breakdown=None):
+                     user_id, model_key, t0, quota_info=None, extra_headers=None, breakdown=None,
+                     effort=None):
     msgs, system = _openai_messages_to_anthropic(body.get("messages"))
     up = {"model": upstream_model,
           "max_tokens": int(body.get("max_tokens") or 4096),
@@ -896,6 +1143,12 @@ def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
         choice = _openai_tool_choice_to_anthropic(body.get("tool_choice"))
         if choice:
             up["tool_choice"] = choice
+    plain_up = up                             # what goes up if the effort fields are refused
+    if effort and effort["fields"]:
+        # thinking / output_config. Thinking on Claude 4.7+ and 5.x rejects a non-default
+        # temperature, so none is sent alongside an effort field.
+        up = dict(up, **effort["fields"])
+        up.pop("temperature", None)
 
     url = base_url
     # anthropic-version is part of the Messages API protocol itself, not
@@ -915,8 +1168,9 @@ def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
 
     # The 1-hour prefix only on Anthropic's own API (Azure/Bedrock deployments keep the default until verified there).
     prefix_ttl = ANTHROPIC_PREFIX_TTL if ("anthropic.com" in url and ANTHROPIC_PREFIX_TTL == "1h") else None
-    payload = _with_prompt_cache(up, prefix_ttl, ANTHROPIC_TAIL_TTL) if ANTHROPIC_PROMPT_CACHE else up
-    try:
+
+    def send(up):
+        payload = _with_prompt_cache(up, prefix_ttl, ANTHROPIC_TAIL_TTL) if ANTHROPIC_PROMPT_CACHE else up
         r = _post_with_backoff(url, headers, payload, up["stream"])
         if r.status_code == 400 and payload is not up and prefix_ttl and "ttl" in (r.text or "").lower():
             # The longer lifetime is refused: keep caching, default lifetime.
@@ -925,6 +1179,16 @@ def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
         if r.status_code == 400 and payload is not up and "cache" in (r.text or "").lower():
             # This upstream refuses cache breakpoints: send the plain request, exactly as before caching existed.
             r = _post_with_backoff(url, headers, up, up["stream"])
+        return r
+
+    try:
+        r = send(up)
+        if _effort_refused(effort, r):
+            # The model refused the effort fields: once more without them (and with the
+            # caller's temperature back), and remember not to send that level again.
+            _note_effort_refused(effort, r)
+            up = plain_up
+            r = send(up)
     except requests.RequestException as e:
         _upstream_failed(user_id, model_key, t0, breakdown, 0, f"unreachable: {e.__class__.__name__}: {e}")
         raise HTTPException(502, f"Upstream unreachable: {e.__class__.__name__}")
@@ -967,6 +1231,8 @@ def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
                           "prompt_tokens_details": {"cached_tokens": cached}}}
         if quota_info:
             out["kryex_quota"] = quota_info
+        if effort:
+            out["kryex_effort"] = effort["report"]
         return out
 
     def chunk(delta, finish=None):
@@ -987,6 +1253,10 @@ def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
         # other as blocks open, rather than assuming a single tool call.
         block_kind = {}
         next_tool_idx = [0]
+        # While Claude thinks, the upstream sends only pings and thinking deltas, neither of
+        # which the client sees; the desktop gives up after 75s of silence. An SSE comment
+        # every ~10s keeps the stream visibly alive (clients skip lines not starting "data:").
+        last_keepalive = time.time()
         try:
             yield chunk({"role": "assistant"})
             for line in r.iter_lines(decode_unicode=True):
@@ -997,6 +1267,13 @@ def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
                 except Exception:
                     continue
                 et = ev.get("type")
+                _d = ev.get("delta") or {}
+                if et == "ping" or (et == "content_block_delta"
+                                    and _d.get("type") in ("thinking_delta", "signature_delta")):
+                    if time.time() - last_keepalive >= _KEEPALIVE_EVERY:
+                        last_keepalive = time.time()
+                        yield _KEEPALIVE
+                    continue
                 if et == "content_block_start":
                     idx = ev.get("index")
                     cb = ev.get("content_block") or {}
@@ -1041,6 +1318,8 @@ def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
                 yield _usage_chunk(rid, created, model_key, tin, tout, cached)
             if quota_info:
                 yield ("data: " + json.dumps({"kryex_quota": quota_info}) + "\n\n").encode()
+            if effort:
+                yield _effort_event(effort)
             yield b"data: [DONE]\n\n"
         finally:
             _record(user_id, model_key, tin, tout, t0, bd=breakdown, cached=cached, cache_write=wrote)
@@ -1182,7 +1461,7 @@ def _gemini_native_base(base_url):
 
 
 def _proxy_gemini(body, base_url, upstream_model, api_key, user_id, model_key, t0,
-                  quota_info=None, extra_headers=None, breakdown=None):
+                  quota_info=None, extra_headers=None, breakdown=None, effort=None):
     contents, system_parts = _openai_messages_to_gemini(body.get("messages"))
     up = {"contents": contents}
     if system_parts:
@@ -1205,6 +1484,10 @@ def _proxy_gemini(body, base_url, upstream_model, api_key, user_id, model_key, t
             fn = (choice.get("function") or {}).get("name")
             if fn:
                 up["toolConfig"] = {"functionCallingConfig": {"mode": "ANY", "allowedFunctionNames": [fn]}}
+    plain_up = up                             # what goes up if the effort fields are refused
+    if effort and effort["fields"]:
+        # Exactly one of thinkingBudget / thinkingLevel (Gemini rejects both).
+        up = dict(up, generationConfig=dict(up.get("generationConfig") or {}, thinkingConfig=effort["fields"]))
 
     base = _gemini_native_base(base_url)
     stream = bool(body.get("stream"))
@@ -1216,6 +1499,10 @@ def _proxy_gemini(body, base_url, upstream_model, api_key, user_id, model_key, t
     try:
         r = requests.post(url, headers={"Content-Type": "application/json", **(extra_headers or {})}, json=up,
                           stream=stream, timeout=_UPSTREAM_TIMEOUT)
+        if _effort_refused(effort, r):
+            _note_effort_refused(effort, r)
+            r = requests.post(url, headers={"Content-Type": "application/json", **(extra_headers or {})},
+                              json=plain_up, stream=stream, timeout=_UPSTREAM_TIMEOUT)
     except requests.RequestException as e:
         _upstream_failed(user_id, model_key, t0, breakdown, 0, f"unreachable: {e.__class__.__name__}: {e}")
         raise HTTPException(502, f"Upstream unreachable: {e.__class__.__name__}")
@@ -1230,7 +1517,8 @@ def _proxy_gemini(body, base_url, upstream_model, api_key, user_id, model_key, t
         data = r.json()
         cand = (data.get("candidates") or [{}])[0]
         parts = ((cand.get("content") or {}).get("parts")) or []
-        text = "".join(p.get("text", "") for p in parts if "text" in p)
+        # Thought summaries ("thought": true) are never part of the reply.
+        text = "".join(p.get("text", "") for p in parts if "text" in p and not p.get("thought"))
         tool_calls = []
         for p in parts:
             fc = p.get("functionCall")
@@ -1252,7 +1540,9 @@ def _proxy_gemini(body, base_url, upstream_model, api_key, user_id, model_key, t
                 entry["extra_content"] = {"google": {"thought_signature": sig}}
             tool_calls.append(entry)
         um = data.get("usageMetadata") or {}
-        tin, tout = int(um.get("promptTokenCount") or 0), int(um.get("candidatesTokenCount") or 0)
+        # Thinking tokens are billed as output but reported apart from candidatesTokenCount.
+        tin = int(um.get("promptTokenCount") or 0)
+        tout = int(um.get("candidatesTokenCount") or 0) + int(um.get("thoughtsTokenCount") or 0)
         _record(user_id, model_key, tin, tout, t0, bd=breakdown)
         message = {"role": "assistant", "content": text}
         if tool_calls:
@@ -1264,6 +1554,8 @@ def _proxy_gemini(body, base_url, upstream_model, api_key, user_id, model_key, t
                "usage": {"prompt_tokens": tin, "completion_tokens": tout, "total_tokens": tin + tout}}
         if quota_info:
             out["kryex_quota"] = quota_info
+        if effort:
+            out["kryex_effort"] = effort["report"]
         return out
 
     def chunk(delta, finish=None):
@@ -1278,6 +1570,7 @@ def _proxy_gemini(body, base_url, upstream_model, api_key, user_id, model_key, t
         tool_idx = 0
         saw_tool_call = False
         finish_reason_seen = None
+        last_keepalive = time.time()
         try:
             yield chunk({"role": "assistant"})
             for line in r.iter_lines(decode_unicode=True):
@@ -1298,6 +1591,12 @@ def _proxy_gemini(body, base_url, upstream_model, api_key, user_id, model_key, t
                         finish_reason_seen = fr
                     parts = ((cand.get("content") or {}).get("parts")) or []
                     for p in parts:
+                        if p.get("thought"):
+                            # A thought summary: never shown, but proof the model is working.
+                            if time.time() - last_keepalive >= _KEEPALIVE_EVERY:
+                                last_keepalive = time.time()
+                                yield _KEEPALIVE
+                            continue
                         if p.get("text"):
                             yield chunk({"content": p["text"]})
                         fc = p.get("functionCall")
@@ -1318,7 +1617,7 @@ def _proxy_gemini(body, base_url, upstream_model, api_key, user_id, model_key, t
                 um = ev.get("usageMetadata") or {}
                 if um:
                     tin = int(um.get("promptTokenCount") or tin)
-                    tout = int(um.get("candidatesTokenCount") or tout)
+                    tout = (int(um.get("candidatesTokenCount") or 0) + int(um.get("thoughtsTokenCount") or 0)) or tout
             finish = "tool_calls" if saw_tool_call else \
                      ("length" if finish_reason_seen == "MAX_TOKENS" else "stop")
             yield chunk({}, finish=finish)
@@ -1326,6 +1625,8 @@ def _proxy_gemini(body, base_url, upstream_model, api_key, user_id, model_key, t
                 yield _usage_chunk(rid, created, model_key, tin, tout)
             if quota_info:
                 yield ("data: " + json.dumps({"kryex_quota": quota_info}) + "\n\n").encode()
+            if effort:
+                yield _effort_event(effort)
             yield b"data: [DONE]\n\n"
         finally:
             _record(user_id, model_key, tin, tout, t0, bd=breakdown)

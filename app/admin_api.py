@@ -1011,7 +1011,8 @@ def user_overview(user_id: str, audit_limit: int = 40, admin: dict = Depends(adm
                       "command_categories": _cmd_rules.public_categories(),
                       "command_rules_org": {"categories": {}, "custom": []},
                       "command_rules_user": {"categories": {}, "custom": []},
-                      "command_rules_effective": {"categories": {}, "custom": []}}
+                      "command_rules_effective": {"categories": {}, "custom": []},
+                      "max_effort_org": "", "max_effort_user": "", "max_effort_effective": ""}
         try:
             from . import policy as _policy
             org_pol = _policy.org_policy(con, r[4] or "") or {}
@@ -1030,6 +1031,9 @@ def user_overview(user_id: str, audit_limit: int = 40, admin: dict = Depends(adm
             permission["command_rules_user"] = _policy._tier_command_rules(usr_pol)
             permission["command_rules_effective"] = _cmd_rules.merge(
                 permission["command_rules_org"], _policy._tier_command_rules(usr_pol))
+            permission["max_effort_org"] = org_pol.get("max_effort", "")
+            permission["max_effort_user"] = usr_pol.get("max_effort", "")
+            permission["max_effort_effective"] = eff_pol.get("max_effort", "")
         except Exception:
             pass
 
@@ -1170,6 +1174,7 @@ def set_local_models(body: LocalModelsBody, admin: dict = Depends(admin_auth)):
 # benefit, since they're read-only inside a repo already checked out locally.
 _DENIABLE_TOOLS = ("run_command",)
 from . import command_rules as _cmd_rules  # noqa: E402
+from . import effort_caps as _effort_caps  # noqa: E402
 
 
 def _validate_denied_tools(tools) -> list:
@@ -1211,6 +1216,7 @@ class UserPolicyBody(BaseModel):
     denied_tools: list[str] = []       # additive on top of the org list
     deny_destructive_tools: list[str] = []  # additive; blocks only destructive-looking calls
     command_rules: dict | None = None  # app/command_rules.py; can only make this person stricter
+    max_effort: str | None = None      # None leaves it unchanged, "" clears; can only lower the org's
 
 
 @router.post("/user-policy")
@@ -1230,6 +1236,7 @@ def set_user_policy(body: UserPolicyBody, admin: dict = Depends(admin_auth)):
     denied = _validate_denied_tools(body.denied_tools)
     deny_destructive = _validate_denied_tools(body.deny_destructive_tools)
     rules = _validate_command_rules(body.command_rules)
+    max_effort = _validate_max_effort(body.max_effort)
     with db() as con:
         # Read-merge-write rather than a blind jsonb_set of the whole
         # 'kryex_code' object: this endpoint only knows about two keys, and a
@@ -1257,6 +1264,7 @@ def set_user_policy(body: UserPolicyBody, admin: dict = Depends(admin_auth)):
         else:
             kc.pop("denied_tools", None)
         _apply_command_rules(kc, rules, deny_destructive)
+        _apply_max_effort(kc, max_effort)
 
         n = con.run(
             """update kryex.profiles
@@ -1274,7 +1282,8 @@ def set_user_policy(body: UserPolicyBody, admin: dict = Depends(admin_auth)):
                                 {"user_id": body.user_id, "min_permission_mode": mode,
                                  "denied_tools": denied,
                                  "deny_destructive_tools": deny_destructive,
-                                 **({"command_rules": rules} if rules is not None else {})})
+                                 **({"command_rules": rules} if rules is not None else {}),
+                                 **({"max_effort": max_effort} if max_effort is not None else {})})
             # Their manifest must re-render, or the change sits invisible until
             # that client's TTL happens to lapse.
             _policy.bump_manifest(con, body.user_id)
@@ -1282,7 +1291,8 @@ def set_user_policy(body: UserPolicyBody, admin: dict = Depends(admin_auth)):
             pass
     return {"ok": True, "user_id": body.user_id, "min_permission_mode": mode,
             "denied_tools": denied, "deny_destructive_tools": deny_destructive,
-            **({"command_rules": rules} if rules is not None else {})}
+            **({"command_rules": rules} if rules is not None else {}),
+            "max_effort": _model_policy._valid_max_effort(kc.get("max_effort"))}
 
 
 # ── Kryex Code org policy ────────────────────────────────────────────────────
@@ -1300,6 +1310,28 @@ class CodePolicyBody(BaseModel):
     denied_tools: list[str] = []
     deny_destructive_tools: list[str] = []
     command_rules: dict | None = None  # app/command_rules.py; None leaves them unchanged
+    # Highest reasoning effort members may use (effort_caps.CAPPABLE). None = not sent
+    # (an older console): leave it as it is. "" = no limit.
+    max_effort: str | None = None
+
+
+def _validate_max_effort(raw):
+    """None = the caller didn't send it: leave it unchanged. "" = no limit."""
+    if raw is None:
+        return None
+    v = (raw or "").strip().lower()
+    if v and v not in _effort_caps.CAPPABLE:
+        raise HTTPException(422, f"max_effort must be one of {list(_effort_caps.CAPPABLE)} or empty")
+    return v
+
+
+def _apply_max_effort(kc: dict, max_effort) -> None:
+    if max_effort is None:
+        return
+    if max_effort:
+        kc["max_effort"] = max_effort
+    else:
+        kc.pop("max_effort", None)
 
 
 def _default_org(con) -> str:
@@ -1330,7 +1362,10 @@ def get_code_policy(org_id: str = "", admin: dict = Depends(admin_auth)):
             "command_rules": _cmd_rules.normalize(kc["command_rules"]) if has_rules
                              else _cmd_rules.from_legacy("run_command" in (kc.get("deny_destructive_tools") or [])),
             "command_rules_saved": has_rules,
-            "command_categories": _cmd_rules.public_categories()}
+            "command_categories": _cmd_rules.public_categories(),
+            # "" = no limit. Kryex's own free models are always held to medium on top of this.
+            "max_effort": _model_policy._valid_max_effort(kc.get("max_effort")),
+            "effort_levels": list(_effort_caps.CAPPABLE)}
 
 
 @router.post("/code-policy")
@@ -1341,6 +1376,7 @@ def set_code_policy(body: CodePolicyBody, admin: dict = Depends(admin_auth)):
     denied = _validate_denied_tools(body.denied_tools)
     deny_destructive = _validate_denied_tools(body.deny_destructive_tools)
     rules = _validate_command_rules(body.command_rules)
+    max_effort = _validate_max_effort(body.max_effort)
     with db() as con:
         oid = _caller_org(con, admin)  # org_id in the request body is now ignored for scoping -- see _caller_org
         if not oid:
@@ -1367,6 +1403,7 @@ def set_code_policy(body: CodePolicyBody, admin: dict = Depends(admin_auth)):
         else:
             kc.pop("denied_tools", None)
         _apply_command_rules(kc, rules, deny_destructive)
+        _apply_max_effort(kc, max_effort)
 
         con.run("""update kryex.orgs
                       set settings = jsonb_set(
@@ -1380,7 +1417,8 @@ def set_code_policy(body: CodePolicyBody, admin: dict = Depends(admin_auth)):
                                 {"org_id": oid, "min_permission_mode": mode,
                                  "denied_tools": denied,
                                  "deny_destructive_tools": deny_destructive,
-                                 **({"command_rules": rules} if rules is not None else {})})
+                                 **({"command_rules": rules} if rules is not None else {}),
+                                 **({"max_effort": max_effort} if max_effort is not None else {})})
             # Every user's manifest must re-render, or an admin's change sits
             # invisible until each client's TTL happens to lapse.
             _policy.bump_manifests(con, [r[0] for r in con.run(
@@ -1389,7 +1427,8 @@ def set_code_policy(body: CodePolicyBody, admin: dict = Depends(admin_auth)):
             pass
     return {"ok": True, "org_id": oid, "min_permission_mode": mode,
             "denied_tools": denied, "deny_destructive_tools": deny_destructive,
-            **({"command_rules": rules} if rules is not None else {})}
+            **({"command_rules": rules} if rules is not None else {}),
+            "max_effort": _model_policy._valid_max_effort(kc.get("max_effort"))}
 
 
 class CommandTestBody(BaseModel):
@@ -1612,6 +1651,15 @@ def _list_models(con, oid: str) -> dict:
             d = dfl.get(m["key"])
             m["default_limit_tokens"] = int(d[1]) if d and d[1] else None
             m["default_reset_hours"] = int(d[2]) if d and d[1] else None
+    # Effort levels the model offers (effort_caps.py; no caps here: those are per person).
+    # Computed from the row itself, no query; OpenRouter models use the gateway's cached catalogue.
+    from . import gateway as _gw
+    for m in models:
+        try:
+            m["effort"] = _effort_caps.public_spec(
+                _gw._effort_spec(m["kind"], m["provider"], m["base_url"], m["upstream_model"]))
+        except Exception:
+            m["effort"] = None
     return {"models": models,
             "supported_providers": sorted(mc.PROVIDERS),
             "unsupported_providers": mc.NOT_SUPPORTED}
