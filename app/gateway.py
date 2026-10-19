@@ -200,11 +200,16 @@ def list_models(user: dict = Depends(license_user)):
         specs = {r[0]: _effort_spec(r[2], r[9], r[3], r[4]) for r in rows}
         effort_pub = {}
         if any(specs.values()):
-            policy_levels = _policy_effort_levels(con, user["sub"])
+            # Fresh, never cached (two queries for the whole list): the picker must show an
+            # admin's change the moment the app re-syncs.
+            policy_levels = _effort.clean_levels(_policy.effort_levels_for(con, user["sub"]))
+            per_model = _policy.model_effort_settings(con, [k for k, v in specs.items() if v])
             for r in rows:
                 spec = specs.get(r[0])
                 if spec:
-                    ml, md = _model_effort_settings(con, r[0])
+                    pm = per_model.get(r[0]) or {}
+                    ml = _effort.clean_levels(pm.get("allowed") or [])
+                    md = _effort.normalize_level(pm.get("default") or "")
                     allowed, default, reason = _effort_scope(spec, r[10], ml, md, policy_levels)
                     effort_pub[r[0]] = _effort.public_spec(spec, allowed, default, reason)
     limits = _model_limits([r[0] for r in rows])
@@ -413,8 +418,6 @@ async def chat_completions(request: Request, user: dict = Depends(license_user))
 # are only held to the org/user policy (orgs/profiles settings->kryex_code->max_effort).
 _EFFORT_FIELDS = ("reasoning_effort", "reasoning", "thinking", "output_config", "thinking_config",
                   "extra_body", "include_reasoning")
-_EFFORT_POLICY_TTL = 30                 # seconds an org/user cap is reused in-process
-_EFFORT_POLICY_CACHE: dict = {}         # user_id -> (expires_at, cap)
 _EFFORT_REJECT_TTL = 6 * 3600           # a level a provider refused is not sent again for 6h
 _EFFORT_REJECTED: dict = {}             # (model_key, level) -> expires_at
 _KEEPALIVE_EVERY = 10.0                 # seconds between SSE keepalive comments while a model thinks
@@ -484,46 +487,32 @@ def _is_free_model(model_org) -> bool:
     return not model_org or str(model_org) == _policy.FREE_ORG
 
 
-_MODEL_EFFORT_TTL = 30
-_MODEL_EFFORT_CACHE: dict = {}          # model_key -> (expires_at, levels, default)
-
-
-def _model_effort_settings(con, model_key: str) -> tuple:
-    """(allowed levels, default level) an admin set on this model ([] / '' = not set).
-    Cached 30s; a database without migration 052 simply has no per-model settings."""
-    now = time.time()
-    hit = _MODEL_EFFORT_CACHE.get(model_key)
-    if hit and hit[0] > now:
-        return hit[1], hit[2]
-    levels, default = [], ""
+def _effort_inputs(con, user_id: str, model_key: str) -> tuple:
+    """(org+person allowed levels, per-model allowed levels, per-model default) for one call,
+    read FRESH in one round trip -- no cache, so an admin's change applies to the very next
+    request on every server instance (a person left on High whose admin just allowed only
+    Low gets Low on their next call). Never raises: any failure means "no restriction known"."""
+    with_model = _policy.has_model_effort_columns(con)
     try:
-        # policy.model_effort_settings checks the columns exist first, so a database without
-        # migration 052 never sees a failing select (which would abort the transaction).
-        got = _policy.model_effort_settings(con, [model_key]).get(model_key) or {}
-        levels = _effort.clean_levels(got.get("allowed") or [])
-        default = _effort.normalize_level(got.get("default") or "")
+        rows = con.run(
+            """select o.settings->'kryex_code'->'effort_levels',
+                      p.settings->'kryex_code'->'effort_levels'"""
+            + (""", m.effort_levels, m.effort_default""" if with_model else "") + """
+                 from kryex.profiles p
+                 left join kryex.orgs o on o.id = coalesce(p.org_id, cast(:dorg as uuid))"""
+            + (""" left join kryex.gateway_models m on m.key = :k""" if with_model else "") + """
+                where p.user_id = cast(:u as uuid)""",
+            u=user_id, dorg=_policy.DEFAULT_ORG, **({"k": model_key} if with_model else {}))
     except Exception:
-        levels, default = [], ""
-    if len(_MODEL_EFFORT_CACHE) > 5000:
-        _MODEL_EFFORT_CACHE.clear()
-    _MODEL_EFFORT_CACHE[model_key] = (now + _MODEL_EFFORT_TTL, levels, default)
-    return levels, default
-
-
-def _policy_effort_levels(con, user_id: str) -> list:
-    """The org + person allowed levels ([] = no limit), cached per user for 30s."""
-    now = time.time()
-    hit = _EFFORT_POLICY_CACHE.get(user_id)
-    if hit and hit[0] > now:
-        return hit[1]
-    try:
-        levels = _effort.clean_levels(_policy.effort_levels_for(con, user_id))
-    except Exception:
-        levels = []
-    if len(_EFFORT_POLICY_CACHE) > 20000:
-        _EFFORT_POLICY_CACHE.clear()
-    _EFFORT_POLICY_CACHE[user_id] = (now + _EFFORT_POLICY_TTL, levels)
-    return levels
+        return [], [], ""
+    if not rows:
+        return [], [], ""
+    r = rows[0]
+    policy_levels = _effort.clean_levels(_policy.merge_effort_levels(r[0], r[1]))
+    if not with_model:
+        return policy_levels, [], ""
+    return (policy_levels, _effort.clean_levels(_policy.valid_model_effort_levels(r[2] or [])),
+            _effort.normalize_level(r[3] or ""))
 
 
 def _effort_scope(spec, model_org, model_levels, model_default, policy_levels) -> tuple:
@@ -573,9 +562,8 @@ def _resolve_effort(con, user_id, model_key, requested, kind, provider, base_url
                 return None
             report["capped_by"] = "model"
             return {"key": model_key, "applied": "", "fields": {}, "report": report}
-        model_levels, model_default = _model_effort_settings(con, model_key)
-        allowed, default, reason = _effort_scope(spec, model_org, model_levels, model_default,
-                                                 _policy_effort_levels(con, user_id))
+        policy_levels, model_levels, model_default = _effort_inputs(con, user_id, model_key)
+        allowed, default, reason = _effort_scope(spec, model_org, model_levels, model_default, policy_levels)
         if requested:
             applied = _effort.pick(allowed, requested)
             if applied != requested:
@@ -1750,17 +1738,36 @@ def manifest_stream(user: dict = Depends(license_user)):
     on receipt, so this channel can never itself leak or desync from the
     authoritative source; it's purely a "go check now" signal. See
     policy.py's subscribe_manifest_changes for the known single-process
-    constraint this accepts for now."""
+    constraint -- closed by the version check in pump()."""
     q = _policy.subscribe_manifest_changes(user["sub"])
+    uid = user["sub"]
+
+    def version():
+        try:
+            with db() as con:
+                rows = con.run("select version from kryex.manifest_versions where user_id = cast(:u as uuid)", u=uid)
+            return rows[0][0] if rows else 0
+        except Exception:
+            return None
 
     def pump():
+        seen = version()
         try:
             while True:
                 try:
-                    ev = q.get(timeout=15)
+                    ev = q.get(timeout=5)
                 except queue.Empty:
-                    yield 'data: {"type": "ping"}\n\n'
+                    # A change saved on the other Cloud Run instance never reaches this queue;
+                    # the version row does. Checked every 5s while idle (one tiny query).
+                    v = version()
+                    if v is not None and seen is not None and v != seen:
+                        seen = v
+                        yield 'data: {"type": "changed"}\n\n'
+                    else:
+                        yield 'data: {"type": "ping"}\n\n'
                     continue
+                if ev.get("type") == "changed":
+                    seen = version() or seen
                 yield f"data: {json.dumps(ev)}\n\n"
         finally:
             _policy.unsubscribe_manifest_changes(user["sub"], q)

@@ -1990,6 +1990,13 @@ def set_model_effort(body: ModelEffortBody, admin: dict = Depends(admin_auth)):
                 lv=levels, d=default, k=body.key, o=oid)
         _model_policy.audit_event(con, "admin", get_current_admin_email(admin), "model.effort.set",
                                   {"key": body.key, "levels": levels, "default": default}, org_id=oid)
+        # Everyone in the model's org gets the change now (the app re-syncs its model list on
+        # the manifest push), not when some timer next runs.
+        try:
+            _model_policy.bump_manifests(con, [r[0] for r in con.run(
+                "select user_id::text from kryex.profiles where org_id = cast(:o as uuid)", o=oid)])
+        except Exception:
+            pass
     return {"ok": True, "key": body.key, "levels": levels, "default": default}
 
 
