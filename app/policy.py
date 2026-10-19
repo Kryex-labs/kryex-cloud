@@ -1113,49 +1113,129 @@ def _org_agent_context(con, org_id: str, user_id: str) -> dict:
 #                            `python --version` to keep working while `rm -rf`
 #                            and its many equivalents stay blocked outright.
 #
-# max_effort is the third shape: a SCALAR ceiling on reasoning effort (one of
-# effort_caps.CAPPABLE). Org and user combine by taking the lower level, like
-# min_permission_mode. The gateway enforces it for Kryex models; the desktop
-# applies it to people's own keys too.
-_ORG_POLICY_KEYS = ("min_permission_mode", "max_effort")
+# effort_levels is the third shape: the SET of reasoning-effort levels members
+# may pick (canonical names from effort_caps.LEVELS: off, low, medium, high,
+# xhigh, max). Stored and delivered de-duplicated and ordered low -> high; an
+# empty or absent list means no restriction. Org and user combine by
+# INTERSECTION when both are set (a person may only use what both tiers allow),
+# else whichever tier set one. ONE EXCEPTION: when the intersection would be
+# empty, the person's own list wins. An explicit per-person setting is the
+# more specific decision, and the alternative -- an empty set -- would either
+# mean "no restriction" (silently undoing both tiers) or "nothing allowed"
+# (which effort levels can't express: a model always runs at SOME level). The
+# gateway enforces this for Kryex models; the desktop applies it to people's
+# own keys too.
+_ORG_POLICY_KEYS = ("min_permission_mode",)
 _ORG_POLICY_LIST_KEYS = ("denied_tools", "deny_destructive_tools")
 
 
-def _valid_max_effort(v) -> str:
-    """A stored max_effort -> a level from effort_caps.CAPPABLE, or '' (no limit).
-    A typo is ignored rather than read as the strictest level."""
+def valid_effort_levels(v) -> list:
+    """Anything stored or sent as effort_levels -> canonical levels, de-duplicated,
+    ordered low -> high. Invalid entries are dropped (a typo must not lock anyone
+    to a level they were never meant to be held to); not a list -> []."""
     from . import effort_caps as _ec
-    s = str(v or "").strip().lower()
-    return s if s in _ec.CAPPABLE else ""
+    if isinstance(v, str):
+        try:
+            import json as _json
+            v = _json.loads(v)
+        except ValueError:
+            return []
+    if not isinstance(v, (list, tuple)):
+        return []
+    got = {_ec.normalize_level(x) for x in v if isinstance(x, str)}
+    return [lvl for lvl in _ec.LEVELS if lvl in got]
 
 
-def _clean_scalar_keys(out: dict) -> dict:
-    if "max_effort" in out:
-        me = _valid_max_effort(out["max_effort"])
-        if me:
-            out["max_effort"] = me
-        else:
-            out.pop("max_effort")
+def merge_effort_levels(org_levels, user_levels) -> list:
+    """Org + user effort levels -> the one list that applies ([] = unrestricted).
+    Intersection when both are set; an empty intersection keeps the user's list
+    (see the note on _ORG_POLICY_KEYS)."""
+    o, u = valid_effort_levels(org_levels), valid_effort_levels(user_levels)
+    if o and u:
+        return [lvl for lvl in o if lvl in u] or u
+    return o or u
+
+
+def _clean_scalar_keys(out: dict, kc: dict) -> dict:
+    levels = valid_effort_levels(kc.get("effort_levels"))
+    if levels:
+        out["effort_levels"] = levels
     return out
 
 
-def effort_cap(con, user_id: str) -> str:
-    """The org + user maximum effort that applies to this person ('' = none), in ONE
-    query: the gateway asks on every call that requested a level. Same merge as
-    effective_code_policy (the lower level wins); never raises."""
-    from . import effort_caps as _ec
+def effort_levels_for(con, user_id: str) -> list:
+    """The effort levels this person may use, org + user merged ([] = unrestricted),
+    in ONE query: the gateway asks on calls that carry a level. Same merge as
+    effective_code_policy; never raises."""
     try:
         rows = con.run(
-            """select o.settings->'kryex_code'->>'max_effort',
-                      p.settings->'kryex_code'->>'max_effort'
+            """select o.settings->'kryex_code'->'effort_levels',
+                      p.settings->'kryex_code'->'effort_levels'
                  from kryex.profiles p
                  left join kryex.orgs o on o.id = coalesce(p.org_id, cast(:dorg as uuid))
                 where p.user_id = cast(:u as uuid)""", u=user_id, dorg=DEFAULT_ORG)
     except Exception:
-        return ""
+        return []
     if not rows:
-        return ""
-    return _ec.stricter(_valid_max_effort(rows[0][0]), _valid_max_effort(rows[0][1]))
+        return []
+    return merge_effort_levels(rows[0][0], rows[0][1])
+
+
+# Per-model effort settings (migration 052: gateway_models.effort_levels text[],
+# effort_default text). Read through these helpers, never in _MODEL_SELECT-style
+# positional selects, so a database without 052 keeps working: the column check
+# is a plain information_schema read, which never fails and never aborts the
+# caller's transaction the way selecting a missing column would.
+_MODEL_EFFORT_COLS = {"ok": False, "at": 0.0}
+_MODEL_EFFORT_RECHECK = 60.0          # seconds before "not there yet" is asked again
+
+
+def has_model_effort_columns(con) -> bool:
+    import time as _t
+    if _MODEL_EFFORT_COLS["ok"]:
+        return True
+    if _t.time() - _MODEL_EFFORT_COLS["at"] < _MODEL_EFFORT_RECHECK:
+        return False
+    try:
+        rows = con.run(
+            """select count(*) from information_schema.columns
+                where table_schema = 'kryex' and table_name = 'gateway_models'
+                  and column_name in ('effort_levels', 'effort_default')""")
+        ok = bool(rows) and int(rows[0][0]) == 2
+    except Exception:
+        ok = False
+    _MODEL_EFFORT_COLS.update(ok=ok, at=_t.time())
+    return ok
+
+
+def valid_model_effort_levels(v) -> list:
+    """A model's stored effort_levels -> canonical levels (effort_caps.LEVELS plus
+    "on" for on/off-only models), de-duplicated, ordered low -> high."""
+    from . import effort_caps as _ec
+    if not isinstance(v, (list, tuple)):
+        return []
+    got = {_ec.normalize_level(x) for x in v if isinstance(x, str)}
+    order = ("off", "on") + tuple(l for l in _ec.LEVELS if l != "off")
+    return [lvl for lvl in order if lvl in got]
+
+
+def model_effort_settings(con, keys) -> dict:
+    """{model_key: {"allowed": [levels] | None, "default": "<level>" | ""}} for the
+    given models; {} when migration 052 isn't applied or nothing is set. Never raises."""
+    from . import effort_caps as _ec
+    keys = [k for k in (keys or []) if k]
+    if not keys or not has_model_effort_columns(con):
+        return {}
+    try:
+        rows = con.run("select key, effort_levels, effort_default from kryex.gateway_models where key = any(:ks)",
+                       ks=list(keys))
+    except Exception:
+        return {}
+    out = {}
+    for key, levels, default in rows:
+        allowed = valid_model_effort_levels(levels) or None
+        out[key] = {"allowed": allowed, "default": _ec.normalize_level(default)}
+    return out
 
 
 # Least to most permissive. A "floor" is a CEILING on permissiveness, so the
@@ -1179,7 +1259,7 @@ def _read_kryex_code_settings(con, table: str, id_col: str, id_val: str) -> dict
 def user_code_policy(con, user_id: str) -> dict:
     """One person's own Kryex Code settings, from profiles.settings."""
     kc = _read_kryex_code_settings(con, "profiles", "user_id", user_id)
-    out = _clean_scalar_keys({k: kc[k] for k in _ORG_POLICY_KEYS if k in kc})
+    out = _clean_scalar_keys({k: kc[k] for k in _ORG_POLICY_KEYS if k in kc}, kc)
     for k in _ORG_POLICY_LIST_KEYS:
         if isinstance(kc.get(k), list):
             out[k] = [str(x) for x in kc[k] if isinstance(x, str)]
@@ -1224,10 +1304,10 @@ def effective_code_policy(con, org_id: str, user_id: str) -> dict:
                 result["min_permission_mode"] = name
                 break
 
-    from . import effort_caps as _ec
-    max_effort = _ec.stricter(org_pol.get("max_effort"), usr_pol.get("max_effort"))
-    if max_effort:
-        result["max_effort"] = max_effort
+    # Sent only when some tier restricts effort (see merge_effort_levels).
+    levels = merge_effort_levels(org_pol.get("effort_levels"), usr_pol.get("effort_levels"))
+    if levels:
+        result["effort_levels"] = levels
 
     for k in _ORG_POLICY_LIST_KEYS:
         merged = set(org_pol.get(k) or []) | set(usr_pol.get(k) or [])
@@ -1270,7 +1350,7 @@ def org_policy(con, org_id: str) -> dict:
     """
     try:
         kc = _read_kryex_code_settings(con, "orgs", "id", org_id)
-        out = _clean_scalar_keys({k: kc[k] for k in _ORG_POLICY_KEYS if k in kc})
+        out = _clean_scalar_keys({k: kc[k] for k in _ORG_POLICY_KEYS if k in kc}, kc)
         for k in _ORG_POLICY_LIST_KEYS:
             if isinstance(kc.get(k), list):
                 out[k] = [str(x) for x in kc[k] if isinstance(x, str)]

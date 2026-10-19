@@ -30,7 +30,6 @@ TOGGLE = ("off", "on")
 RANK = {"off": 0, "low": 1, "on": 2, "medium": 2, "high": 3, "xhigh": 4, "max": 5}
 LABELS = {"off": "Off", "on": "On", "low": "Low", "medium": "Medium", "high": "High",
           "xhigh": "Extra", "max": "Max"}
-CAPPABLE = ("low", "medium", "high", "xhigh", "max")   # values an admin can choose as the maximum
 
 # Output-token floor for the higher levels: thinking shares max_tokens with the reply,
 # so a deep think inside the old 8k budget ends in an empty, cut-off answer.
@@ -357,17 +356,84 @@ def spec_for_gateway(kind: str, provider: str, base_url: str, upstream_model: st
     return gpt_oss_spec(upstream_model)
 
 
-def public_spec(spec: dict | None, cap: str | None = None, cap_reason: str = "") -> dict | None:
-    """What a UI needs: levels, default, and the highest level this person may use."""
+# ── who may use which level ──────────────────────────────────────────────────
+# Admins don't set a single maximum: they choose the SET of levels people may use (e.g.
+# low/medium/high, or just one level to lock everyone to it), per organization, per person and
+# per model. Every restriction is a list of canonical levels; an empty list means "no limit".
+FREE_LEVELS = ("off", "low", "medium")      # Kryex's free models, unless Kryex staff set otherwise
+
+
+def clean_levels(v) -> list:
+    """A restriction list from config/UI -> canonical, de-duplicated, low to high ([] = no limit).
+    "on" is kept too: an on/off-only model's own setting is written as off / on."""
+    if not isinstance(v, (list, tuple)):
+        return []
+    got = {normalize_level(x) for x in v}
+    return [l for l in ("off", "on") + LEVELS[1:] if l in got]
+
+
+def _toggle_view(restriction: list) -> list:
+    """An admin's level list as seen by an on/off-only model: thinking is allowed if any
+    thinking level is; off only if off is."""
+    out = ["off"] if "off" in restriction else []
+    if any(l in restriction for l in ("on", "low", "medium", "high", "xhigh", "max")):
+        out.append("on")
+    return out
+
+
+def allowed_levels(spec: dict | None, *restrictions) -> list:
+    """The levels a person may use on this model: what it supports, narrowed by every non-empty
+    restriction. If they leave nothing in common, the one supported level nearest below the
+    lowest "highest level" among the lists (a lock to one level must still lock)."""
+    if not spec:
+        return []
+    levels = list(spec.get("levels") or [])
+    toggle = "on" in levels
+    lists = [clean_levels(r) for r in restrictions]
+    lists = [(_toggle_view(r) if toggle else [l for l in r if l != "on"]) for r in lists if r]
+    lists = [r for r in lists if r]                 # "on" alone means nothing to a level-based model
+    out = [l for l in levels if all(l in r for r in lists)]
+    if out or not lists:
+        return out
+    top = min(max(RANK[l] for l in r) for r in lists)
+    below = [l for l in levels if RANK[l] <= top]
+    return [below[-1] if below else levels[0]]
+
+
+def pick(allowed: list, requested: str) -> str:
+    """`requested` if allowed, else the nearest allowed level below it, else the lowest allowed."""
+    requested = normalize_level(requested)
+    if not allowed or not requested:
+        return ""
+    if requested in allowed:
+        return requested
+    below = [l for l in allowed if RANK[l] <= RANK[requested]]
+    return below[-1] if below else allowed[0]
+
+
+def default_level(spec: dict | None, allowed: list, preferred: str = "") -> str:
+    """What someone who never picked a level gets: an admin's preferred default (if allowed),
+    else the model's own default, moved into the allowed set if it falls outside it."""
+    if not spec or not allowed:
+        return ""
+    preferred = normalize_level(preferred)
+    if preferred and preferred in allowed:
+        return preferred
+    return pick(allowed, spec.get("default") or allowed[0])
+
+
+def public_spec(spec: dict | None, allowed: list | None = None, default: str = "",
+                reason: str = "") -> dict | None:
+    """What a UI needs: every level the model has, the ones this person may use (only when
+    narrower), the level they get by default, and who narrowed it ("free" / "org" / "model")."""
     if not spec:
         return None
-    out = {"levels": list(spec["levels"]), "default": spec.get("default") or spec["levels"][0]}
-    cap = normalize_level(cap)
-    if cap:
-        top = clamp(spec, spec["levels"][-1], cap)
-        if top != spec["levels"][-1]:
-            out["cap"] = top
-            out["cap_reason"] = cap_reason or "org"
+    levels = list(spec["levels"])
+    allowed = [l for l in (allowed if allowed is not None else levels) if l in levels] or levels
+    out = {"levels": levels, "default": default if default in allowed else default_level(spec, allowed)}
+    if allowed != levels:
+        out["allowed"] = allowed
+        out["reason"] = reason or "org"
     return out
 
 

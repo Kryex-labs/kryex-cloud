@@ -1012,7 +1012,11 @@ def user_overview(user_id: str, audit_limit: int = 40, admin: dict = Depends(adm
                       "command_rules_org": {"categories": {}, "custom": []},
                       "command_rules_user": {"categories": {}, "custom": []},
                       "command_rules_effective": {"categories": {}, "custom": []},
-                      "max_effort_org": "", "max_effort_user": "", "max_effort_effective": ""}
+                      # Effort levels ([] = unrestricted): org, this person's own, and
+                      # what applies (policy.merge_effort_levels), plus the choices.
+                      "effort_levels_org": [], "effort_levels_user": [],
+                      "effort_levels_effective": [],
+                      "effort_level_options": list(_effort_caps.LEVELS)}
         try:
             from . import policy as _policy
             org_pol = _policy.org_policy(con, r[4] or "") or {}
@@ -1031,9 +1035,9 @@ def user_overview(user_id: str, audit_limit: int = 40, admin: dict = Depends(adm
             permission["command_rules_user"] = _policy._tier_command_rules(usr_pol)
             permission["command_rules_effective"] = _cmd_rules.merge(
                 permission["command_rules_org"], _policy._tier_command_rules(usr_pol))
-            permission["max_effort_org"] = org_pol.get("max_effort", "")
-            permission["max_effort_user"] = usr_pol.get("max_effort", "")
-            permission["max_effort_effective"] = eff_pol.get("max_effort", "")
+            permission["effort_levels_org"] = org_pol.get("effort_levels", [])
+            permission["effort_levels_user"] = usr_pol.get("effort_levels", [])
+            permission["effort_levels_effective"] = eff_pol.get("effort_levels", [])
         except Exception:
             pass
 
@@ -1216,7 +1220,9 @@ class UserPolicyBody(BaseModel):
     denied_tools: list[str] = []       # additive on top of the org list
     deny_destructive_tools: list[str] = []  # additive; blocks only destructive-looking calls
     command_rules: dict | None = None  # app/command_rules.py; can only make this person stricter
-    max_effort: str | None = None      # None leaves it unchanged, "" clears; can only lower the org's
+    # None leaves it unchanged, [] clears this person's override. Intersected with
+    # the org's list (policy.merge_effort_levels).
+    effort_levels: list[str] | None = None
 
 
 @router.post("/user-policy")
@@ -1236,7 +1242,7 @@ def set_user_policy(body: UserPolicyBody, admin: dict = Depends(admin_auth)):
     denied = _validate_denied_tools(body.denied_tools)
     deny_destructive = _validate_denied_tools(body.deny_destructive_tools)
     rules = _validate_command_rules(body.command_rules)
-    max_effort = _validate_max_effort(body.max_effort)
+    effort_levels = _validate_effort_levels(body.effort_levels)
     with db() as con:
         # Read-merge-write rather than a blind jsonb_set of the whole
         # 'kryex_code' object: this endpoint only knows about two keys, and a
@@ -1264,7 +1270,7 @@ def set_user_policy(body: UserPolicyBody, admin: dict = Depends(admin_auth)):
         else:
             kc.pop("denied_tools", None)
         _apply_command_rules(kc, rules, deny_destructive)
-        _apply_max_effort(kc, max_effort)
+        _apply_effort_levels(kc, effort_levels)
 
         n = con.run(
             """update kryex.profiles
@@ -1283,7 +1289,7 @@ def set_user_policy(body: UserPolicyBody, admin: dict = Depends(admin_auth)):
                                  "denied_tools": denied,
                                  "deny_destructive_tools": deny_destructive,
                                  **({"command_rules": rules} if rules is not None else {}),
-                                 **({"max_effort": max_effort} if max_effort is not None else {})})
+                                 **({"effort_levels": effort_levels} if effort_levels is not None else {})})
             # Their manifest must re-render, or the change sits invisible until
             # that client's TTL happens to lapse.
             _policy.bump_manifest(con, body.user_id)
@@ -1292,7 +1298,7 @@ def set_user_policy(body: UserPolicyBody, admin: dict = Depends(admin_auth)):
     return {"ok": True, "user_id": body.user_id, "min_permission_mode": mode,
             "denied_tools": denied, "deny_destructive_tools": deny_destructive,
             **({"command_rules": rules} if rules is not None else {}),
-            "max_effort": _model_policy._valid_max_effort(kc.get("max_effort"))}
+            "effort_levels": _model_policy.valid_effort_levels(kc.get("effort_levels"))}
 
 
 # ── Kryex Code org policy ────────────────────────────────────────────────────
@@ -1310,28 +1316,36 @@ class CodePolicyBody(BaseModel):
     denied_tools: list[str] = []
     deny_destructive_tools: list[str] = []
     command_rules: dict | None = None  # app/command_rules.py; None leaves them unchanged
-    # Highest reasoning effort members may use (effort_caps.CAPPABLE). None = not sent
-    # (an older console): leave it as it is. "" = no limit.
-    max_effort: str | None = None
+    # Reasoning-effort levels members may pick (effort_caps.LEVELS). None = not sent
+    # (an older console): leave it as it is. [] = no restriction.
+    effort_levels: list[str] | None = None
 
 
-def _validate_max_effort(raw):
-    """None = the caller didn't send it: leave it unchanged. "" = no limit."""
+def _validate_effort_levels(raw, field: str = "effort_levels", allowed=None):
+    """None = the caller didn't send it: leave it unchanged. [] = no restriction.
+    Otherwise every entry must be a known level (a typo is refused rather than
+    silently dropped while the admin believes it's enforced); the result is
+    de-duplicated and ordered low -> high."""
     if raw is None:
         return None
-    v = (raw or "").strip().lower()
-    if v and v not in _effort_caps.CAPPABLE:
-        raise HTTPException(422, f"max_effort must be one of {list(_effort_caps.CAPPABLE)} or empty")
-    return v
+    allowed = tuple(allowed or _effort_caps.LEVELS)
+    if not isinstance(raw, (list, tuple)):
+        raise HTTPException(422, f"{field} must be a list of levels")
+    bad = [x for x in raw if not isinstance(x, str) or str(x).strip().lower() not in allowed]
+    if bad:
+        raise HTTPException(422, f"{field}: unknown level(s) {bad} -- allowed: {list(allowed)}")
+    got = {str(x).strip().lower() for x in raw}
+    order = ("off", "on") + tuple(l for l in _effort_caps.LEVELS if l != "off")
+    return [lvl for lvl in order if lvl in got]
 
 
-def _apply_max_effort(kc: dict, max_effort) -> None:
-    if max_effort is None:
+def _apply_effort_levels(kc: dict, levels) -> None:
+    if levels is None:
         return
-    if max_effort:
-        kc["max_effort"] = max_effort
+    if levels:
+        kc["effort_levels"] = levels
     else:
-        kc.pop("max_effort", None)
+        kc.pop("effort_levels", None)
 
 
 def _default_org(con) -> str:
@@ -1363,9 +1377,9 @@ def get_code_policy(org_id: str = "", admin: dict = Depends(admin_auth)):
                              else _cmd_rules.from_legacy("run_command" in (kc.get("deny_destructive_tools") or [])),
             "command_rules_saved": has_rules,
             "command_categories": _cmd_rules.public_categories(),
-            # "" = no limit. Kryex's own free models are always held to medium on top of this.
-            "max_effort": _model_policy._valid_max_effort(kc.get("max_effort")),
-            "effort_levels": list(_effort_caps.CAPPABLE)}
+            # [] = no restriction. Applies to every model members use, their own keys too.
+            "effort_levels": _model_policy.valid_effort_levels(kc.get("effort_levels")),
+            "effort_level_options": list(_effort_caps.LEVELS)}
 
 
 @router.post("/code-policy")
@@ -1376,7 +1390,7 @@ def set_code_policy(body: CodePolicyBody, admin: dict = Depends(admin_auth)):
     denied = _validate_denied_tools(body.denied_tools)
     deny_destructive = _validate_denied_tools(body.deny_destructive_tools)
     rules = _validate_command_rules(body.command_rules)
-    max_effort = _validate_max_effort(body.max_effort)
+    effort_levels = _validate_effort_levels(body.effort_levels)
     with db() as con:
         oid = _caller_org(con, admin)  # org_id in the request body is now ignored for scoping -- see _caller_org
         if not oid:
@@ -1403,7 +1417,7 @@ def set_code_policy(body: CodePolicyBody, admin: dict = Depends(admin_auth)):
         else:
             kc.pop("denied_tools", None)
         _apply_command_rules(kc, rules, deny_destructive)
-        _apply_max_effort(kc, max_effort)
+        _apply_effort_levels(kc, effort_levels)
 
         con.run("""update kryex.orgs
                       set settings = jsonb_set(
@@ -1418,7 +1432,7 @@ def set_code_policy(body: CodePolicyBody, admin: dict = Depends(admin_auth)):
                                  "denied_tools": denied,
                                  "deny_destructive_tools": deny_destructive,
                                  **({"command_rules": rules} if rules is not None else {}),
-                                 **({"max_effort": max_effort} if max_effort is not None else {})})
+                                 **({"effort_levels": effort_levels} if effort_levels is not None else {})})
             # Every user's manifest must re-render, or an admin's change sits
             # invisible until each client's TTL happens to lapse.
             _policy.bump_manifests(con, [r[0] for r in con.run(
@@ -1428,7 +1442,7 @@ def set_code_policy(body: CodePolicyBody, admin: dict = Depends(admin_auth)):
     return {"ok": True, "org_id": oid, "min_permission_mode": mode,
             "denied_tools": denied, "deny_destructive_tools": deny_destructive,
             **({"command_rules": rules} if rules is not None else {}),
-            "max_effort": _model_policy._valid_max_effort(kc.get("max_effort"))}
+            "effort_levels": _model_policy.valid_effort_levels(kc.get("effort_levels"))}
 
 
 class CommandTestBody(BaseModel):
@@ -1651,18 +1665,44 @@ def _list_models(con, oid: str) -> dict:
             d = dfl.get(m["key"])
             m["default_limit_tokens"] = int(d[1]) if d and d[1] else None
             m["default_reset_hours"] = int(d[2]) if d and d[1] else None
-    # Effort levels the model offers (effort_caps.py; no caps here: those are per person).
-    # Computed from the row itself, no query; OpenRouter models use the gateway's cached catalogue.
-    from . import gateway as _gw
+    # Effort: the levels the model offers (effort_caps.py, from the row itself; OpenRouter
+    # models use the gateway's cached catalogue), plus this model's own admin settings
+    # (migration 052; read separately and defensively, see policy.model_effort_settings).
+    #   levels           what the model supports, low -> high
+    #   allowed          the per-model restriction, or None (every level)
+    #   default          the per-model default level, or '' (automatic)
+    #   provider_default what the provider does when nothing is sent
+    # Org/person restrictions are not applied here: they are per person.
+    per_model = _model_policy.model_effort_settings(con, keys)
     for m in models:
-        try:
-            m["effort"] = _effort_caps.public_spec(
-                _gw._effort_spec(m["kind"], m["provider"], m["base_url"], m["upstream_model"]))
-        except Exception:
-            m["effort"] = None
+        m["effort"] = _model_effort_view(m, per_model.get(m["key"]))
     return {"models": models,
             "supported_providers": sorted(mc.PROVIDERS),
             "unsupported_providers": mc.NOT_SUPPORTED}
+
+
+def _model_effort_spec(m: dict):
+    """The effort spec effort_caps gives this model (None = no effort control). Never raises."""
+    try:
+        from . import gateway as _gw
+        return _gw._effort_spec(m.get("kind"), m.get("provider"), m.get("base_url"),
+                                m.get("upstream_model") or m.get("model_id"))
+    except Exception:
+        return None
+
+
+def _model_effort_view(m: dict, saved) -> dict | None:
+    spec = _model_effort_spec(m)
+    levels = list((spec or {}).get("levels") or [])
+    if not levels:
+        return None
+    saved = saved or {}
+    allowed = [l for l in (saved.get("allowed") or []) if l in levels] or None
+    default = saved.get("default") or ""
+    if default not in (allowed or levels):
+        default = ""
+    return {"levels": levels, "allowed": allowed, "default": default,
+            "provider_default": spec.get("default") or levels[0]}
 
 
 @router.get("/models")
@@ -1903,6 +1943,54 @@ def set_model_quota(body: ModelQuotaBody, admin: dict = Depends(admin_auth)):
         _model_policy.audit_event(con, "admin", get_current_admin_email(admin), "model.quota.set",
                                   {"key": body.key, "limit_tokens": lim, "reset_hours": hrs}, org_id=oid)
     return {"ok": True, "key": body.key, "default_limit_tokens": lim, "default_reset_hours": hrs}
+
+
+class ModelEffortBody(BaseModel):
+    key: str
+    levels: list[str] | None = None     # levels members may use on this model; null (or []) = every level it offers
+    default: str = ""                   # level for members who haven't picked one; '' = automatic
+
+
+# Canonical levels a model setting may name: effort_caps.LEVELS plus "on" for models that
+# can only switch thinking on or off.
+_MODEL_EFFORT_LEVELS = tuple(_effort_caps.LEVELS) + ("on",)
+
+
+@router.post("/models/effort")
+def set_model_effort(body: ModelEffortBody, admin: dict = Depends(admin_auth)):
+    """Per-model effort settings (migration 052): which levels members may use on this model,
+    and the level they get when they haven't picked one. Same ownership as every other model
+    edit (_own_model): an org's admins edit their org's models, and Kryex staff edit Kryex's
+    own free models because they are admins of policy.FREE_ORG. Touches only the two effort
+    columns. Org and per-person effort policy still narrows this per person."""
+    levels = _validate_effort_levels(body.levels, "levels", _MODEL_EFFORT_LEVELS) or None
+    default = (body.default or "").strip().lower()
+    if default and default not in _MODEL_EFFORT_LEVELS:
+        raise HTTPException(422, f"default must be one of {list(_MODEL_EFFORT_LEVELS)} or empty (automatic)")
+    if default and levels and default not in levels:
+        raise HTTPException(422, "The default level must be one of the levels you allow.")
+    with db() as con:
+        oid = _caller_org(con, admin)
+        row = _own_model(con, oid, body.key)
+        spec = _model_effort_spec({"kind": row[3], "provider": row[2] or mc.infer_provider(row[3], row[4]),
+                                   "base_url": row[4], "upstream_model": row[5]})
+        offered = list((spec or {}).get("levels") or [])
+        # Only checked when we know what the model offers (an OpenRouter model whose catalogue
+        # isn't loaded yet has no spec): the gateway narrows to what it supports anyway.
+        if offered:
+            extra = [l for l in (levels or []) + ([default] if default else []) if l not in offered]
+            if extra:
+                raise HTTPException(422, f"This model doesn't offer {sorted(set(extra))}. It offers {offered}.")
+        if not _model_policy.has_model_effort_columns(con):
+            raise HTTPException(503, "Per-model effort settings need database migration 052 "
+                                     "(migrations/052_model_effort.sql). Nothing was changed.")
+        con.run("""update kryex.gateway_models
+                      set effort_levels = cast(:lv as text[]), effort_default = :d
+                    where key = :k and org_id = cast(:o as uuid)""",
+                lv=levels, d=default, k=body.key, o=oid)
+        _model_policy.audit_event(con, "admin", get_current_admin_email(admin), "model.effort.set",
+                                  {"key": body.key, "levels": levels, "default": default}, org_id=oid)
+    return {"ok": True, "key": body.key, "levels": levels, "default": default}
 
 
 def _resolve_cfg(con, oid: str, key: str, m: dict) -> dict:

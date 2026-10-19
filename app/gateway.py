@@ -198,29 +198,21 @@ def list_models(user: dict = Depends(license_user)):
         # Effort levels each model offers this person, with the highest they may use. One
         # extra query at most (the org/user cap), and only when some model has levels.
         specs = {r[0]: _effort_spec(r[2], r[9], r[3], r[4]) for r in rows}
-        org_cap = ""
+        effort_pub = {}
         if any(specs.values()):
-            try:
-                org_cap = _policy_effort_cap(con, user["sub"])
-            except Exception:
-                org_cap = ""
+            policy_levels = _policy_effort_levels(con, user["sub"])
+            for r in rows:
+                spec = specs.get(r[0])
+                if spec:
+                    ml, md = _model_effort_settings(con, r[0])
+                    allowed, default, reason = _effort_scope(spec, r[10], ml, md, policy_levels)
+                    effort_pub[r[0]] = _effort.public_spec(spec, allowed, default, reason)
     limits = _model_limits([r[0] for r in rows])
     return {"object": "list",
             "data": [{"id": r[0], "object": "model", "owned_by": "kryex",
                       "display_name": r[1], **limits.get(r[0], {}),
                       **({"inputs": r[8]} if r[8] else {}),
-                      **_public_effort(specs.get(r[0]), r[10], org_cap)} for r in rows]}
-
-
-def _public_effort(spec, model_org, org_cap) -> dict:
-    """{"effort": public_spec} for a model with levels, {} for one without."""
-    if not spec:
-        return {}
-    free = _free_cap(model_org)
-    cap = _effort.stricter(free, org_cap)
-    reason = "free" if (free and cap == free) else "org"
-    pub = _effort.public_spec(spec, cap, reason)
-    return {"effort": pub} if pub else {}
+                      **({"effort": effort_pub[r[0]]} if effort_pub.get(r[0]) else {})} for r in rows]}
 
 
 @router.get("/v1/usage/summary")
@@ -391,13 +383,9 @@ async def chat_completions(request: Request, user: dict = Depends(license_user))
         # is exactly what it was before effort levels existed.
         body, requested = _strip_effort(body)
         effort = None
-        if requested and not blocked:
-            effort = _resolve_effort(model_key, requested, kind, provider, base_url, upstream_model,
-                                     model_org, _policy_effort_cap(con, user_id))
-        elif not blocked:
-            # No level asked for, but a cap still holds: a model whose own default is above
-            # it is sent the capped level instead (no DB work: see _default_over_cap).
-            effort = _default_over_cap(user_id, model_key, kind, provider, base_url, upstream_model, model_org)
+        if not blocked:
+            effort = _resolve_effort(con, user_id, model_key, requested, kind, provider, base_url,
+                                     upstream_model, model_org)
     if blocked:
         return JSONResponse(status_code=429, content=blocked)
 
@@ -491,27 +479,75 @@ def _effort_spec(kind, provider, base_url, upstream_model):
         return None
 
 
-def _free_cap(model_org) -> str:
-    """Kryex's own free models (no owner, or the free-users org) stop at medium."""
-    return "medium" if (not model_org or str(model_org) == _policy.FREE_ORG) else ""
+def _is_free_model(model_org) -> bool:
+    """Kryex's own free models: no owner, or the free-users org."""
+    return not model_org or str(model_org) == _policy.FREE_ORG
 
 
-def _cached_policy_effort_cap(user_id: str) -> str:
-    """The org/user cap if this process looked it up in the last 30s, else '' (no query)."""
-    hit = _EFFORT_POLICY_CACHE.get(user_id)
-    return hit[1] if (hit and hit[0] > time.time()) else ""
+_MODEL_EFFORT_TTL = 30
+_MODEL_EFFORT_CACHE: dict = {}          # model_key -> (expires_at, levels, default)
 
 
-def _policy_effort_cap(con, user_id: str) -> str:
+def _model_effort_settings(con, model_key: str) -> tuple:
+    """(allowed levels, default level) an admin set on this model ([] / '' = not set).
+    Cached 30s; a database without migration 052 simply has no per-model settings."""
+    now = time.time()
+    hit = _MODEL_EFFORT_CACHE.get(model_key)
+    if hit and hit[0] > now:
+        return hit[1], hit[2]
+    levels, default = [], ""
+    try:
+        # policy.model_effort_settings checks the columns exist first, so a database without
+        # migration 052 never sees a failing select (which would abort the transaction).
+        got = _policy.model_effort_settings(con, [model_key]).get(model_key) or {}
+        levels = _effort.clean_levels(got.get("allowed") or [])
+        default = _effort.normalize_level(got.get("default") or "")
+    except Exception:
+        levels, default = [], ""
+    if len(_MODEL_EFFORT_CACHE) > 5000:
+        _MODEL_EFFORT_CACHE.clear()
+    _MODEL_EFFORT_CACHE[model_key] = (now + _MODEL_EFFORT_TTL, levels, default)
+    return levels, default
+
+
+def _policy_effort_levels(con, user_id: str) -> list:
+    """The org + person allowed levels ([] = no limit), cached per user for 30s."""
     now = time.time()
     hit = _EFFORT_POLICY_CACHE.get(user_id)
     if hit and hit[0] > now:
         return hit[1]
-    cap = _policy.effort_cap(con, user_id)
+    try:
+        levels = _effort.clean_levels(_policy.effort_levels_for(con, user_id))
+    except Exception:
+        levels = []
     if len(_EFFORT_POLICY_CACHE) > 20000:
         _EFFORT_POLICY_CACHE.clear()
-    _EFFORT_POLICY_CACHE[user_id] = (now + _EFFORT_POLICY_TTL, cap)
-    return cap
+    _EFFORT_POLICY_CACHE[user_id] = (now + _EFFORT_POLICY_TTL, levels)
+    return levels
+
+
+def _effort_scope(spec, model_org, model_levels, model_default, policy_levels) -> tuple:
+    """(allowed, default, reason) for one person on one model.
+    allowed: the model's levels narrowed by the per-model setting (Kryex's free models: Off/Low/
+    Medium unless Kryex staff set otherwise) and by the org/person policy. default: the per-model
+    default, else the model's own default lowered to Medium if it's above (models configured in
+    Kryex Admin run at Medium unless an admin says otherwise) -- always moved inside `allowed`. reason: who narrowed it ("free"/"model"/"org")."""
+    free = _is_free_model(model_org)
+    base = model_levels or (list(_effort.FREE_LEVELS) if free else [])
+    allowed = _effort.allowed_levels(spec, base, policy_levels)
+    # Medium only ever brings a higher default DOWN; it never switches thinking on for a model
+    # that doesn't think by default (Gemini 2.5 Flash, Opus 4.6-4.8 stay as they are).
+    own = spec.get("default") or ""
+    preferred = model_default or ("medium" if own in _effort.RANK and _effort.RANK[own] > _effort.RANK["medium"] else own)
+    default = _effort.default_level(spec, allowed, preferred)
+    reason = ""
+    if allowed != list(spec["levels"]):
+        by_model = _effort.allowed_levels(spec, base)
+        if policy_levels and allowed != by_model:
+            reason = "org"
+        else:
+            reason = "model" if model_levels else "free"
+    return allowed, default, reason
 
 
 def _effort_wire(kind: str, spec, level: str) -> dict:
@@ -524,57 +560,40 @@ def _effort_wire(kind: str, spec, level: str) -> dict:
     return _effort.wire_openai_body(spec, level)
 
 
-def _resolve_effort(model_key, requested, kind, provider, base_url, upstream_model, model_org, org_cap):
-    """{"key", "applied", "fields", "report"} for a call that asked for a level, else None.
-    `fields` is what to merge into the upstream body for this kind ({} = send nothing);
-    `report` goes back to the client as kryex_effort. Never raises."""
+def _resolve_effort(con, user_id, model_key, requested, kind, provider, base_url, upstream_model, model_org):
+    """{"key", "applied", "fields", "report"} -- what to send upstream for this call -- or None
+    to send nothing (exactly the body as it was before effort levels existed).
+    A requested level is moved into what this person may use. With no level requested, the
+    default is sent only when it differs from what the model would do anyway. Never raises."""
     try:
-        report = {"requested": requested, "applied": None, "capped_by": None}
         spec = _effort_spec(kind, provider, base_url, upstream_model)
+        report = {"requested": requested or None, "applied": None, "capped_by": None}
         if not spec:
+            if not requested:
+                return None
             report["capped_by"] = "model"
             return {"key": model_key, "applied": "", "fields": {}, "report": report}
-        free = _free_cap(model_org)
-        cap = _effort.stricter(free, org_cap)
-        applied = _effort.clamp(spec, requested, cap)
-        uncapped = _effort.clamp(spec, requested)
+        model_levels, model_default = _model_effort_settings(con, model_key)
+        allowed, default, reason = _effort_scope(spec, model_org, model_levels, model_default,
+                                                 _policy_effort_levels(con, user_id))
+        if requested:
+            applied = _effort.pick(allowed, requested)
+            if applied != requested:
+                in_model = _effort.pick(list(spec["levels"]), requested)
+                report["capped_by"] = (reason or "model") if applied != in_model else "model"
+        else:
+            applied = default
+            if not applied or applied == spec.get("default"):
+                return None                      # the model's own default is what they get anyway
         if applied and _effort_was_rejected(model_key, applied):
-            applied = ""
-            report["capped_by"] = "model"
-        elif applied != uncapped:
-            report["capped_by"] = "free" if (free and _effort.clamp(spec, requested, free) == applied) else "org"
-        elif applied and _effort.RANK.get(applied) != _effort.RANK.get(requested):
-            report["capped_by"] = "model"            # the model has no such level: nearest one it has
+            if not requested:
+                return None
+            applied, report["capped_by"] = "", "model"
         report["applied"] = applied or None
         return {"key": model_key, "applied": applied, "fields": _effort_wire(kind, spec, applied),
                 "report": report}
     except Exception:
         log.exception("effort: could not resolve %r for %s; sending none", requested, model_key)
-        return None
-
-
-def _default_over_cap(user_id, model_key, kind, provider, base_url, upstream_model, model_org):
-    """For a call that asked for no level: when a cap is in force and the model's own default
-    ranks above it, resolve as if the default had been asked for (so a free model whose
-    default is "high" gets "medium"). Otherwise None, and the upstream body is untouched.
-    The org/user cap is only used when already cached (a free model's cap needs no lookup);
-    the desktop enforces an org cap on a first, uncached call itself. Never raises."""
-    try:
-        free = _free_cap(model_org)
-        org_cap = _cached_policy_effort_cap(user_id)
-        cap = _effort.stricter(free, org_cap)
-        if not cap:
-            return None
-        spec = _effort_spec(kind, provider, base_url, upstream_model)
-        default = _effort.normalize_level((spec or {}).get("default"))
-        if not spec or not default or _effort.RANK[default] <= _effort.RANK[cap]:
-            return None
-        effort = _resolve_effort(model_key, default, kind, provider, base_url, upstream_model, model_org, org_cap)
-        if not effort or not effort["fields"]:
-            return None                            # e.g. that level was refused before: send nothing
-        effort["report"]["requested"] = None
-        return effort
-    except Exception:
         return None
 
 
