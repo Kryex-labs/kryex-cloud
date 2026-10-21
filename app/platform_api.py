@@ -295,24 +295,27 @@ def model_health_export(hours: int | None = None, frm: str | None = Query(None, 
 
 @router.get("/spend", dependencies=[Depends(platform_admin_auth)])
 def spend_overview(hours: int | None = None, frm: str | None = Query(None, alias="from"), to: str | None = None,
-                   org: str = "", user: str = "", model: str = "", provider: str = "", status: str = ""):
-    """Real money, only as providers report it: per request (OpenRouter's own charge on each response)
-    and per day (Anthropic's bill from its cost API). Nothing is estimated (app/usage_report.py)."""
+                   org: str = "", user: str = "", model: str = "", provider: str = "", status: str = "",
+                   payer: str = "kryex"):
+    """Real money, only as providers report it: OpenRouter's own charge on each response, and Anthropic's
+    bill from its cost API split over the calls at the rate Anthropic charged (its bill / its token count).
+    payer: kryex (default) | org (orgs' own keys) | "" (both). Nothing is estimated (app/usage_report.py)."""
     from . import usage_report
     fl = _report_filters(frm, to, hours, org, user, model, provider, status)
     with db() as con:
-        rep = usage_report.spend(con, fl)
+        rep = usage_report.spend(con, fl, payer)
         opts = usage_report.options(con)
     return {"filters": _filters_echo(fl), **rep, "options": opts}
 
 
 @router.get("/spend/export", dependencies=[Depends(platform_admin_auth)])
 def spend_export(hours: int | None = None, frm: str | None = Query(None, alias="from"), to: str | None = None,
-                 org: str = "", user: str = "", model: str = "", provider: str = "", status: str = ""):
+                 org: str = "", user: str = "", model: str = "", provider: str = "", status: str = "",
+                 payer: str = "kryex"):
     from . import usage_report
     fl = _report_filters(frm, to, hours, org, user, model, provider, status)
     with db() as con:
-        body = usage_report.spend_csv(con, fl)
+        body = usage_report.spend_csv(con, fl, payer)
     return Response(body, media_type="text/csv; charset=utf-8", headers={
         "Content-Disposition": f'attachment; filename="kryex-spend-{fl["from"]}-to-{fl["to"]}.csv"'})
 

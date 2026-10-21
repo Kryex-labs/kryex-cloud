@@ -259,7 +259,9 @@ def usage_summary(days: int = 14, user: dict = Depends(license_user)):
                     group by model""", s=since, uid=uid)
         except Exception:
             overhead = []
+        covered = _covered_by_kryex(con, uid, since)
     return {
+        "covered": covered,
         "tier": user.get("tier", "free"),
         "quota_class": int(user.get("quota_class") or 0),
         "tokens_today": today_row[0][0] if today_row else 0,
@@ -274,6 +276,55 @@ def usage_summary(days: int = 14, user: dict = Depends(license_user)):
         "recent": [{"ts": r[0], "model": r[1], "tokens_in": r[2], "tokens_out": r[3],
                     "duration_ms": r[4], "status": r[5]} for r in recent],
     }
+
+
+def _covered_by_kryex(con, uid: str, since) -> dict | None:
+    """What the providers charged for this person's calls on Kryex's own free models -- shown to people on
+    the free plan as "Kryex covered $X for you". Only money a provider reported (OpenRouter per request,
+    Anthropic's bill split per call); calls whose provider reports nothing are counted, never priced.
+    None for anyone in an organization: what their org's models cost is the org's business, not theirs."""
+    try:
+        org = con.run("select org_id::text from kryex.profiles where user_id = cast(:u as uuid)", u=uid)
+        if not org or org[0][0] != _policy.FREE_ORG:
+            return None
+        if not con.run("""select 1 from information_schema.columns where table_schema = 'kryex'
+                           and table_name = 'gateway_usage' and column_name = 'cost_usd'"""):
+            return None
+        on_bill = []
+        if con.run("select to_regclass('kryex.provider_api_keys') is not null")[0][0]:
+            on_bill = [m for (ms,) in con.run("select kryex_models from kryex.provider_api_keys where provider = 'anthropic'")
+                       for m in (ms or [])]
+        def agg(since_ts):
+            by_model, tot, priced, pending, unreported = {}, 0.0, 0, 0, 0
+            for mk, usd, n_priced, n_ok_unpriced in con.run(
+                    """select g.model, sum(g.cost_usd), count(g.cost_usd),
+                              count(*) filter (where g.cost_usd is null and g.status = 'ok')
+                         from kryex.gateway_usage g join kryex.gateway_models gm on gm.key = g.model
+                        where g.user_id = cast(:u as uuid) and g.ts >= :s
+                          and (gm.org_id is null or gm.org_id = cast(:fo as uuid))
+                        group by g.model""", u=uid, s=since_ts, fo=_policy.FREE_ORG):
+                if usd is not None:
+                    by_model[mk] = round(float(usd), 6)
+                    tot += float(usd)
+                priced += int(n_priced)
+                if mk in on_bill:
+                    pending += int(n_ok_unpriced)        # priced at the next hourly pull of Anthropic's bill
+                else:
+                    unreported += int(n_ok_unpriced)     # this provider doesn't report cost
+            return {"usd": round(tot, 6), "priced_calls": priced, "pending_calls": pending,
+                    "unreported_calls": unreported, "by_model": by_model}
+        started = con.run("select min(ts) from kryex.gateway_usage where cost_usd is not null")[0][0]
+        window = agg(since)
+        all_time = agg(datetime(2000, 1, 1, tzinfo=timezone.utc))
+        last_pull = None
+        if con.run("select to_regclass('kryex.provider_cost_sync') is not null")[0][0]:
+            r = con.run("select last_ok from kryex.provider_cost_sync where provider = 'anthropic'")
+            last_pull = r[0][0].isoformat() if r and r[0][0] else None
+        return {**window, "all_time_usd": all_time["usd"], "since": started.isoformat() if started else None,
+                "bill_pulled_at": last_pull}
+    except Exception as e:
+        log.warning("covered-by-kryex skipped: %s", e)
+        return None
 
 
 @router.get("/v1/usage/limits")
@@ -719,24 +770,24 @@ def _upstream_failed(user_id, model_key, t0, breakdown, status, text):
 
 
 def _record(user_id, model_key, tin, tout, t0, status="ok", bd=None, cached=None, cache_write=None,
-            cost=None, cost_source=None):
+            cost=None, cost_source=None, cache_write_1h=None):
     try:
         with db() as con:
             ms = int((time.time()-t0)*1000)
             done = False
-            if cost is not None:
+            if cost is not None or cache_write_1h is not None:
                 try:
                     con.run("""insert into kryex.gateway_usage
                                  (user_id, model, tokens_in, tokens_out, duration_ms, status,
                                   sys_prompt_tokens, sys_tools_tokens, mcp_tools_tokens, tokens_cached, tokens_cache_write,
-                                  cost_usd, cost_source)
-                               values (:u,:m,:i,:o,:ms,:s,:sp,:st,:mt,:tc,:tw,:cu,:cs)""",
+                                  tokens_cache_write_1h, cost_usd, cost_source)
+                               values (:u,:m,:i,:o,:ms,:s,:sp,:st,:mt,:tc,:tw,:w1,:cu,:cs)""",
                             u=user_id, m=model_key, i=tin, o=tout, ms=ms, s=status,
                             sp=(bd or {}).get("sys"), st=(bd or {}).get("tools"), mt=(bd or {}).get("mcp"),
-                            tc=cached, tw=cache_write, cu=cost, cs=cost_source)
+                            tc=cached, tw=cache_write, w1=cache_write_1h, cu=cost, cs=cost_source)
                     done = True
                 except Exception:
-                    pass   # migration 055 not applied yet: record the call without the charge below
+                    pass   # migrations 055/056 not applied yet: record the call in an older shape below
             if not done and cache_write is not None:
                 try:
                     con.run("""insert into kryex.gateway_usage
@@ -1215,6 +1266,18 @@ def _anthropic_cache_write(u: dict) -> int:
     return int(u.get("cache_creation_input_tokens") or 0)
 
 
+def _anthropic_cache_write_1h(u: dict):
+    """Of the cache writes, how many were 1-hour writes (billed at 2x, the rest are 5-minute writes at 1.25x).
+    None when the upstream doesn't break writes down, so the split is never guessed."""
+    cc = (u or {}).get("cache_creation")
+    if not isinstance(cc, dict):
+        return None
+    try:
+        return int(cc.get("ephemeral_1h_input_tokens") or 0)
+    except (TypeError, ValueError):
+        return None
+
+
 def _log_anthropic_cache(model_key: str, total: int, cached: int, wrote: int, out_tokens: int) -> None:
     """One line per Claude call so cache behaviour can be checked from the server log (grep "anthropic-cache:")."""
     try:
@@ -1340,7 +1403,8 @@ def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
         } for b in data.get("content", []) if b.get("type") == "tool_use"]
         tin, tout, cached = _anthropic_usage(data.get("usage"))
         wrote = _anthropic_cache_write(data.get("usage"))
-        _record(user_id, model_key, tin, tout, t0, bd=breakdown, cached=cached, cache_write=wrote)
+        _record(user_id, model_key, tin, tout, t0, bd=breakdown, cached=cached, cache_write=wrote,
+                cache_write_1h=_anthropic_cache_write_1h(data.get("usage")))
         _log_anthropic_cache(model_key, tin, cached, wrote, tout)
         message = {"role": "assistant", "content": text}
         if tool_calls:
@@ -1368,6 +1432,7 @@ def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
 
     def pump():
         tin = tout = cached = wrote = 0
+        wrote_1h = None
         stop_reason = "end_turn"
         # index (Anthropic's content-block index) -> {"tool_call_index": N}.
         # Anthropic emits potentially several content blocks (text and/or
@@ -1426,6 +1491,7 @@ def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
                     _mu = (ev.get("message") or {}).get("usage")
                     tin, _o, cached = _anthropic_usage(_mu)
                     wrote = _anthropic_cache_write(_mu)
+                    wrote_1h = _anthropic_cache_write_1h(_mu)
                 elif et == "message_delta":
                     _du = ev.get("usage") or {}
                     tout = int(_du.get("output_tokens") or tout)
@@ -1434,6 +1500,9 @@ def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
                         if _t2:
                             tin, cached = _t2, _c2
                             wrote = _anthropic_cache_write(_du) or wrote
+                            _w1 = _anthropic_cache_write_1h(_du)
+                            if _w1 is not None and (_w1 or wrote_1h is None):
+                                wrote_1h = _w1
                     sr = (ev.get("delta") or {}).get("stop_reason")
                     if sr:
                         stop_reason = sr
@@ -1446,7 +1515,8 @@ def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
                 yield _effort_event(effort)
             yield b"data: [DONE]\n\n"
         finally:
-            _record(user_id, model_key, tin, tout, t0, bd=breakdown, cached=cached, cache_write=wrote)
+            _record(user_id, model_key, tin, tout, t0, bd=breakdown, cached=cached, cache_write=wrote,
+                    cache_write_1h=wrote_1h)
             _log_anthropic_cache(model_key, tin, cached, wrote, tout)
     return StreamingResponse(pump(), media_type="text/event-stream")
 

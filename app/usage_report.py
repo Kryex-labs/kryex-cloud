@@ -226,93 +226,161 @@ def _money(v) -> float:
     return round(float(v or 0), 6)
 
 
-def spend(con, fl: dict) -> dict:
+# (model key, stored encrypted key) -> sha256 of the plaintext key. Only the hash is kept, never the key;
+# decrypting every model's key on every Spend page load would cost a round trip per model.
+_FP_CACHE: dict = {}
+
+
+def model_payers(con) -> dict:
+    """model key -> {"payer": "kryex" | "org", "org": name}: whose provider account a model's calls are
+    charged to. Kryex's own models (no org, or the free-users org) are Kryex's; so is any other model whose
+    stored key is one of those same keys, or whose key Anthropic lists on Kryex's billed account. Every
+    other model runs on the key its org entered -- that org pays. Keys are compared as hashes, in memory."""
+    import hashlib
+    from . import gateway as _gw, policy as _policy
+    on_bill = set()
+    if _pc.attribution_ready(con):
+        on_bill = {m for (ms,) in con.run("select kryex_models from kryex.provider_api_keys where provider = 'anthropic'")
+                   for m in (ms or [])}
+    rows = con.run("""select gm.key, gm.org_id::text, o.name, gm.api_key, gm.extra_headers
+                        from kryex.gateway_models gm left join kryex.orgs o on o.id = gm.org_id""")
+    fps, own = {}, {}
+    for k, org, name, ak, hd in rows:
+        own[k] = (not org or org == _policy.FREE_ORG, name or "")
+        memo = (k, str(ak or ""))            # the stored (encrypted) value: a re-entered key is a new entry
+        if memo in _FP_CACHE:
+            fps[k] = _FP_CACHE[memo]
+            continue
+        try:
+            plain, _ = _gw._open_model_secrets(con, k, ak, hd)
+            fps[k] = hashlib.sha256(str(plain).encode()).hexdigest() if plain else None
+        except Exception:
+            fps[k] = None
+        if len(_FP_CACHE) > 2000:
+            _FP_CACHE.clear()
+        _FP_CACHE[memo] = fps[k]
+    kryex_fps = {fps[k] for k, (is_kryex, _n) in own.items() if is_kryex and fps.get(k)}
+    out = {}
+    for k, (is_kryex, name) in own.items():
+        kryex = is_kryex or k in on_bill or (fps.get(k) is not None and fps[k] in kryex_fps)
+        out[k] = {"payer": "kryex" if kryex else "org", "org": "" if kryex else name}
+    return out
+
+
+def spend(con, fl: dict, payer: str = "kryex") -> dict:
+    """payer: "kryex" (default) = money charged to Kryex's provider accounts; "org" = calls on keys an org
+    entered itself (that org's money); "" = both."""
+    payer = payer if payer in ("kryex", "org", "") else "kryex"
     where, a = _where(fl)
     have_cost = _has_cost_columns(con)
+    payers = model_payers(con)
+    in_scope = [k for k, v in payers.items() if not payer or v["payer"] == payer]
+    # Calls on models that no longer exist have no known payer: they stay out of a payer-filtered view.
+    pw = " and g.model = any(:pm)" if payer else ""
+    if payer:
+        a = {**a, "pm": in_scope or ["\x00none"]}
     cost_expr = "g.cost_usd" if have_cost else "null::numeric"
+    src_or = f"case when g.cost_source = 'openrouter' then {cost_expr} end"
+    src_an = f"case when g.cost_source like 'anthropic_bill%' then {cost_expr} end"
 
-    # Per provider in this view: calls, tokens, and the money its own responses reported.
-    # Claude through Microsoft Foundry is configured as provider "anthropic" but billed by Azure, so it is
-    # its own route here: Anthropic's bill never contains it.
+    # Each provider route in view: calls, tokens, and the money attributed to its calls.
+    # Claude through Microsoft Foundry is configured as provider "anthropic" but billed by Azure.
     providers = []
     for pv, calls, tin, cached, written, tout, usd, priced in con.run(f"""
             select case when gm.provider = 'anthropic' and gm.base_url not ilike '%api.anthropic.com%'
                         then 'anthropic-foundry' else coalesce(gm.provider, 'unknown') end,
-                   count(*), coalesce(sum(g.tokens_in), 0),
-                   coalesce(sum(g.tokens_cached), 0), coalesce(sum(g.tokens_cache_write), 0),
-                   coalesce(sum(g.tokens_out), 0), sum({cost_expr}), count({cost_expr})
-              {_FROM} where {where} group by 1 order by 2 desc""", **a):
+                   count(*), coalesce(sum(g.tokens_in), 0), coalesce(sum(g.tokens_cached), 0),
+                   coalesce(sum(g.tokens_cache_write), 0), coalesce(sum(g.tokens_out), 0),
+                   sum({cost_expr}), count({cost_expr})
+              {_FROM} where {where}{pw} group by 1 order by 2 desc""", **a):
         providers.append({"provider": pv, "calls": int(calls), "tokens_in": int(tin), "tokens_cached": int(cached),
                           "tokens_cache_write": int(written), "tokens_out": int(tout),
-                          "reported_usd": _money(usd), "reported_calls": int(priced)})
+                          "attributed_usd": _money(usd), "priced_calls": int(priced)})
 
-    # Per request (exact, attributable).
-    by_model = [{"model": r[0], "display_name": r[1] or r[0], "provider": r[2], "calls": int(r[3]),
-                 "priced_calls": int(r[4]), "usd": _money(r[5]), "tokens_in": int(r[6]), "tokens_cached": int(r[7]),
-                 "tokens_out": int(r[8])}
-                for r in con.run(f"""
-            select g.model, max(gm.display_name), coalesce(max(gm.provider), 'unknown'), count(*), count({cost_expr}),
-                   sum({cost_expr}), coalesce(sum(g.tokens_in), 0), coalesce(sum(g.tokens_cached), 0),
-                   coalesce(sum(g.tokens_out), 0)
-              {_FROM} where {where} group by g.model
-            having count({cost_expr}) > 0 order by 6 desc nulls last""", **a)] if have_cost else []
-    by_org = [{"org_id": str(r[0]) if r[0] else "", "name": r[1] or "—", "priced_calls": int(r[2]), "usd": _money(r[3])}
-              for r in con.run(f"""
-            select p.org_id, max(o.name), count({cost_expr}), sum({cost_expr})
-              {_FROM} left join kryex.orgs o on o.id = p.org_id
-             where {where} and {cost_expr} is not null group by p.org_id order by 4 desc limit 50""", **a)] if have_cost else []
-    by_user = [{"user_id": str(r[0]), "email": r[1], "name": r[2] or "", "org": r[3] or "", "priced_calls": int(r[4]),
-                "usd": _money(r[5])}
-               for r in con.run(f"""
-            select g.user_id, max(p.email), max(coalesce(nullif(p.display_name, ''), p.full_name)), max(o.name),
-                   count({cost_expr}), sum({cost_expr})
-              {_FROM} left join kryex.orgs o on o.id = p.org_id
-             where {where} and {cost_expr} is not null group by g.user_id order by 6 desc limit 25""", **a)] if have_cost else []
-    per_day_req = {d: _money(u) for d, u in con.run(f"""
-            select to_char(date_trunc('day', g.ts at time zone 'UTC'), 'YYYY-MM-DD'), sum({cost_expr})
-              {_FROM} where {where} and {cost_expr} is not null group by 1""", **a)} if have_cost else {}
-    per_request_total = round(sum(m["usd"] for m in by_model), 6)
+    def grouped(select_key, group_by, extra_join="", order_limit="order by usd desc nulls last limit 50"):
+        if not have_cost:
+            return []
+        return con.run(f"""
+            select {select_key}, count({cost_expr}), count(*), sum({cost_expr}) as usd, sum({src_or}), sum({src_an}),
+                   coalesce(sum(g.tokens_in), 0), coalesce(sum(g.tokens_cached), 0), coalesce(sum(g.tokens_out), 0)
+              {_FROM} {extra_join} where {where}{pw} group by {group_by}
+            having count({cost_expr}) > 0 {order_limit}""", **a)
 
-    # Per day, from the provider's bill. Exact per day and model, but no org or person in it.
-    bills = {"lines": [], "by_day": {}, "total": 0.0, "excluded_reason": ""}
-    billed_models = []
-    if fl["org"] or fl["user"]:
-        bills["excluded_reason"] = "person_or_org_filter"
-    elif fl["status"] == "failed":
-        bills["excluded_reason"] = "failed_filter"
+    def money_cols(r):
+        priced, calls, usd, u_or, u_an, tin, cached, tout = r[-8:]
+        return {"priced_calls": int(priced), "calls": int(calls), "usd": _money(usd),
+                "by_source": {"openrouter": _money(u_or), "anthropic_bill": _money(u_an)},
+                "tokens_in": int(tin), "tokens_cached": int(cached), "tokens_out": int(tout)}
+
+    by_model = [{"model": r[0], "provider": r[1], **payers.get(r[0], {"payer": "unknown", "org": ""}), **money_cols(r)}
+                for r in grouped("g.model, coalesce(max(gm.provider), 'unknown')", "g.model")]
+    by_org = [{"org_id": str(r[0]) if r[0] else "", "name": r[1] or "—", **money_cols(r)}
+              for r in grouped("p.org_id, max(o.name)", "p.org_id", "left join kryex.orgs o on o.id = p.org_id")]
+    by_user = [{"user_id": str(r[0]), "email": r[1], "name": r[2] or "", "org": r[3] or "", **money_cols(r)}
+               for r in grouped("g.user_id, max(p.email), max(coalesce(nullif(p.display_name, ''), p.full_name)), max(o.name)",
+                                "g.user_id", "left join kryex.orgs o on o.id = p.org_id",
+                                "order by usd desc nulls last limit 100")]
+    per_day = {}
+    if have_cost:
+        for d, u_or, u_an in con.run(f"""
+                select to_char(date_trunc('day', g.ts at time zone 'UTC'), 'YYYY-MM-DD'), sum({src_or}), sum({src_an})
+                  {_FROM} where {where}{pw} and {cost_expr} is not null group by 1""", **a):
+            per_day[d] = (_money(u_or), _money(u_an))
+    attributed_total = round(sum(m["usd"] for m in by_model), 6)
+    attributed_or = round(sum(m["by_source"]["openrouter"] for m in by_model), 6)
+    attributed_an = round(sum(m["by_source"]["anthropic_bill"] for m in by_model), 6)
+
+    # Anthropic's whole bill (Kryex's account). Exact per day and model; it includes usage on the same
+    # account that didn't come through Kryex Server, which the reconciliation shows separately.
+    bill = {"total": 0.0, "by_model": [], "by_day": {}, "shown": True, "reason": ""}
+    narrowed = bool(fl["org"] or fl["user"] or fl["status"] == "failed")
+    if payer == "org":
+        bill.update(shown=False, reason="not_kryex")
+    elif narrowed:
+        bill.update(shown=False, reason="narrowed")
     elif _pc.tables_ready(con):
-        upstream_of = {}   # upstream model -> [kryex keys] for direct-Anthropic models
+        upstream_of = {}
         for k, um in con.run("""select key, upstream_model from kryex.gateway_models
                                  where provider = 'anthropic' and base_url ilike '%api.anthropic.com%'"""):
             upstream_of.setdefault(um, []).append(k)
-        want_models = None
+        want = None
         if fl["model"]:
-            want_models = [um for um, keys in upstream_of.items() if fl["model"] in keys]
+            want = [um for um, keys in upstream_of.items() if fl["model"] in keys]
         if fl["provider"] and fl["provider"] not in DAILY_BILL:
-            want_models = []
-        if want_models is None or want_models:
-            mw = " and model = any(:wm)" if want_models is not None else ""
+            want = []
+        if want is None or want:
+            mw = " and model = any(:wm)" if want is not None else ""
             args = {"a": date.fromisoformat(fl["from"]), "b": date.fromisoformat(fl["to"])}
-            if want_models is not None:
-                args["wm"] = want_models
+            if want is not None:
+                args["wm"] = want
             per_model = {}
             for prov, d, model, ctype, ttype, usd in con.run(f"""
                     select provider, day, model, cost_type, token_type, sum(amount_usd)
                       from kryex.provider_costs where day >= :a and day <= :b{mw}
                      group by 1, 2, 3, 4, 5""", **args):
                 ds = d.isoformat()
-                bills["by_day"][ds] = round(bills["by_day"].get(ds, 0.0) + float(usd), 6)
-                key = (prov, model or "")
-                pm = per_model.setdefault(key, {"provider": prov, "model": model or "", "usd": 0.0, "parts": {},
-                                                "used_by": upstream_of.get(model or "", [])})
+                bill["by_day"][ds] = round(bill["by_day"].get(ds, 0.0) + float(usd), 6)
+                pm = per_model.setdefault((prov, model or ""), {"provider": prov, "model": model or "", "usd": 0.0,
+                                                               "parts": {}, "used_by": upstream_of.get(model or "", [])})
                 pm["usd"] += float(usd)
                 part = ttype or ctype or "other"
                 pm["parts"][part] = round(pm["parts"].get(part, 0.0) + float(usd), 6)
-            billed_models = sorted(({**v, "usd": round(v["usd"], 6)} for v in per_model.values()),
-                                   key=lambda v: -v["usd"])
-            bills["total"] = round(sum(v["usd"] for v in billed_models), 6)
+            bill["by_model"] = sorted(({**v, "usd": round(v["usd"], 6)} for v in per_model.values()), key=lambda v: -v["usd"])
+            bill["total"] = round(sum(v["usd"] for v in bill["by_model"]), 6)
+        else:
+            bill.update(shown=False, reason="filtered_out")
 
-    # Each provider in view, and where (if anywhere) its real money comes from.
+    recon = {}
+    if payer != "org" and not narrowed and not fl["model"] and not fl["provider"]:
+        recon = _pc.reconcile(con, date.fromisoformat(fl["from"]), date.fromisoformat(fl["to"]))
+
+    # Known total: calls priced per request + the whole Anthropic bill (not its per-call split, which is
+    # part of it). Narrowed to an org or a person, only what is attributable to them counts.
+    if bill["shown"]:
+        total_known = round(attributed_or + bill["total"], 6)
+    else:
+        total_known = attributed_total
+
     sync = {s["provider"]: s for s in _pc.status(con)}
     coverage = []
     for p in providers:
@@ -320,48 +388,57 @@ def spend(con, fl: dict) -> dict:
         if pv in PER_REQUEST:
             src = "per_request"
         elif pv in DAILY_BILL:
-            # Only direct api.anthropic.com keys are on Anthropic's bill; Claude through Azure is not.
             src = "daily_bill" if sync.get(pv, {}).get("configured") else "daily_bill_not_connected"
         else:
             src = "none"
         coverage.append({**p, "source": src})
-    # Anthropic models routed through Microsoft Foundry are billed by Azure, not on Anthropic's report.
-    azure_claude = {k for (k,) in con.run("""select key from kryex.gateway_models
-                                              where provider = 'anthropic' and base_url not ilike '%api.anthropic.com%'""")}
 
     days = []
     day, last = date.fromisoformat(fl["from"]), date.fromisoformat(fl["to"])
     while day <= last:
         k = day.isoformat()
-        days.append({"date": k, "per_request": per_day_req.get(k, 0.0), "billed": bills["by_day"].get(k, 0.0)})
+        u_or, u_an = per_day.get(k, (0.0, 0.0))
+        # The chart stacks per-request charges with the Anthropic bill when the whole bill is shown, and with
+        # the Anthropic calls' share of it when the view is narrowed to an org or a person.
+        days.append({"date": k, "per_request": u_or,
+                     "billed": bill["by_day"].get(k, 0.0) if bill["shown"] else u_an})
         day += timedelta(days=1)
 
     return {
-        "total_known": round(per_request_total + bills["total"], 6),
-        "per_request": {"total": per_request_total, "by_model": by_model, "by_org": by_org, "by_user": by_user},
-        "billed": {"total": bills["total"], "by_model": billed_models, "excluded_reason": bills["excluded_reason"]},
+        "payer": payer,
+        "total_known": total_known,
+        "attributed": {"total": attributed_total, "openrouter": attributed_or, "anthropic_bill": attributed_an,
+                       "by_model": by_model, "by_org": by_org, "by_user": by_user},
+        "billed": bill,
+        "reconcile": recon,
         "series": days,
         "coverage": coverage,
-        "azure_claude_models": sorted(azure_claude),
         "billing_sources": list(sync.values()),
         "cost_columns": have_cost,
     }
 
 
-def spend_csv(con, fl: dict) -> str:
-    d = spend(con, fl)
+def spend_csv(con, fl: dict, payer: str = "kryex") -> str:
+    d = spend(con, fl, payer)
     buf = io.StringIO()
     w = csv.writer(buf)
-    w.writerow(["source", "provider", "model", "org", "person", "person_name", "calls_with_reported_cost", "usd"])
-    for m in d["per_request"]["by_model"]:
-        w.writerow(["per_request", m["provider"], _safe(m["model"]), "", "", "", m["priced_calls"], f'{m["usd"]:.6f}'])
-    for o in d["per_request"]["by_org"]:
-        w.writerow(["per_request_by_org", "", "", _safe(o["name"]), "", "", o["priced_calls"], f'{o["usd"]:.6f}'])
-    for u in d["per_request"]["by_user"]:
-        w.writerow(["per_request_by_person", "", "", _safe(u["org"]), _safe(u["email"]), _safe(u["name"]), u["priced_calls"], f'{u["usd"]:.6f}'])
+    w.writerow(["row", "provider", "model", "paid_by", "org", "person", "person_name", "calls", "priced_calls",
+                "usd", "usd_openrouter_per_request", "usd_anthropic_bill_split"])
+    at = d["attributed"]
+    for m in at["by_model"]:
+        w.writerow(["model", m["provider"], _safe(m["model"]), m["payer"], _safe(m["org"]), "", "", m["calls"],
+                    m["priced_calls"], f'{m["usd"]:.6f}', f'{m["by_source"]["openrouter"]:.6f}', f'{m["by_source"]["anthropic_bill"]:.6f}'])
+    for o in at["by_org"]:
+        w.writerow(["org", "", "", "", _safe(o["name"]), "", "", o["calls"], o["priced_calls"], f'{o["usd"]:.6f}',
+                    f'{o["by_source"]["openrouter"]:.6f}', f'{o["by_source"]["anthropic_bill"]:.6f}'])
+    for u in at["by_user"]:
+        w.writerow(["person", "", "", "", _safe(u["org"]), _safe(u["email"]), _safe(u["name"]), u["calls"], u["priced_calls"],
+                    f'{u["usd"]:.6f}', f'{u["by_source"]["openrouter"]:.6f}', f'{u["by_source"]["anthropic_bill"]:.6f}'])
     for b in d["billed"]["by_model"]:
-        w.writerow(["provider_bill", b["provider"], _safe(b["model"]), "", "", "", "", f'{b["usd"]:.6f}'])
-    for s in d["series"]:
-        if s["per_request"] or s["billed"]:
-            w.writerow([f'day:{s["date"]}', "", "", "", "", "", "", f'{s["per_request"] + s["billed"]:.6f}'])
+        w.writerow(["anthropic_bill", b["provider"], _safe(b["model"]), "kryex", "", "", "", "", "", f'{b["usd"]:.6f}', "", ""])
+    r = d.get("reconcile") or {}
+    if r.get("bill") is not None and "kryex_keys" in r:
+        for label, k in (("bill_total", "bill"), ("bill_kryex_server_keys", "kryex_keys"), ("bill_split_over_calls", "attributed"),
+                         ("bill_other_usage_on_account", "other_usage"), ("bill_unexplained_on_kryex_keys", "unexplained")):
+            w.writerow([label, "anthropic", "", "kryex", "", "", "", "", "", f'{r[k]:.6f}', "", ""])
     return buf.getvalue()
