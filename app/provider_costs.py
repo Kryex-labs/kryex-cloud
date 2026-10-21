@@ -90,7 +90,10 @@ def _fetch_anthropic(start: date, end_excl: date, session=None) -> list:
     http = session or requests
     headers = {"x-api-key": anthropic_key(), "anthropic-version": "2023-06-01",
                "User-Agent": "KryexServer/1.0 (https://kryexlabs.com)"}
-    params = [("starting_at", f"{start.isoformat()}T00:00:00Z"), ("ending_at", f"{end_excl.isoformat()}T00:00:00Z"),
+    # Buckets are returned only if they END before ending_at, so ask one day past the window: today's
+    # still-running bucket ends at tomorrow 00:00. Buckets outside the window are dropped below.
+    params = [("starting_at", f"{start.isoformat()}T00:00:00Z"),
+              ("ending_at", f"{(end_excl + timedelta(days=1)).isoformat()}T00:00:00Z"),
               ("group_by[]", "workspace_id"), ("group_by[]", "description"), ("bucket_width", "1d"), ("limit", "31")]
     out, page, pages = [], None, 0
     while True:
@@ -106,6 +109,8 @@ def _fetch_anthropic(start: date, end_excl: date, session=None) -> list:
         body = r.json()
         for bucket in body.get("data") or []:
             day = datetime.fromisoformat(str(bucket["starting_at"]).replace("Z", "+00:00")).astimezone(timezone.utc).date()
+            if not (start <= day < end_excl):
+                continue
             for line in bucket.get("results") or []:
                 out.append((day, line))
         pages += 1
@@ -159,7 +164,8 @@ def _api_error(what: str, r) -> RuntimeError:
 def _fetch_usage(start: date, end_excl: date, session=None) -> list:
     """Tokens per (day, model, context tier, API key) in [start, end_excl), as Anthropic counted them."""
     http = session or requests
-    params = [("starting_at", f"{start.isoformat()}T00:00:00Z"), ("ending_at", f"{end_excl.isoformat()}T00:00:00Z"),
+    params = [("starting_at", f"{start.isoformat()}T00:00:00Z"),
+              ("ending_at", f"{(end_excl + timedelta(days=1)).isoformat()}T00:00:00Z"),     # see _fetch_anthropic
               ("group_by[]", "model"), ("group_by[]", "context_window"), ("group_by[]", "api_key_id"),
               ("bucket_width", "1d"), ("limit", "31")]
     wanted = _workspace_filter()
@@ -173,6 +179,8 @@ def _fetch_usage(start: date, end_excl: date, session=None) -> list:
         body = r.json()
         for bucket in body.get("data") or []:
             day = datetime.fromisoformat(str(bucket["starting_at"]).replace("Z", "+00:00")).astimezone(timezone.utc).date()
+            if not (start <= day < end_excl):
+                continue
             for x in bucket.get("results") or []:
                 cc = x.get("cache_creation") or {}
                 out.append({"day": day, "model": x.get("model") or "", "band": x.get("context_window") or "0-200k",
