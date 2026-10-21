@@ -961,6 +961,10 @@ _crypto_vault.start()
 from . import audit_seal as _audit_seal  # noqa: E402
 _audit_seal.start()
 
+# What the providers billed (Anthropic's cost report), hourly; see app/provider_costs.py.
+from . import provider_costs as _provider_costs  # noqa: E402
+_provider_costs.start()
+
 
 @app.exception_handler(_crypto_vault.VaultError)
 async def _vault_error(request, exc):

@@ -226,6 +226,7 @@ The server only gets CPU while it's answering a request, so nothing is left runn
 | Connector health checks | Scheduler `kryex-connector-health` → `/internal/jobs/connector-health` | every 30 min (each connector every 6 h) |
 | Encrypt leftover plaintext secrets / re-wrap after key rotation | Scheduler `kryex-seal-existing` → `/internal/jobs/seal-existing` | hourly at :17 |
 | Seal new audit events into each org's tamper-evident chain + signed checkpoints | Scheduler `kryex-audit-seal` → `/internal/jobs/audit-seal` (also on every read of the audit log) | every minute |
+| Pull what Anthropic actually billed (cost report → `kryex.provider_costs`, shown on the staff Spend page). Does nothing until the `ANTHROPIC_ADMIN_KEY` secret (an `sk-ant-admin01-…` Admin API key) is set | Scheduler `kryex-provider-costs` → `/internal/jobs/provider-costs` (also "Pull bills now" on the Spend page) | hourly at :23 |
 
 `/internal/*` accepts only a Google-signed token for `kryex-invoker` with the run.app URL as audience — anything else gets 401/403. Each job takes a database lock, so two copies can never run at once.
 

@@ -12,7 +12,8 @@ session; platform access is a strictly smaller, separate set of people.
 import os
 
 import requests
-from fastapi import APIRouter, Depends, Header, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
+from fastapi.responses import Response
 from pydantic import BaseModel
 
 from .admin_api import _find_or_invite_supabase_user, _send_invite_email
@@ -232,14 +233,101 @@ def remove_block(block_id: int, admin: dict = Depends(platform_admin_auth)):
     return {"ok": True}
 
 
+def _report_filters(frm, to, hours, org, user, model, provider, status):
+    from . import usage_report
+    if org and not _is_uuid(org):
+        raise HTTPException(400, "org must be an organization id")
+    return usage_report.parse_filters(frm, to, hours, org, user, model, provider, status)
+
+
+def _is_uuid(v: str) -> bool:
+    import uuid as _u
+    try:
+        _u.UUID(str(v))
+        return True
+    except ValueError:
+        return False
+
+
+def _filters_echo(fl: dict) -> dict:
+    return {k: fl[k] for k in ("from", "to", "hours", "clamped", "org", "user", "model", "provider", "status")}
+
+
 @router.get("/model-health", dependencies=[Depends(platform_admin_auth)])
-def model_health_overview(hours: int = 24):
-    """Every model's calls, failures and prompt-cache hit rate over the window,
-    plus open and recently resolved model incidents (app/model_health.py)."""
-    from . import model_health
-    hours = max(1, min(int(hours or 24), 24 * 30))
+def model_health_overview(hours: int | None = None, frm: str | None = Query(None, alias="from"), to: str | None = None,
+                          org: str = "", user: str = "", model: str = "", provider: str = "", status: str = ""):
+    """Every model's calls, failures, response time and prompt-cache reads/writes under the filters,
+    a per-day trend, the filter options, plus open and recently resolved model incidents
+    (app/usage_report.py, app/model_health.py). Without from/to/hours: the last 7 UTC days."""
+    from . import model_health, usage_report
+    fl = _report_filters(frm, to, hours, org, user, model, provider, status)
     with db() as con:
-        return model_health.overview(con, hours)
+        inc = model_health.overview(con, 1)
+        rep = usage_report.model_health(con, fl)
+        opts = usage_report.options(con)
+    if fl["model"]:
+        inc["open"] = [i for i in inc["open"] if i["model"] == fl["model"]]
+        inc["recent"] = [i for i in inc["recent"] if i["model"] == fl["model"]]
+    return {"filters": _filters_echo(fl), "models": rep["models"], "series": rep["series"],
+            "open": inc["open"], "recent": inc["recent"], "options": opts}
+
+
+@router.get("/model-health/breakdown", dependencies=[Depends(platform_admin_auth)])
+def model_health_breakdown(model: str, hours: int | None = None, frm: str | None = Query(None, alias="from"),
+                           to: str | None = None, org: str = "", user: str = "", provider: str = "", status: str = ""):
+    """One model, under the same filters: the orgs and people behind its calls and failures."""
+    from . import usage_report
+    fl = _report_filters(frm, to, hours, org, user, model, provider, status)
+    with db() as con:
+        return usage_report.model_breakdown(con, fl, model)
+
+
+@router.get("/model-health/export", dependencies=[Depends(platform_admin_auth)])
+def model_health_export(hours: int | None = None, frm: str | None = Query(None, alias="from"), to: str | None = None,
+                        org: str = "", user: str = "", model: str = "", provider: str = "", status: str = ""):
+    from . import usage_report
+    fl = _report_filters(frm, to, hours, org, user, model, provider, status)
+    with db() as con:
+        body = usage_report.model_health_csv(con, fl)
+    return Response(body, media_type="text/csv; charset=utf-8", headers={
+        "Content-Disposition": f'attachment; filename="kryex-model-health-{fl["from"]}-to-{fl["to"]}.csv"'})
+
+
+@router.get("/spend", dependencies=[Depends(platform_admin_auth)])
+def spend_overview(hours: int | None = None, frm: str | None = Query(None, alias="from"), to: str | None = None,
+                   org: str = "", user: str = "", model: str = "", provider: str = "", status: str = ""):
+    """Real money, only as providers report it: per request (OpenRouter's own charge on each response)
+    and per day (Anthropic's bill from its cost API). Nothing is estimated (app/usage_report.py)."""
+    from . import usage_report
+    fl = _report_filters(frm, to, hours, org, user, model, provider, status)
+    with db() as con:
+        rep = usage_report.spend(con, fl)
+        opts = usage_report.options(con)
+    return {"filters": _filters_echo(fl), **rep, "options": opts}
+
+
+@router.get("/spend/export", dependencies=[Depends(platform_admin_auth)])
+def spend_export(hours: int | None = None, frm: str | None = Query(None, alias="from"), to: str | None = None,
+                 org: str = "", user: str = "", model: str = "", provider: str = "", status: str = ""):
+    from . import usage_report
+    fl = _report_filters(frm, to, hours, org, user, model, provider, status)
+    with db() as con:
+        body = usage_report.spend_csv(con, fl)
+    return Response(body, media_type="text/csv; charset=utf-8", headers={
+        "Content-Disposition": f'attachment; filename="kryex-spend-{fl["from"]}-to-{fl["to"]}.csv"'})
+
+
+@router.post("/spend/sync")
+def spend_sync(admin: dict = Depends(platform_admin_auth)):
+    """Pull the providers' bills now (Anthropic's cost report) instead of waiting for the hourly job."""
+    from . import provider_costs
+    if not provider_costs.anthropic_configured():
+        raise HTTPException(409, "No billing API is connected. Add an Anthropic Admin API key as ANTHROPIC_ADMIN_KEY.")
+    with db() as con:
+        res = provider_costs.sync_anthropic(con)
+    if res.get("error"):
+        raise HTTPException(502, res["error"])
+    return {"ok": True, "result": res}
 
 
 @router.post("/model-health/{incident_id}/resolve")

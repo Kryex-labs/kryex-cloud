@@ -670,6 +670,47 @@ def _cached_tokens(u):
         return None
 
 
+def _is_openrouter(base_url) -> bool:
+    return "openrouter.ai" in str(base_url or "").lower()
+
+
+def _reported_cost(u, base_url):
+    """(USD, source) when the upstream itself says what this call was charged, else (None, None).
+
+    Only OpenRouter does: usage.cost on every response (credits, 1 credit = 1 USD), already net of
+    prompt-cache discounts. Nothing is ever estimated from token counts -- no figure is better than
+    a wrong one when it is real money."""
+    if not _is_openrouter(base_url):
+        return None, None
+    try:
+        v = (u or {}).get("cost")
+        if v is None or isinstance(v, bool):
+            return None, None
+        v = float(v)
+        if v != v or v < 0 or v > 10_000:          # NaN, negative or absurd: not a charge we trust
+            return None, None
+        return v, "openrouter"
+    except (TypeError, ValueError):
+        return None, None
+
+
+def _openrouter_cache_write(u):
+    """Tokens OpenRouter says were WRITTEN to the prompt cache (only for models that bill writes)."""
+    try:
+        v = ((u or {}).get("prompt_tokens_details") or {}).get("cache_write_tokens")
+        return int(v) if v is not None else None
+    except Exception:
+        return None
+
+
+_PRIVATE_USAGE_KEYS = ("cost", "cost_details", "is_byok")
+
+
+def _client_usage(u: dict) -> dict:
+    """The usage object minus what Kryex was charged: that is Kryex's bill, not the person's."""
+    return {k: v for k, v in (u or {}).items() if k not in _PRIVATE_USAGE_KEYS}
+
+
 def _upstream_failed(user_id, model_key, t0, breakdown, status, text):
     """Book a failed upstream call and let the model-call doctor classify it
     (incidents + staff alerts for Kryex-managed models; app/model_health.py)."""
@@ -677,12 +718,26 @@ def _upstream_failed(user_id, model_key, t0, breakdown, status, text):
     _model_health.note_failure(db, model_key, user_id, status, text)
 
 
-def _record(user_id, model_key, tin, tout, t0, status="ok", bd=None, cached=None, cache_write=None):
+def _record(user_id, model_key, tin, tout, t0, status="ok", bd=None, cached=None, cache_write=None,
+            cost=None, cost_source=None):
     try:
         with db() as con:
             ms = int((time.time()-t0)*1000)
             done = False
-            if cache_write is not None:
+            if cost is not None:
+                try:
+                    con.run("""insert into kryex.gateway_usage
+                                 (user_id, model, tokens_in, tokens_out, duration_ms, status,
+                                  sys_prompt_tokens, sys_tools_tokens, mcp_tools_tokens, tokens_cached, tokens_cache_write,
+                                  cost_usd, cost_source)
+                               values (:u,:m,:i,:o,:ms,:s,:sp,:st,:mt,:tc,:tw,:cu,:cs)""",
+                            u=user_id, m=model_key, i=tin, o=tout, ms=ms, s=status,
+                            sp=(bd or {}).get("sys"), st=(bd or {}).get("tools"), mt=(bd or {}).get("mcp"),
+                            tc=cached, tw=cache_write, cu=cost, cs=cost_source)
+                    done = True
+                except Exception:
+                    pass   # migration 055 not applied yet: record the call without the charge below
+            if not done and cache_write is not None:
                 try:
                     con.run("""insert into kryex.gateway_usage
                                  (user_id, model, tokens_in, tokens_out, duration_ms, status,
@@ -843,9 +898,13 @@ def _proxy_openai(body, base_url, upstream_model, api_key, user_id, model_key, t
     if not stream:
         data = r.json()
         u = data.get("usage") or {}
+        cost, cost_src = _reported_cost(u, base_url)
         _record(user_id, model_key,
                 int(u.get("prompt_tokens") or _est(body.get("messages"))),
-                int(u.get("completion_tokens") or 0), t0, bd=breakdown, cached=_cached_tokens(u))
+                int(u.get("completion_tokens") or 0), t0, bd=breakdown, cached=_cached_tokens(u),
+                cache_write=_openrouter_cache_write(u), cost=cost, cost_source=cost_src)
+        if isinstance(data.get("usage"), dict):
+            data["usage"] = _client_usage(data["usage"])
         data["model"] = model_key         # clients see the Kryex id, not upstream
         if quota_info:
             data["kryex_quota"] = quota_info
@@ -856,6 +915,8 @@ def _proxy_openai(body, base_url, upstream_model, api_key, user_id, model_key, t
     def pump():
         tin = tout = 0
         cached = None
+        cache_write = None
+        cost = cost_src = None
         done_seen = False
         try:
             for line in r.iter_lines(decode_unicode=False):
@@ -872,6 +933,15 @@ def _proxy_openai(body, base_url, upstream_model, api_key, user_id, model_key, t
                         _c = _cached_tokens(u)
                         if _c is not None:
                             cached = _c
+                        _w = _openrouter_cache_write(u)
+                        if _w is not None:
+                            cache_write = _w
+                        _cu, _cs = _reported_cost(u, base_url)
+                        if _cu is not None:
+                            cost, cost_src = _cu, _cs
+                        if isinstance(ev.get("usage"), dict) and any(k in ev["usage"] for k in _PRIVATE_USAGE_KEYS):
+                            ev["usage"] = _client_usage(ev["usage"])
+                            line = b"data: " + json.dumps(ev).encode()
                     except Exception:
                         pass
                 # Inject the pre-call quota snapshot right before [DONE] so
@@ -899,7 +969,8 @@ def _proxy_openai(body, base_url, upstream_model, api_key, user_id, model_key, t
         finally:
             if tin == 0:
                 tin = _est(body.get("messages"))
-            _record(user_id, model_key, tin, tout, t0, bd=breakdown, cached=cached)
+            _record(user_id, model_key, tin, tout, t0, bd=breakdown, cached=cached,
+                    cache_write=cache_write, cost=cost, cost_source=cost_src)
     return StreamingResponse(pump(), media_type="text/event-stream")
 
 
