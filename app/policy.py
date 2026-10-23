@@ -1082,8 +1082,33 @@ def build_manifest(con, user_id: str) -> dict:
             # resolve org + individual policy into the ONE answer that applies
             # to this person. The client never has to combine tiers itself.
             "org_policy": effective_code_policy(con, org_id, user_id),
+            # Own-key usage reporting + the org's web search key (migration 057).
+            **own_key_and_search_flags(con, org_id),
             # Org instructions + the org skills that apply to this person (migration 050).
             **_org_agent_context(con, org_id, user_id)}
+
+
+def own_key_and_search_flags(con, org_id: str) -> dict:
+    """What the desktop needs to know about two org settings, in ONE round trip:
+      own_key_usage_reporting -- send metadata of calls made with people's own model keys to
+                                 POST /v1/usage/own-key (absent setting = on; never for FREE_ORG)
+      org_search              -- {"available", "provider"}: search through POST /v1/search with the
+                                 org's key (the key itself never leaves the server)
+    Never raises: a read failure reports both as off."""
+    off = {"own_key_usage_reporting": False, "org_search": {"available": False, "provider": None}}
+    if str(org_id) == FREE_ORG:
+        return off
+    try:
+        r = con.run("""select (select settings->'kryex_code'->>'own_key_usage_reporting'
+                                 from kryex.orgs where id = cast(:o as uuid)),
+                              (select provider from kryex.org_search_settings
+                                where org_id = cast(:o as uuid) and enabled and api_key <> '')""", o=org_id)
+    except Exception:
+        return off
+    setting, provider = (r[0] if r else (None, None))
+    reporting = setting is None or str(setting).strip().lower() not in ("false", "0", "off", "no")
+    return {"own_key_usage_reporting": reporting,
+            "org_search": {"available": bool(provider), "provider": provider or None}}
 
 
 def _org_agent_context(con, org_id: str, user_id: str) -> dict:

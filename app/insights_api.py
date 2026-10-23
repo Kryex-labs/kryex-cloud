@@ -25,6 +25,15 @@ model, per day and per person x model) that returns a single JSON document --
 one database round trip regardless of how many members or models there are.
 The usage scan is driven by gateway_usage_user_ts_idx (user_id, ts) for an org,
 and gateway_usage_model_ts_idx (model, ts) when a model is picked.
+
+Source (migration 057): calls people made with their OWN model key are reported by
+the desktop (metadata only, app/own_key_usage.py) into kryex.own_key_usage. The
+`source` filter picks all | kryex | own; own-key rows join the same usage scan as
+a UNION ALL (driven by own_key_usage_user_ts_idx), so they count toward active
+people, calls, tokens and every table, under the model key "own:<model>". The
+only money shown is what a provider itself reported for an own-key call
+(cost_usd) -- never an estimate. With source=kryex the own-key table is not
+touched at all, so that view costs exactly what it did before.
 """
 import csv
 import io
@@ -48,6 +57,9 @@ DEFAULT_DAYS = 30
 MAX_LIMIT = 500
 SORTS = ("tokens", "calls", "last_active", "active_days", "email")
 ACTIVITY = ("all", "active", "inactive")
+SOURCES = ("all", "kryex", "own")
+SOURCE_LABELS = {"all": "All", "kryex": "Kryex models", "own": "Own keys"}
+OWN_PREFIX = "own:"
 TOP_N = 5
 NEVER_ACTIVE_N = 50
 MATRIX_USERS = 10
@@ -148,7 +160,7 @@ def _like(s: str) -> str:
 
 # ── The one query ────────────────────────────────────────────────────────────
 def _query(con, oid: str, d_start: date, d_end: date, model: str, user: str, group: str,
-           staff: bool) -> dict:
+           staff: bool, source: str = "all") -> dict:
     span = (d_end - d_start).days + 1
     s, e = _ts(d_start), _ts(d_end + timedelta(days=1))
     ps = _ts(d_start - timedelta(days=span))
@@ -172,10 +184,34 @@ def _query(con, oid: str, d_start: date, d_end: date, model: str, user: str, gro
                   " where gm.user_id = p.user_id and gm.group_id = cast(:grp as uuid)"
                   " and gr.org_id = cast(:org as uuid))")
         args["grp"] = group
+    own_model = model.startswith(OWN_PREFIX)
+    use_kryex = source in ("all", "kryex") and not own_model
+    use_own = source in ("all", "own") and not (model and not own_model)
     mfilter = ""
-    if model:
+    if model and not own_model:
         mfilter = " and g.model = :model"
         args["model"] = model
+    if not use_kryex:
+        mfilter += " and false"            # keeps the row shape when only own-key rows are wanted (or none)
+    ev_sql = f"""
+        select g.user_id, g.ts, g.model, g.tokens_in, g.tokens_out, g.status, 'kryex'::text as src,
+               null::numeric as cost
+          from kryex.gateway_usage g
+         where g.user_id in (select user_id from mem) and g.ts >= :ps and g.ts < :e{mfilter}"""
+    if use_own:
+        ofilter = ""
+        if own_model:
+            ofilter = " and o.model = :omodel"
+            args["omodel"] = model[len(OWN_PREFIX):]
+        ev_sql += f"""
+        union all
+        select o.user_id, o.ts, '{OWN_PREFIX}' || o.model, o.tokens_in, o.tokens_out, o.status, 'own'::text,
+               o.cost_usd
+          from kryex.own_key_usage o
+         where o.user_id in (select user_id from mem) and o.ts >= :ps and o.ts < :e{ofilter}"""
+    last_call = ("(select max(g.ts) from kryex.gateway_usage g where g.user_id = m.user_id)" if source == "kryex" else
+                 """greatest((select max(g.ts) from kryex.gateway_usage g where g.user_id = m.user_id),
+                                       (select max(o.ts) from kryex.own_key_usage o where o.user_id = m.user_id))""")
     with_tools = not model
 
     tools_cte = """,
@@ -207,16 +243,14 @@ def _query(con, oid: str, d_start: date, d_end: date, model: str, user: str, gro
                coalesce(nullif(p.display_name, ''), p.full_name, '') as name
           from kryex.profiles p
          where {scope} and p.created_at < :e{extra}),
-    ev as (
-        select g.user_id, g.ts, g.model, g.tokens_in, g.tokens_out, g.status
-          from kryex.gateway_usage g
-         where g.user_id in (select user_id from mem) and g.ts >= :ps and g.ts < :e{mfilter}),
+    ev as ({ev_sql}),
     cur as (select * from ev where ts >= :s),
     pu as (
         select user_id, count(*) as calls, sum(tokens_in) as tin, sum(tokens_out) as tout,
                count(*) filter (where status <> 'ok') as errors,
                count(distinct (ts at time zone 'utc')::date) as active_days,
-               count(distinct model) as models_used, min(ts) as first_call
+               count(distinct model) as models_used, min(ts) as first_call,
+               count(*) filter (where src = 'own') as own_calls, sum(cost) as cost, count(cost) as cost_calls
           from cur group by user_id),
     pum as (
         select user_id, model, count(*) as calls, sum(tokens_in + tokens_out) as tokens
@@ -226,7 +260,8 @@ def _query(con, oid: str, d_start: date, d_end: date, model: str, user: str, gro
           from pum order by user_id, tokens desc, calls desc, model),
     pm as (
         select model, count(*) as calls, sum(tokens_in) as tin, sum(tokens_out) as tout,
-               count(distinct user_id) as users, count(*) filter (where status <> 'ok') as errors
+               count(distinct user_id) as users, count(*) filter (where status <> 'ok') as errors,
+               sum(cost) as cost, count(cost) as cost_calls
           from cur group by model),
     pmp as (
         select model, sum(tokens_in + tokens_out) as tokens, count(*) as calls
@@ -242,15 +277,15 @@ def _query(con, oid: str, d_start: date, d_end: date, model: str, user: str, gro
                          m.status, m.created_at, tr.tier,
                          coalesce(pu.calls, 0), coalesce(pu.errors, 0), coalesce(pu.tin, 0), coalesce(pu.tout, 0),
                          coalesce(pu.models_used, 0), top.model, coalesce(pu.active_days, 0), pu.first_call,
-                         la.last_call, dv.n, dv.last_seen, au.last_sign_in_at, {tools_col})), '[]'::json)
+                         la.last_call, dv.n, dv.last_seen, au.last_sign_in_at, {tools_col},
+                         coalesce(pu.own_calls, 0), pu.cost, coalesce(pu.cost_calls, 0))), '[]'::json)
                     from mem m
                     left join kryex.orgs o on o.id = coalesce(m.org_id, cast(:default_org as uuid))
                     left join pu on pu.user_id = m.user_id
                     left join top on top.user_id = m.user_id
                     {tools_join}
                     left join auth.users au on au.id = m.user_id
-                    left join lateral (select max(g.ts) as last_call from kryex.gateway_usage g
-                                        where g.user_id = m.user_id) la on true
+                    left join lateral (select {last_call} as last_call) la on true
                     left join lateral (select count(*) filter (where d.revoked_at is null) as n,
                                               max(d.last_seen_at) as last_seen
                                          from kryex.devices d where d.user_id = m.user_id) dv on true
@@ -261,7 +296,7 @@ def _query(con, oid: str, d_start: date, d_end: date, model: str, user: str, gro
                                         limit 1) tr on true),
         'models', (select coalesce(json_agg(json_build_array(
                           pm.model, gm.display_name, pm.calls, pm.tin, pm.tout, pm.users, pm.errors,
-                          coalesce(pmp.tokens, 0), coalesce(pmp.calls, 0))
+                          coalesce(pmp.tokens, 0), coalesce(pmp.calls, 0), pm.cost, pm.cost_calls)
                           order by pm.tin + pm.tout desc, pm.calls desc, pm.model), '[]'::json)
                      from pm left join pmp on pmp.model = pm.model
                      left join kryex.gateway_models gm on gm.key = pm.model),
@@ -298,7 +333,7 @@ def _users(raw: list) -> list:
     for r in raw:
         (uid, email, name, org_id, org_name, status, created, tier, calls, errors, tin, tout,
          models_used, top_model, active_days, first_call, last_call, devices, last_seen,
-         last_sign_in, tool_calls) = r
+         last_sign_in, tool_calls, own_calls, cost, cost_calls) = r
         seen = [t for t in (_iso(last_call), _iso(last_seen), _iso(last_sign_in)) if t]
         last_active = max(seen, key=_parse) if seen else None
         out.append({
@@ -311,8 +346,18 @@ def _users(raw: list) -> list:
             "first_call_in_range": _iso(first_call), "last_call": _iso(last_call),
             "last_seen": _iso(last_seen), "last_sign_in": _iso(last_sign_in), "last_active": last_active,
             "devices": int(devices or 0), "tool_calls": None if tool_calls is None else int(tool_calls),
+            "kryex_calls": int(calls or 0) - int(own_calls or 0), "own_key_calls": int(own_calls or 0),
+            # Only what providers reported for own-key calls; None when no call in view reported a cost.
+            "cost_usd": _money(cost) if int(cost_calls or 0) else None, "cost_calls": int(cost_calls or 0),
         })
     return out
+
+
+def _money(v):
+    try:
+        return round(float(v or 0), 6)
+    except (TypeError, ValueError):
+        return 0.0
 
 
 def _parse(t: str) -> float:
@@ -345,7 +390,7 @@ def _sorted(users: list, sort: str, order: str) -> list:
     return sorted(rows, key=_sort_key(sort), reverse=desc)
 
 
-def _build(con, who: dict, frm: str, to: str, model: str, user: str, group: str, org: str):
+def _build(con, who: dict, frm: str, to: str, model: str, user: str, group: str, org: str, source: str = "all"):
     t0 = time.perf_counter()
     d_start, d_end, clamped = _range(frm, to)
     oid = _resolve_org(who, org)
@@ -357,14 +402,17 @@ def _build(con, who: dict, frm: str, to: str, model: str, user: str, group: str,
             raise HTTPException(422, "Pick an organization to filter by group")
         if not _is_uuid(group):
             raise HTTPException(422, "group must be a group id")
-    raw = _query(con, oid, d_start, d_end, model, user, group, bool(who.get("staff")))
+    raw = _query(con, oid, d_start, d_end, model, user, group, bool(who.get("staff")), source)
     span = (d_end - d_start).days + 1
     return raw, oid, d_start, d_end, span, clamped, model, user, group, t0
 
 
-def _payload(con, who, frm, to, model, user, group, activity, sort, order, limit, offset, org) -> dict:
-    raw, oid, d_start, d_end, span, clamped, model, user, group, t0 = _build(con, who, frm, to, model, user, group, org)
+def _payload(con, who, frm, to, model, user, group, activity, sort, order, limit, offset, org,
+             source: str = "all") -> dict:
+    raw, oid, d_start, d_end, span, clamped, model, user, group, t0 = _build(con, who, frm, to, model, user, group, org, source)
     users = _users(raw.get("users") or [])
+    for u in users:
+        u["source"] = SOURCE_LABELS[source]
 
     tot_calls = sum(u["calls"] for u in users)
     tot_in = sum(u["tokens_in"] for u in users)
@@ -377,9 +425,13 @@ def _payload(con, who, frm, to, model, user, group, activity, sort, order, limit
 
     models = []
     for m in raw.get("models") or []:
-        key, disp, calls, tin, tout, nusers, errors, prev_tokens, prev_calls = m
+        key, disp, calls, tin, tout, nusers, errors, prev_tokens, prev_calls, cost, cost_calls = m
         tokens = int(tin or 0) + int(tout or 0)
-        models.append({"model": key, "display_name": disp or key, "calls": int(calls), "tokens_in": int(tin or 0),
+        own = str(key).startswith(OWN_PREFIX)
+        models.append({"model": key, "display_name": (key[len(OWN_PREFIX):] if own else (disp or key)),
+                       "source": "own" if own else "kryex", "own_key": own,
+                       "cost_usd": _money(cost) if int(cost_calls or 0) else None, "cost_calls": int(cost_calls or 0),
+                       "calls": int(calls), "tokens_in": int(tin or 0),
                        "tokens_out": int(tout or 0), "tokens": tokens, "users": int(nusers), "errors": int(errors),
                        "share": round(tokens / tot_tokens * 100, 2) if tot_tokens else 0.0,
                        "prev_tokens": int(prev_tokens or 0), "prev_calls": int(prev_calls or 0),
@@ -408,6 +460,8 @@ def _payload(con, who, frm, to, model, user, group, activity, sort, order, limit
               "calls": tot_calls, "errors": sum(u["errors"] for u in users),
               "tokens_in": tot_in, "tokens_out": tot_out, "tokens": tot_tokens,
               "models_used": len(models), "tool_calls": tool_total,
+              "kryex_calls": sum(u["kryex_calls"] for u in users), "own_key_calls": sum(u["own_key_calls"] for u in users),
+              "cost_usd": _money(sum(u["cost_usd"] or 0 for u in users)), "cost_calls": sum(u["cost_calls"] for u in users),
               "avg_tokens_per_active_user": round(tot_tokens / len(active)) if active else 0,
               "prev": prev,
               "change": {"calls": _pct(tot_calls, prev["calls"]), "tokens": _pct(tot_tokens, prev["tokens"]),
@@ -441,7 +495,7 @@ def _payload(con, who, frm, to, model, user, group, activity, sort, order, limit
         "range": {"from": d_start.isoformat(), "to": d_end.isoformat(), "days": span, "tz": "UTC",
                   "clamped": clamped, "max_days": MAX_DAYS},
         "filters": {"model": model, "user": user, "group": group, "activity": activity, "sort": sort,
-                    "order": order, "limit": limit, "offset": offset, "org": oid},
+                    "order": order, "limit": limit, "offset": offset, "org": oid, "source": source},
         "scope": {"org_id": oid, "org_name": _org_name(raw, oid, users), "staff": bool(who.get("staff")),
                   "own_org_id": who.get("org_id") or "", "free_org_id": _policy.FREE_ORG},
         "totals": totals, "series": series, "models": models,
@@ -451,9 +505,11 @@ def _payload(con, who, frm, to, model, user, group, activity, sort, order, limit
         "matrix": matrix,
         "groups": raw.get("groups") or [],
         "definitions": {
-            "active": "At least one model call through the Kryex gateway in the period.",
-            "tokens": "Raw input + output tokens recorded by the gateway (not a cost figure).",
-            "last_active": "Latest of: last gateway call (any model, any time), device last seen, last sign-in.",
+            "active": "At least one model call in the period: through the Kryex gateway, or with a person's own model key (as reported by Kryex Code).",
+            "tokens": "Raw input + output tokens (not a cost figure). Own-key calls: as the provider reported them to Kryex Code.",
+            "cost": "Only what the provider itself reported for calls made with people's own keys; never estimated. Calls through Kryex models carry no cost here.",
+            "source": "All, Kryex models (through the gateway) or Own keys (people's own model keys, metadata reported by Kryex Code).",
+            "last_active": "Latest of: last model call (any model, any time), device last seen, last sign-in.",
             "tool_calls": "Governed tool decisions in the period (not shown when a model is picked).",
             "days": "UTC calendar days; the previous period is the same length, immediately before.",
         },
@@ -475,6 +531,13 @@ def _org_name(raw: dict, oid: str, users: list) -> str:
         if u["org_id"] == oid:
             return u["org_name"]
     return ""
+
+
+def _source(source: str) -> str:
+    source = (source or "all").strip().lower()
+    if source not in SOURCES:
+        raise HTTPException(422, f"source must be one of {', '.join(SOURCES)}")
+    return source
 
 
 def _params(activity: str, sort: str, order: str, limit: int, offset: int):
@@ -511,7 +574,10 @@ def _model_options(con, oid: str, used: list) -> list:
         k = m.get("model")
         if not k:
             continue
-        o = opts.setdefault(k, {"key": k, "name": m.get("display_name") or k, "enabled": True, "used": False})
+        nm = m.get("display_name") or k
+        if m.get("own_key"):
+            nm = f"{nm} (own key)"
+        o = opts.setdefault(k, {"key": k, "name": nm, "enabled": True, "used": False})
         o["used"] = True
     names = {}
     for o in opts.values():
@@ -528,19 +594,23 @@ def _model_options(con, oid: str, used: list) -> list:
 @router.get("/insights")
 def insights(frm: str = Query("", alias="from"), to: str = "", model: str = "", user: str = "",
              group: str = "", activity: str = "all", sort: str = "tokens", order: str = "",
-             limit: int = 50, offset: int = 0, org: str = "", who: dict = Depends(insights_auth)):
+             limit: int = 50, offset: int = 0, org: str = "", source: str = "all",
+             who: dict = Depends(insights_auth)):
     activity, sort, order, limit, offset = _params(activity, sort, order, limit, offset)
+    source = _source(source)
     with db() as con:
-        out = _payload(con, who, frm, to, model, user, group, activity, sort, order, limit, offset, org)
+        out = _payload(con, who, frm, to, model, user, group, activity, sort, order, limit, offset, org, source)
         out["model_options"] = _model_options(con, out["scope"]["org_id"], out["models"])
         return out
 
 
 CSV_COLUMNS = [
     ("email", "Email"), ("name", "Name"), ("org_name", "Organization"), ("tier", "Plan"), ("status", "Status"),
-    ("calls", "Calls"), ("errors", "Failed calls"), ("tokens_in", "Tokens in"), ("tokens_out", "Tokens out"),
+    ("source", "Source"), ("calls", "Calls"), ("kryex_calls", "Kryex model calls"), ("own_key_calls", "Own-key calls"),
+    ("errors", "Failed calls"), ("tokens_in", "Tokens in"), ("tokens_out", "Tokens out"),
     ("tokens", "Tokens"), ("share", "Share of tokens %"), ("models_used", "Models used"), ("top_model", "Top model"),
-    ("active_days", "Active days"), ("tool_calls", "Tool calls"), ("devices", "Devices"),
+    ("active_days", "Active days"), ("cost_usd", "Own-key cost reported by provider (USD)"),
+    ("cost_calls", "Own-key calls with a reported cost"), ("tool_calls", "Tool calls"), ("devices", "Devices"),
     ("first_seen", "First seen"), ("last_call", "Last model call"), ("last_seen", "Device last seen"),
     ("last_sign_in", "Last sign-in"), ("last_active", "Last active"), ("user_id", "User ID"),
 ]
@@ -558,12 +628,13 @@ def _cell(v) -> str:
 @router.get("/insights/export")
 def insights_export(frm: str = Query("", alias="from"), to: str = "", model: str = "", user: str = "",
                     group: str = "", activity: str = "all", sort: str = "tokens", order: str = "",
-                    org: str = "", format: str = "csv", who: dict = Depends(insights_auth)):
+                    org: str = "", source: str = "all", format: str = "csv", who: dict = Depends(insights_auth)):
     if (format or "csv").lower() != "csv":
         raise HTTPException(422, "format must be csv")
     activity, sort, order, _, _ = _params(activity, sort, order, 1, 0)
+    source = _source(source)
     with db() as con:
-        out = _payload(con, who, frm, to, model, user, group, activity, sort, order, 10 ** 9, 0, org)
+        out = _payload(con, who, frm, to, model, user, group, activity, sort, order, 10 ** 9, 0, org, source)
     buf = io.StringIO()
     w = csv.writer(buf, lineterminator="\n")
     w.writerow([label for _, label in CSV_COLUMNS])

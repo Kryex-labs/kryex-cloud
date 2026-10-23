@@ -1319,6 +1319,9 @@ class CodePolicyBody(BaseModel):
     # Reasoning-effort levels members may pick (effort_caps.LEVELS). None = not sent
     # (an older console): leave it as it is. [] = no restriction.
     effort_levels: list[str] | None = None
+    # Report usage of people's own model keys (metadata only; app/own_key_usage.py). None = not
+    # sent (an older console): leave it as it is. Never on for the free-users org.
+    own_key_usage_reporting: bool | None = None
 
 
 def _validate_effort_levels(raw, field: str = "effort_levels", allowed=None):
@@ -1379,7 +1382,15 @@ def get_code_policy(org_id: str = "", admin: dict = Depends(admin_auth)):
             "command_categories": _cmd_rules.public_categories(),
             # [] = no restriction. Applies to every model members use, their own keys too.
             "effort_levels": _model_policy.valid_effort_levels(kc.get("effort_levels")),
-            "effort_level_options": list(_effort_caps.LEVELS)}
+            "effort_level_options": list(_effort_caps.LEVELS),
+            # Usage of people's own model keys (metadata only). Absent = on; never for the free org.
+            "own_key_usage_reporting": _own_key_reporting(oid, kc),
+            "own_key_usage_reporting_available": oid != _model_policy.FREE_ORG}
+
+
+def _own_key_reporting(oid: str, kc: dict) -> bool:
+    from . import own_key_usage as _oku
+    return _oku.reporting_on(oid, kc.get("own_key_usage_reporting"))
 
 
 @router.post("/code-policy")
@@ -1391,10 +1402,13 @@ def set_code_policy(body: CodePolicyBody, admin: dict = Depends(admin_auth)):
     deny_destructive = _validate_denied_tools(body.deny_destructive_tools)
     rules = _validate_command_rules(body.command_rules)
     effort_levels = _validate_effort_levels(body.effort_levels)
+    own_key = body.own_key_usage_reporting
     with db() as con:
         oid = _caller_org(con, admin)  # org_id in the request body is now ignored for scoping -- see _caller_org
         if not oid:
             raise HTTPException(404, "no organization found")
+        if own_key and oid == _model_policy.FREE_ORG:
+            raise HTTPException(409, "Usage of personal model keys is never collected for the free-users organization")
         # Read-merge-write, not a blind jsonb_set of the whole 'kryex_code'
         # object -- same reasoning as set_user_policy just above: a wholesale
         # replace would silently drop any other kryex_code key this endpoint
@@ -1418,6 +1432,8 @@ def set_code_policy(body: CodePolicyBody, admin: dict = Depends(admin_auth)):
             kc.pop("denied_tools", None)
         _apply_command_rules(kc, rules, deny_destructive)
         _apply_effort_levels(kc, effort_levels)
+        if own_key is not None and oid != _model_policy.FREE_ORG:
+            kc["own_key_usage_reporting"] = bool(own_key)
 
         con.run("""update kryex.orgs
                       set settings = jsonb_set(
@@ -1432,17 +1448,20 @@ def set_code_policy(body: CodePolicyBody, admin: dict = Depends(admin_auth)):
                                  "denied_tools": denied,
                                  "deny_destructive_tools": deny_destructive,
                                  **({"command_rules": rules} if rules is not None else {}),
-                                 **({"effort_levels": effort_levels} if effort_levels is not None else {})})
+                                 **({"effort_levels": effort_levels} if effort_levels is not None else {}),
+                                 **({"own_key_usage_reporting": bool(own_key)} if own_key is not None else {})})
             # Every user's manifest must re-render, or an admin's change sits
             # invisible until each client's TTL happens to lapse.
+            # (Profiles with no org belong to the default org: _ORG_SCOPE.)
             _policy.bump_manifests(con, [r[0] for r in con.run(
-                "select user_id::text from kryex.profiles where org_id = cast(:o as uuid)", o=oid)])
+                f"select p.user_id::text from kryex.profiles p where {_ORG_SCOPE}", **_org_args(oid))])
         except Exception:
             pass
     return {"ok": True, "org_id": oid, "min_permission_mode": mode,
             "denied_tools": denied, "deny_destructive_tools": deny_destructive,
             **({"command_rules": rules} if rules is not None else {}),
-            "effort_levels": _model_policy.valid_effort_levels(kc.get("effort_levels"))}
+            "effort_levels": _model_policy.valid_effort_levels(kc.get("effort_levels")),
+            "own_key_usage_reporting": _own_key_reporting(oid, kc)}
 
 
 class CommandTestBody(BaseModel):

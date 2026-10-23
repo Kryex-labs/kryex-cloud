@@ -932,6 +932,11 @@ from . import my_requests_api as _my_requests  # noqa: E402
 app.include_router(_my_requests.router)
 from . import insights_api as _insights  # noqa: E402
 app.include_router(_insights.router)   # /admin/insights: who uses which model, how much
+from . import own_key_usage as _own_key_usage  # noqa: E402
+app.include_router(_own_key_usage.router)   # /v1/usage/own-key: own-key call metadata (migration 057)
+from . import org_search as _org_search  # noqa: E402
+app.include_router(_org_search.router)        # /v1/search: web search with the org's key
+app.include_router(_org_search.admin_router)  # /admin/web-search
 
 from . import background as _background  # noqa: E402
 # /internal/tasks/notify + /internal/jobs/<name>: Cloud Tasks / Cloud Scheduler on Cloud Run
