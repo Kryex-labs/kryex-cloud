@@ -30,6 +30,8 @@ from decimal import Decimal, InvalidOperation
 
 import requests
 
+from . import dbtx
+
 log = logging.getLogger("kryex.provider_costs")
 
 ANTHROPIC_COST_URL = "https://api.anthropic.com/v1/organizations/cost_report"
@@ -309,8 +311,7 @@ def sync_anthropic(con, days: int | None = None, session=None, own_txn: bool = T
                 urows[k] = dict(u)
         key_models = _kryex_models_by_key(con, keys) if keys is not None else None
 
-        if own_txn:
-            con.run("begin")
+        tx = dbtx.begin(con) if own_txn else None
         try:
             con.run("delete from kryex.provider_costs where provider = 'anthropic' and day >= :a and day < :b",
                     a=start, b=end_excl)
@@ -345,10 +346,10 @@ def sync_anthropic(con, days: int | None = None, session=None, own_txn: bool = T
                     ke=(f"Bill pulled, but the key list failed ({key_error}); calls were split with the previous key list."
                         if key_error else None))
             if own_txn:
-                con.run("commit")
+                dbtx.commit(con, tx)
         except Exception:
             if own_txn:
-                con.run("rollback")
+                dbtx.rollback(con, tx)
             raise
         total = sum((v["amount"] for v in rows.values()), Decimal(0))
         return {"provider": "anthropic", "days": days, "lines": len(rows), "usd": float(total),

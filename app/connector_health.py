@@ -159,6 +159,14 @@ def _notify_staff(cat: dict, iid: int, title: str, detail: str, occurrences: int
 
 
 # ── checks ────────────────────────────────────────────────────────────────
+def _stored_registration_exists(con, issuer: str) -> bool:
+    """A registration row exists for this sign-in server (readable or not)."""
+    try:
+        return bool(con.run("select 1 from kryex.oauth_dcr_clients where issuer = :i", i=issuer))
+    except Exception:
+        return False
+
+
 def _step(name: str, ok: bool, detail: str, fix: str = "") -> dict:
     return {"step": name, "ok": bool(ok), "detail": detail, "fix": fix}
 
@@ -202,6 +210,16 @@ def check_connector(con, cat: dict, provider_apps: set, token: dict | None = Non
                 steps.append(_step("Sign-in found", True, f"Signs in through {new_issuer}."))
             issuer = conf.get("issuer") or new_issuer
             registered = bool(cat.get("oauth_client_id")) or bool(mcp_oauth.get_client(con, issuer))
+            if not registered and (conf.get("registration_endpoint") or d["config"].get("registration_endpoint")) \
+                    and not _stored_registration_exists(con, issuer):
+                # Nothing stored and the server lets apps register themselves: register now instead of
+                # waiting for someone to re-save the connector (a lost registration used to leave a
+                # connector unusable until then).
+                try:
+                    reg = mcp_oauth.ensure_client(con, {**d["config"], **{k: v for k, v in conf.items() if v}})
+                    registered = bool(reg.get("ok"))
+                except Exception as e:
+                    log.warning("connector %s: automatic registration failed: %s", cat.get("slug"), e)
             unreadable = False
             if not registered:
                 # A stored registration this server can't open is a server

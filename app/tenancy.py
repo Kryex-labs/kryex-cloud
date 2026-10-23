@@ -15,6 +15,7 @@ has to be written out, not assumed.
 """
 from __future__ import annotations
 
+from . import dbtx
 from . import policy
 
 
@@ -34,7 +35,7 @@ def create_org_and_admin(con, user_id: str, email: str, org_name: str) -> str:
     — a caller must never observe a partially-created org (an org row with
     no root scope, or an org with no admin).
     """
-    con.run("begin")
+    _tx = dbtx.begin(con)
     try:
         org_row = con.run(
             """insert into kryex.orgs (name) values (:name) returning id""",
@@ -66,9 +67,9 @@ def create_org_and_admin(con, user_id: str, email: str, org_name: str) -> str:
                values (cast(:uid as uuid), cast(:org as uuid), :email, null, 'active')""",
             uid=user_id, email=email, org=org_id)
 
-        con.run("commit")
+        dbtx.commit(con, _tx)
     except Exception:
-        con.run("rollback")
+        dbtx.rollback(con, _tx)
         raise
     return org_id
 
@@ -81,7 +82,7 @@ def create_org(con, org_name: str) -> str:
     Still atomic: an org with no root scope is exactly the kind of
     half-created state create_org_and_admin's own transaction exists to
     prevent, so this gets the same treatment even though it's simpler."""
-    con.run("begin")
+    _tx = dbtx.begin(con)
     try:
         org_row = con.run(
             """insert into kryex.orgs (name) values (:name) returning id""",
@@ -91,9 +92,9 @@ def create_org(con, org_name: str) -> str:
             """insert into kryex.scopes (org_id, parent_id, kind, name)
                values (cast(:org as uuid), null, 'org', 'root')""",
             org=org_id)
-        con.run("commit")
+        dbtx.commit(con, _tx)
     except Exception:
-        con.run("rollback")
+        dbtx.rollback(con, _tx)
         raise
     return org_id
 
@@ -103,7 +104,7 @@ def join_org(con, user_id: str, email: str, org_id: str) -> None:
     the inviting org as an ordinary engineer, not a console admin --
     kryex.profiles and kryex.admins stay separate concerns, same as
     everywhere else this session's work has kept them separate."""
-    con.run("begin")
+    _tx = dbtx.begin(con)
     try:
         con.run(
             """insert into kryex.profiles (user_id, email, org_id)
@@ -114,9 +115,9 @@ def join_org(con, user_id: str, email: str, org_id: str) -> None:
         con.run(
             """delete from kryex.pending_org_invites where email = :email""",
             email=email)
-        con.run("commit")
+        dbtx.commit(con, _tx)
     except Exception:
-        con.run("rollback")
+        dbtx.rollback(con, _tx)
         raise
 
 
@@ -140,7 +141,7 @@ def join_org_as_admin(con, user_id: str, email: str, org_id: str, added_by: str)
     of an admin invite that has nothing to do with it. It now only sets
     org_id on a genuinely NEW profile row; an existing one keeps its own
     org_id untouched -- only kryex.admins gains the new org membership."""
-    con.run("begin")
+    _tx = dbtx.begin(con)
     try:
         # When the invite was actually SENT -- not now, which is when it was
         # accepted. kryex.admins.invite_sent_at is expected non-null for
@@ -168,9 +169,9 @@ def join_org_as_admin(con, user_id: str, email: str, org_id: str, added_by: str)
         con.run(
             """delete from kryex.pending_org_invites where email = :email""",
             email=email)
-        con.run("commit")
+        dbtx.commit(con, _tx)
     except Exception:
-        con.run("rollback")
+        dbtx.rollback(con, _tx)
         raise
 
 
