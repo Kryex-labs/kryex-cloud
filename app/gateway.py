@@ -1939,19 +1939,23 @@ def manifest_stream(user: dict = Depends(license_user)):
 
     def pump():
         seen = version()
+        last_check = time.time()
         try:
             while True:
                 try:
                     ev = q.get(timeout=5)
                 except queue.Empty:
-                    # A change saved on the other Cloud Run instance never reaches this queue;
-                    # the version row does. Checked every 5s while idle (one tiny query).
-                    v = version()
-                    if v is not None and seen is not None and v != seen:
-                        seen = v
-                        yield 'data: {"type": "changed"}\n\n'
-                    else:
-                        yield 'data: {"type": "ping"}\n\n'
+                    # The keepalive goes out FIRST and never waits on the database: the client drops a stream
+                    # that is silent for 35s, and a busy connection pool used to hold this ping back that long.
+                    yield 'data: {"type": "ping"}\n\n'
+                    # A change saved on the other Cloud Run instance never reaches this queue; the version row
+                    # does. Checked every ~15s while idle (one tiny query).
+                    if time.time() - last_check >= 15:
+                        last_check = time.time()
+                        v = version()
+                        if v is not None and seen is not None and v != seen:
+                            seen = v
+                            yield 'data: {"type": "changed"}\n\n'
                     continue
                 if ev.get("type") == "changed":
                     seen = version() or seen
