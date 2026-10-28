@@ -3,6 +3,8 @@
 Two audiences, two doors:
   * a signed-in user sends a report:   POST /v1/feedback            (license-authenticated, like every desktop call)
   * Kryex Labs staff read them:        GET/POST /platform/feedback*  (platform admins only, never an org admin)
+  * staff answer the person by email:  POST /platform/feedback/{id}/reply (sent through the same mail route as every other
+                                       Kryex email, recorded in kryex.feedback_replies, migration 058)
 
 A report is a message plus optional attachments: screenshots and a gzip'd, already-redacted log excerpt. Attachments live in
 their own table so listing reports never reads the big columns. Everything here is defensive about size and type: this is
@@ -37,6 +39,8 @@ MAX_LOGS_BYTES = 1_000_000
 MAX_TOTAL_BYTES = 8_000_000
 MAX_CONTEXT_JSON = 8_000
 DAILY_LIMIT = 10                      # reports per user per 24 hours
+MAX_REPLY_SUBJECT = 200
+MAX_REPLY_MESSAGE = 10000
 
 # Every report / question / idea is emailed here, whoever sent it and whichever org they are in. Comma-separated to add more.
 NOTIFY_TO = [a.strip().lower() for a in os.environ.get("FEEDBACK_NOTIFY_TO", "deepak@kryexlabs.com").split(",") if a.strip()]
@@ -206,7 +210,26 @@ def get_feedback(fid: int):
     ctx = r[7] if isinstance(r[7], dict) else {}
     return {"id": r[0], "ref": f"KX-{r[0]}", "created_at": r[1].isoformat() if r[1] else None, "email": r[2], "kind": r[3],
             "message": r[4], "app_version": r[5], "platform": r[6], "context": ctx, "status": r[8], "admin_note": r[9],
-            "files": [{"id": f[0], "role": f[1], "name": f[2], "content_type": f[3], "size": f[4]} for f in files]}
+            "files": [{"id": f[0], "role": f[1], "name": f[2], "content_type": f[3], "size": f[4]} for f in files],
+            "replies": _replies(fid)}
+
+
+def _reply_json(x) -> dict:
+    return {"id": x[0], "created_at": x[1].isoformat() if x[1] else None, "sent_by": x[2], "to": x[3], "subject": x[4],
+            "message": x[5], "status": x[6], "error": x[7]}
+
+
+def _replies(fid: int) -> list:
+    """Replies already sent for this report, oldest first. On its own connection and defensive, so a database without
+    migration 058 still shows the report itself."""
+    try:
+        with db() as con:
+            rows = con.run("""select id, created_at, sent_by, to_email, subject, message, status, error
+                                from kryex.feedback_replies where feedback_id = :i order by created_at, id""", i=fid)
+        return [_reply_json(x) for x in rows]
+    except Exception as e:
+        log.warning("feedback %s: replies not loaded: %s", fid, e)
+        return []
 
 
 @platform_router.get("/feedback/{fid}/files/{file_id}", dependencies=[Depends(platform_admin_auth)])
@@ -234,3 +257,43 @@ def set_feedback_status(fid: int, body: dict, who: dict = Depends(platform_admin
     if not r:
         raise HTTPException(404, "No such report")
     return {"ok": True}
+
+
+@platform_router.post("/feedback/{fid}/reply")
+def reply_to_feedback(fid: int, body: dict, who: dict = Depends(platform_admin_auth)):
+    """Email the person who sent this report, from the console. Sent now (not queued), so the page can say truthfully
+    whether it went out; every attempt is recorded, a failed one with the reason."""
+    subject = " ".join(str(body.get("subject") or "").split())
+    message = "\n".join(str(body.get("message") or "").splitlines()).strip()
+    if not subject or len(subject) > MAX_REPLY_SUBJECT:
+        raise HTTPException(422, f"Subject must be 1-{MAX_REPLY_SUBJECT} characters")
+    if not message or len(message) > MAX_REPLY_MESSAGE:
+        raise HTTPException(422, f"Message must be 1-{MAX_REPLY_MESSAGE} characters")
+    with db() as con:
+        r = con.run("select email, kind, message, status from kryex.feedback where id = :i", i=fid)
+        if not r:
+            raise HTTPException(404, "No such report")
+        to, kind, original, status = r[0]
+        to = (to or "").strip().lower()
+        if not to or _notify.suppressed(to):
+            raise HTTPException(422, "This report has no email address that can be written to")
+        rid = con.run("""insert into kryex.feedback_replies (feedback_id, sent_by, to_email, subject, message)
+                         values (:f, :b, :t, :s, :m) returning id""",
+                      f=fid, b=str(who.get("email") or "")[:200], t=to, s=subject, m=message)[0][0]
+    result = _notify.send("feedback_reply", to, {"subject": subject, "message": message, "ref": f"KX-{fid}",
+                                                 "kind": kind, "original": (original or "")[:600]},
+                          ref=f"feedback-reply-{rid}")
+    ok = result == _notify.SENT
+    err = "" if ok else ("Email is switched off on this server, or this person's daily email limit was reached"
+                         if result == _notify.SKIPPED else "The mail server did not accept the message. Try again in a moment.")
+    with db() as con:
+        con.run("update kryex.feedback_replies set status = :s, error = :e where id = :i",
+                s="sent" if ok else "failed", e=err, i=rid)
+        if ok and status == "new":
+            con.run("update kryex.feedback set status = 'seen' where id = :i and status = 'new'", i=fid)
+        row = con.run("""select id, created_at, sent_by, to_email, subject, message, status, error
+                           from kryex.feedback_replies where id = :i""", i=rid)[0]
+    if not ok:
+        raise HTTPException(502, err)
+    return {"ok": True, "reply": _reply_json(row)}
+
