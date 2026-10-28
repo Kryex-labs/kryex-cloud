@@ -164,6 +164,88 @@ def submit_feedback(body: dict, user: dict = Depends(license_user)):
     return {"ok": True, "id": fid, "ref": f"KX-{fid}"}
 
 
+# ── The person's own reports ("My reports" in the desktop app, migration 059) ──
+# What a person may see of their own report: what they sent, its status, when staff last changed that status, and the
+# replies that were actually sent to them. Never the staff's private note, who on staff answered, or failed sends.
+# "Unread" means a sent reply, or a change to Fixed / Closed, newer than the last time they opened that report.
+NOTIFY_STATUSES = ("resolved", "wontfix")
+
+
+def _mine_rows(con, uid: str, days: int, fid: int | None = None) -> list:
+    where = "f.user_id = cast(:u as uuid)" + (" and f.id = :i" if fid is not None else " and f.created_at > now() - make_interval(days => :d)")
+    args = {"u": uid}
+    if fid is not None:
+        args["i"] = fid
+    else:
+        args["d"] = days
+    return con.run(
+        f"""select f.id, f.created_at, f.kind, f.message, f.status, f.status_changed_at, f.user_seen_at, f.app_version,
+                   (select count(*) from kryex.feedback_files x where x.feedback_id = f.id and x.role <> 'logs'),
+                   exists (select 1 from kryex.feedback_files x where x.feedback_id = f.id and x.role = 'logs')
+              from kryex.feedback f where {where} order by f.created_at desc limit 200""", **args)
+
+
+def _mine_json(con, rows) -> list:
+    ids = [r[0] for r in rows]
+    replies = {}
+    if ids:
+        for fid, rid, at, subject, message in con.run(
+                """select feedback_id, id, created_at, subject, message from kryex.feedback_replies
+                    where feedback_id = any(:ids) and status = 'sent' order by created_at, id""", ids=ids):
+            replies.setdefault(fid, []).append((at, {"id": rid, "created_at": at.isoformat() if at else None,
+                                                     "subject": subject, "message": message}))
+    out = []
+    for r in rows:
+        fid, created, kind, message, status, changed, seen = r[:7]
+        since = seen or created
+        new_replies = sum(1 for at, _ in replies.get(fid, []) if at and since and at > since)
+        mine = [x for _, x in replies.get(fid, [])]
+        status_news = bool(status in NOTIFY_STATUSES and changed and since and changed > since)
+        out.append({"id": fid, "ref": f"KX-{fid}", "created_at": created.isoformat() if created else None, "kind": kind,
+                    "message": message, "status": status, "status_changed_at": changed.isoformat() if changed else None,
+                    "app_version": r[7], "images": int(r[8]), "has_logs": bool(r[9]), "replies": mine,
+                    "new_replies": new_replies, "status_news": status_news, "unread": bool(new_replies or status_news)})
+    return out
+
+
+@user_router.get("/v1/feedback/mine")
+def my_feedback(days: int = 365, user: dict = Depends(license_user)):
+    days = max(1, min(int(days or 365), 3650))
+    with db() as con:
+        items = _mine_json(con, _mine_rows(con, user["sub"], days))
+    counts = {s: sum(1 for i in items if i["status"] == s) for s in STATUSES}
+    return {"items": items, "counts": counts, "unread": sum(1 for i in items if i["unread"]),
+            "email": (user.get("email") or "")}
+
+
+@user_router.get("/v1/feedback/mine/unread")
+def my_feedback_unread(user: dict = Depends(license_user)):
+    """The badge / notification check: small, so the app can ask every few minutes. `latest` lists what is new, so the
+    app can say which report got a reply without loading the whole page."""
+    with db() as con:
+        items = [i for i in _mine_json(con, _mine_rows(con, user["sub"], 3650)) if i["unread"]]
+    return {"unread": len(items),
+            "latest": [{"id": i["id"], "ref": i["ref"], "kind": i["kind"], "status": i["status"],
+                        "new_replies": i["new_replies"], "status_news": i["status_news"],
+                        "subject": (i["replies"][-1]["subject"] if i["new_replies"] else "")} for i in items[:20]]}
+
+
+@user_router.post("/v1/feedback/mine/seen")
+def my_feedback_seen(body: dict, user: dict = Depends(license_user)):
+    """The person opened these reports in the app: their replies / status are no longer new. Only their own reports."""
+    ids = body.get("ids") if isinstance(body, dict) else None
+    if not isinstance(ids, list) or not ids:
+        raise HTTPException(422, "ids must be a non-empty list")
+    try:
+        ids = [int(x) for x in ids][:200]
+    except (TypeError, ValueError):
+        raise HTTPException(422, "ids must be numbers")
+    with db() as con:
+        n = con.run("""update kryex.feedback set user_seen_at = now()
+                        where user_id = cast(:u as uuid) and id = any(:ids) returning id""", u=user["sub"], ids=ids)
+    return {"ok": True, "updated": len(n)}
+
+
 def _tell_staff(con, fid: int, email: str, kind: str, message: str, n_files: int):
     """One email per report to the Kryex Labs inbox (NOTIFY_TO). Never allowed to fail the submission."""
     try:
@@ -249,10 +331,12 @@ def set_feedback_status(fid: int, body: dict, who: dict = Depends(platform_admin
         raise HTTPException(422, f"status must be one of {', '.join(STATUSES)}")
     note = body.get("note")
     with db() as con:
+        # status_changed_at moves only on a real change, so re-saving a note never re-notifies the person.
+        changed = "status_changed_at = case when status is distinct from :s then now() else status_changed_at end"
         if note is None:
-            r = con.run("update kryex.feedback set status = :s where id = :i returning id", s=status, i=fid)
+            r = con.run(f"update kryex.feedback set {changed}, status = :s where id = :i returning id", s=status, i=fid)
         else:
-            r = con.run("update kryex.feedback set status = :s, admin_note = :n where id = :i returning id",
+            r = con.run(f"update kryex.feedback set {changed}, status = :s, admin_note = :n where id = :i returning id",
                         s=status, n=str(note)[:2000], i=fid)
     if not r:
         raise HTTPException(404, "No such report")
@@ -290,7 +374,7 @@ def reply_to_feedback(fid: int, body: dict, who: dict = Depends(platform_admin_a
         con.run("update kryex.feedback_replies set status = :s, error = :e where id = :i",
                 s="sent" if ok else "failed", e=err, i=rid)
         if ok and status == "new":
-            con.run("update kryex.feedback set status = 'seen' where id = :i and status = 'new'", i=fid)
+            con.run("update kryex.feedback set status = 'seen', status_changed_at = now() where id = :i and status = 'new'", i=fid)
         row = con.run("""select id, created_at, sent_by, to_email, subject, message, status, error
                            from kryex.feedback_replies where id = :i""", i=rid)[0]
     if not ok:
