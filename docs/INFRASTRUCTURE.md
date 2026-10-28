@@ -130,7 +130,7 @@ Why these choices:
 | `GOOGLE_OAUTH_CLIENT_ID`, `GITHUB_OAUTH_CLIENT_ID`, `OAUTH_GOOGLE_ENABLED` | sign-in providers |
 | `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER` | Hostinger mail |
 | `KRYEX_CLOUD_URL` | `https://auth.kryexlabs.com` — base for sign-in redirects |
-| `DB_POOL_SIZE` | `5` — see section 9 (database connection limit) |
+| `DB_POOL_SIZE` | `3` — hard cap on database connections per instance; see section 9 (database connection limit) |
 | `KRYEX_BG_MODE` | `cloud` — background work via Cloud Tasks / Scheduler (section 7) |
 | `KRYEX_INTERNAL_AUDIENCE` | the run.app URL — audience of the signed tokens on `/internal/*` |
 | `KRYEX_INTERNAL_INVOKER` | `kryex-invoker@…` — the only identity allowed on `/internal/*` |
@@ -269,7 +269,10 @@ The certificate is Google-managed and renews automatically as long as the `_acme
 ## 9. Database (Supabase)
 
 - Postgres + Supabase Auth, project `dtbqczgyiqoawmulaean`, Singapore. Kryex tables are in schema `kryex`; accounts are Supabase's own `auth.users`.
-- The server connects through Supabase's **session pooler**, which allows **15 connections in total** for everyone (server, Railway while it exists, scripts, tests). That's why the server runs at most **2 instances × `DB_POOL_SIZE=5`**. If you raise either, raise the pool size in Supabase too (Database → Connection pooling).
+- The server connects through Supabase's **session pooler**, which allows **15 connections in total** for everyone (every running instance of every revision, migrations, admin scripts, developers). Budget: the service's max instances (**4**, across all revisions) × `DB_POOL_SIZE=3` = **12**, leaving **3** for everything else.
+  - `DB_POOL_SIZE` is a hard cap on connections an instance has open, in use or idle. A request that finds all of them busy waits up to `DB_POOL_WAIT_S` (15 s), then gets a 503 with `Retry-After`. Idle connections are closed after `DB_POOL_IDLE_S` (60 s).
+  - Why 4 instances and not 2: after a deploy, the old revision's instance stays alive while requests are still open on it. `/v1/manifest/stream` ends itself after 10 minutes, so an old instance is gone within ~10 minutes of a deploy. On 2026-10-28 the streams ran to the 3600 s timeout, and four instances (three of them old) exhausted the pool (`EMAXCONNSESSION`).
+  - If you raise the instance count or `DB_POOL_SIZE`, raise the pool size in Supabase too (Database → Connection pooling), keeping instances × `DB_POOL_SIZE` at least 3 below it.
 - Backups: Supabase dashboard → Database → Backups.
 
 ---

@@ -12,7 +12,9 @@ it verifies the caller's Supabase access token against GoTrue, then issues
 Kryex's own RS256 license with tier/quota claims. Licensing is the product;
 identity is plumbing.
 """
+import logging
 import os
+import threading
 import time
 import uuid
 import queue
@@ -161,13 +163,30 @@ def _new_connection():
 #
 # This is a minimal, thread-safe pool: FastAPI's sync endpoints (this file
 # has no `async def` routes) run in a worker threadpool, so concurrent
-# checkout/return across threads is real, not hypothetical — queue.Queue
-# is what makes that safe (get() removes a connection from circulation
-# until put() returns it, so two threads can never hold the same one).
-# Bounded size so a burst of concurrent requests doesn't accumulate
-# unbounded open connections against Supabase's own connection limit.
-_POOL_SIZE = int(os.environ.get("DB_POOL_SIZE", "8"))
-_pool: "queue.Queue" = queue.Queue(maxsize=_POOL_SIZE)
+# checkout/return across threads is real, not hypothetical — every checkout
+# and return happens under _pool_cv, and a checked-out connection is out of
+# _pool_idle until it is returned, so two threads can never hold the same one.
+#
+# The size is a HARD cap on connections this process has open (in use + idle).
+# Supabase's session pooler admits 15 clients in total, shared by every running
+# instance of every revision, migrations, admin scripts and developers. A
+# superseded revision keeps its instance alive while a long request (the
+# manifest SSE stream) is still open on it, so a deploy briefly runs several
+# instances at once. The old pool bounded only the IDLE connections: a burst
+# opened one connection per concurrent request (9 at once on 2026-10-28) while
+# three superseded instances still held 5 idle each -> EMAXCONNSESSION on every
+# endpoint. Budget: service max-instances 4 x DB_POOL_SIZE 3 = 12, leaving 3.
+_POOL_SIZE = int(os.environ.get("DB_POOL_SIZE", "3"))
+# How long a request waits for a free connection before it gets a 503.
+_POOL_WAIT_S = float(os.environ.get("DB_POOL_WAIT_S", "15"))
+# An idle connection unused this long is closed, so a quiet instance (a
+# superseded revision draining its streams) gives its slots back.
+_POOL_IDLE_S = float(os.environ.get("DB_POOL_IDLE_S", "60"))
+_pool_cv = threading.Condition()
+_pool_idle: list = []         # LIFO: the most recently used is reused first, so the rest age out
+_pool_open = 0                # connections open in this process, idle or in use
+_pool_held = threading.local()
+_log_db = logging.getLogger("kryex.db")
 
 
 # A connection handed back within this many seconds skips the "select 1" check:
@@ -176,39 +195,127 @@ _pool: "queue.Queue" = queue.Queue(maxsize=_POOL_SIZE)
 _POOL_FRESH_S = 20.0
 
 
+class DatabaseBusy(HTTPException):
+    """Every connection this instance may open is in use: a clean, retryable 503
+    instead of a pooler error surfacing as a 500."""
+    def __init__(self):
+        super().__init__(503, "The service is busy right now. Please try again in a moment.",
+                         headers={"Retry-After": "2"})
+
+
+def _close_quietly(con):
+    try: con.close()
+    except Exception: pass
+
+
+def _pool_release(con):
+    """A connection leaves circulation for good (closed or never opened)."""
+    global _pool_open
+    if con is not None:
+        _close_quietly(con)
+    with _pool_cv:
+        _pool_open -= 1
+        _pool_cv.notify()
+
+
+def _pool_checkout():
+    """An idle connection, or None with a slot reserved for a new one. Waits up to
+    _POOL_WAIT_S for a slot. A nested db() in a thread that already holds one is
+    let past the cap: waiting would mean waiting on itself."""
+    global _pool_open
+    nested = getattr(_pool_held, "n", 0) > 0
+    deadline = time.monotonic() + _POOL_WAIT_S
+    stale = []
+    try:
+        with _pool_cv:
+            while True:
+                now = time.time()
+                keep = [c for c in _pool_idle if now - c._kryex_returned_at <= _POOL_IDLE_S]
+                if len(keep) != len(_pool_idle):
+                    stale += [c for c in _pool_idle if c not in keep]
+                    _pool_open -= len(_pool_idle) - len(keep)
+                    _pool_idle[:] = keep
+                if _pool_idle:
+                    return _pool_idle.pop()
+                if _pool_open < _POOL_SIZE or nested:
+                    if nested and _pool_open >= _POOL_SIZE:
+                        _log_db.warning("db pool: nested db() opened a connection past the cap (%s)", _POOL_SIZE)
+                    _pool_open += 1
+                    return None
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    _log_db.warning("db pool: all %s connections busy for %.1fs", _POOL_SIZE, _POOL_WAIT_S)
+                    raise DatabaseBusy()
+                _pool_cv.wait(left)
+    finally:
+        for c in stale:
+            _close_quietly(c)
+
+
+def _open_connection(deadline: float):
+    """A new connection. The pooler refusing a client (all 15 taken, e.g. by
+    another revision mid-deploy) is retried until the deadline, then a 503."""
+    wait = 0.25
+    while True:
+        try:
+            return _new_connection()
+        except Exception as e:
+            if "EMAXCONN" not in str(e) or time.monotonic() + wait > deadline:
+                if "EMAXCONN" in str(e):
+                    _log_db.warning("db pool: pooler full, gave up: %s", e)
+                    raise DatabaseBusy() from e
+                raise
+            time.sleep(wait)
+            wait = min(wait * 2, 2.0)
+
+
 @contextmanager
 def db():
-    con = None
-    try:
-        con = _pool.get_nowait()
-        if time.time() - getattr(con, "_kryex_returned_at", 0.0) > _POOL_FRESH_S:
+    deadline = time.monotonic() + _POOL_WAIT_S
+    while True:
+        con = _pool_checkout()
+        if con is None:
+            try:
+                con = _open_connection(deadline)
+            except BaseException:
+                _pool_release(None)
+                raise
+            break
+        if time.time() - con._kryex_returned_at <= _POOL_FRESH_S:
+            break
+        try:
             con.run("select 1")   # cheap health check — a pooled connection can have been closed server-side (idle timeout) since it was returned; far cheaper than a failed query mid-request
-    except queue.Empty:
-        con = None
-    except Exception:
-        try: con.close()
-        except Exception: pass
-        con = None
-    if con is None:
-        con = _new_connection()
+            break
+        except Exception:
+            _pool_release(con)    # dead: drop it and take the next one
+    _pool_held.n = getattr(_pool_held, "n", 0) + 1
     ok = True
     try:
         yield con
-    except Exception:
+    except HTTPException:
+        # An ordinary 4xx/5xx answer (not found, forbidden): the connection is
+        # fine unless it was left inside a transaction.
+        from .dbtx import in_transaction
+        ok = not in_transaction(con)
+        raise
+    except BaseException:
         ok = False
         raise
     finally:
-        if ok:
-            try:
-                con._kryex_returned_at = time.time()
-                _pool.put_nowait(con)
-            except queue.Full:
-                con.close()
-        else:
+        _pool_held.n -= 1
+        if not ok:
             # Don't return a connection that may be mid-transaction or in
             # an unknown state back into circulation for someone else.
-            try: con.close()
-            except Exception: pass
+            _pool_release(con)
+        else:
+            with _pool_cv:
+                if _pool_open <= _POOL_SIZE:
+                    con._kryex_returned_at = time.time()
+                    _pool_idle.append(con)
+                    _pool_cv.notify()
+                    con = None
+            if con is not None:       # a nested call's extra connection
+                _pool_release(con)
 
 
 # ── Identity: verify a Supabase access token, upsert profile ─────────────────

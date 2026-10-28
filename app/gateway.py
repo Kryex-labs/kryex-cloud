@@ -1914,6 +1914,13 @@ def get_manifest(user: dict = Depends(license_user)):
         return _policy.build_manifest(con, user["sub"])
 
 
+# A stream ends itself after this long. An open request keeps a superseded revision's instance (and its
+# database connections) alive after a deploy, and the desktop did not recycle these streams: on
+# 2026-10-28, 88 of them ran to Cloud Run's 3600s request timeout, so after each deploy the old instance
+# lived up to an hour. Ending them here bounds that to ~10 minutes.
+_MANIFEST_STREAM_MAX_S = 600
+
+
 @router.get("/v1/manifest/stream")
 def manifest_stream(user: dict = Depends(license_user)):
     """SSE push for 'your manifest changed, go re-fetch' — same `data:
@@ -1939,7 +1946,7 @@ def manifest_stream(user: dict = Depends(license_user)):
 
     def pump():
         seen = version()
-        last_check = time.time()
+        started = last_check = time.time()
         try:
             while True:
                 try:
@@ -1948,6 +1955,11 @@ def manifest_stream(user: dict = Depends(license_user)):
                     # The keepalive goes out FIRST and never waits on the database: the client drops a stream
                     # that is silent for 35s, and a busy connection pool used to hold this ping back that long.
                     yield 'data: {"type": "ping"}\n\n'
+                    if time.time() - started >= _MANIFEST_STREAM_MAX_S:
+                        # End the stream; the client reconnects at once and lands on the current revision.
+                        yield 'data: {"type": "reconnect"}\n\n'
+                        return
+
                     # A change saved on the other Cloud Run instance never reaches this queue; the version row
                     # does. Checked every ~15s while idle (one tiny query).
                     if time.time() - last_check >= 15:
