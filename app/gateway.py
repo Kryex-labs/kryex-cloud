@@ -221,6 +221,10 @@ def list_models(user: dict = Depends(license_user)):
         except Exception:
             free_user = False
         if free_user:
+            # Free users start on the everyday model (Kryex Code selects it when nothing is selected yet).
+            default_key = FREE_SIDE_MODEL if any(r[0] == FREE_SIDE_MODEL for r in rows) else ""
+            if default_key:
+                limits.setdefault(default_key, {})["default"] = True
             # Free users: conversations compress before they grow huge (the app compresses relative to this window).
             for r in rows:
                 if _is_free_model(r[10]):
