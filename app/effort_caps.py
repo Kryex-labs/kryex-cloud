@@ -447,6 +447,75 @@ def stricter(a: str | None, b: str | None) -> str:
     return a if RANK[a] <= RANK[b] else b
 
 
+# ── visible thinking ("show thinking") ───────────────────────────────────────
+# What Kryex Code can show of a model's thinking while it works. Asking for it only changes what
+# comes back, never what the model does or what it costs; the thinking is shown and never sent
+# back to any model.
+_CLAUDE_SUMMARY_BY_DEFAULT = ("claude-opus-4-6", "claude-sonnet-4-6")   # summarize unless told not to
+_CLAUDE_NO_ADAPTIVE = ("claude-opus-4-5",)                              # budget-style thinking, not used
+
+
+def _claude_is(model_id: str, prefixes) -> bool:
+    k = _claude_key(model_id)
+    return any(k == p or k.startswith(p + "-") for p in prefixes)
+
+
+def anthropic_thinking_display(model_id: str, spec: dict | None, level: str, thinking=None) -> dict:
+    """The `thinking` field that makes this call's thinking readable, or {} to leave the body as
+    it is. Claude 4.7 and later (5.x included) return empty thinking text unless asked for a
+    summary (display "summarized"); 4.6 summarizes on its own. `thinking` is what the body already
+    carries (from wire_anthropic). Nothing for a call where the model won't think: level "off",
+    thinking disabled / between_tools, or an opt-in model with no level chosen."""
+    if not spec or spec.get("style") != "anthropic":
+        return {}
+    if _claude_is(model_id, _CLAUDE_SUMMARY_BY_DEFAULT + _CLAUDE_NO_ADAPTIVE):
+        return {}
+    cur = thinking if isinstance(thinking, dict) else {}
+    if level == "off" or cur.get("type") in ("disabled", "between_tools", "enabled"):
+        return {}
+    if not cur and spec.get("optin"):
+        return {}
+    return {"thinking": {**(cur or {"type": "adaptive"}), "display": "summarized"}}
+
+
+def gemini_include_thoughts(model_id: str, thinking_config: dict | None) -> dict:
+    """thinkingConfig with includeThoughts (thought summaries in the stream) for Gemini 2.5 / 3.x
+    when the model is thinking; anything else comes back unchanged."""
+    tc = dict(thinking_config or {})
+    if not re.match(r"^gemini-(2\.5|3)", _norm(model_id)) or tc.get("thinkingBudget") == 0:
+        return tc
+    tc["includeThoughts"] = True
+    return tc
+
+
+_THINKING_NAMES = re.compile(r"qwen3|qwq|deepseek|(^|[-_/:])r1([-_:.]|$)|gpt-oss|thinking|reasoner|grok-3-mini", re.I)
+
+
+def shows_thinking(route: str, model_id: str, openrouter_meta: dict | None = None, base_url: str = "") -> bool:
+    """Whether this model's thinking can be shown as it happens -- what the model picker says.
+    Claims only what really streams back as readable text: Claude 4.6 and later (summaries),
+    Gemini 2.5 / 3 on the native API (thought summaries), and models that stream their reasoning
+    as text (DeepSeek, Qwen3 / QwQ, R1, gpt-oss on most hosts, Grok 3 mini, OpenRouter models that
+    reason). OpenAI's own GPT-5 / o-series keep their reasoning private over Chat Completions.
+    `route` is the desktop provider, or the gateway kind for a Kryex model."""
+    r = str(route or "").lower()
+    host = str(base_url or "").lower()
+    m = _norm(model_id)
+    if r in ("anthropic", "vertex-anthropic") or m.startswith("claude"):
+        return bool(anthropic_spec(model_id)) and not _claude_is(model_id, _CLAUDE_NO_ADAPTIVE)
+    if r in ("gemini", "vertex-gemini"):
+        return bool(re.match(r"^gemini-(2\.5|3)", m))
+    if r == "openrouter" or "openrouter.ai" in host:
+        if openrouter_meta:
+            return bool(openrouter_spec(openrouter_meta))
+        return bool(_THINKING_NAMES.search(m) or re.match(r"^gemini-(2\.5|3)", m))
+    if r in ("openai", "azure-openai") or "api.openai.com" in host or "generativelanguage.googleapis.com" in host:
+        return False
+    if r == "deepseek" or "api.deepseek.com" in host:
+        return True
+    return bool(_THINKING_NAMES.search(m))
+
+
 # ── provider said no ─────────────────────────────────────────────────────────
 _EFFORT_TOKENS = re.compile(
     r"reasoning_effort|reasoning\.effort|\breasoning\b|thinking|budget_tokens|thinkingconfig|"

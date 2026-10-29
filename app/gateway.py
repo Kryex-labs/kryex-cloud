@@ -218,7 +218,9 @@ def list_models(user: dict = Depends(license_user)):
             "data": [{"id": r[0], "object": "model", "owned_by": "kryex",
                       "display_name": r[1], **limits.get(r[0], {}),
                       **({"inputs": r[8]} if r[8] else {}),
-                      **({"effort": effort_pub[r[0]]} if effort_pub.get(r[0]) else {})} for r in rows]}
+                      **({"effort": effort_pub[r[0]]} if effort_pub.get(r[0]) else {}),
+                      # Whether Kryex Code can show this model's thinking as it works (the picker says so).
+                      "thinking": {"visible": _shows_thinking(r[2], r[9], r[3], r[4])}} for r in rows]}
 
 
 @router.get("/v1/usage/summary")
@@ -496,6 +498,10 @@ async def chat_completions(request: Request, user: dict = Depends(license_user))
         # as-is; a requested level is clamped to what the model supports and the free/org caps,
         # then translated for this model. Nothing requested = no DB work and the upstream body
         # is exactly what it was before effort levels existed.
+        # "kryex_thinking": "show" -- a Kryex Code that shows thinking asks for readable thinking
+        # (Claude summaries, Gemini thought summaries) streamed as reasoning_content. Older apps
+        # never send it, so their requests are exactly what they were.
+        show_thinking = str(body.get("kryex_thinking") or "") == "show"
         body, requested = _strip_effort(body)
         effort = None
         if not blocked:
@@ -509,11 +515,11 @@ async def chat_completions(request: Request, user: dict = Depends(license_user))
     if kind == "anthropic":
         return _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
                                 user_id, model_key, t0, quota_info, extra_headers=extra_headers, breakdown=bd,
-                                effort=effort)
+                                effort=effort, show_thinking=show_thinking)
     if kind == "gemini":
         return _proxy_gemini(body, base_url, upstream_model, api_key,
                              user_id, model_key, t0, quota_info, extra_headers=extra_headers, breakdown=bd,
-                             effort=effort)
+                             effort=effort, show_thinking=show_thinking)
     return _proxy_openai(body, base_url, upstream_model, api_key,
                          user_id, model_key, t0, quota_info, extra_headers=extra_headers,
                          azure=(kind == "azure-openai"), api_version=api_version, breakdown=bd,
@@ -590,6 +596,20 @@ def _effort_spec(kind, provider, base_url, upstream_model):
         return _effort.spec_for_gateway(kind, provider or "", base_url or "", upstream_model or "", meta)
     except Exception:
         return None
+
+
+def _shows_thinking(kind, provider, base_url, upstream_model) -> bool:
+    """effort_caps.shows_thinking for a gateway model: the kind decides the wire (anthropic / gemini
+    stream readable thinking when asked); an openai kind is judged by the service behind it. Never raises."""
+    try:
+        k = str(kind or "").lower()
+        meta = None
+        if "openrouter.ai" in str(base_url or "").lower() or provider == "openrouter":
+            meta = _effort.openrouter_lookup(_openrouter_catalogue(), upstream_model)
+        route = k if k in ("anthropic", "gemini", "azure-openai") else (provider or "custom")
+        return _effort.shows_thinking(route, upstream_model or "", meta, base_url or "")
+    except Exception:
+        return False
 
 
 def _is_free_model(model_org) -> bool:
@@ -1333,7 +1353,7 @@ def _post_with_backoff(url, headers, payload, stream):
 
 def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
                      user_id, model_key, t0, quota_info=None, extra_headers=None, breakdown=None,
-                     effort=None):
+                     effort=None, show_thinking=False):
     msgs, system = _openai_messages_to_anthropic(body.get("messages"))
     up = {"model": upstream_model,
           "max_tokens": int(body.get("max_tokens") or 4096),
@@ -1354,6 +1374,15 @@ def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
         # temperature, so none is sent alongside an effort field.
         up = dict(up, **effort["fields"])
         up.pop("temperature", None)
+    # Readable thinking (effort_caps.anthropic_thinking_display): only for a streamed call from an
+    # app that shows it; display changes what comes back, not what the model does or costs.
+    no_display_up = up
+    if show_thinking and up["stream"]:
+        _disp = _effort.anthropic_thinking_display(upstream_model, _effort.anthropic_spec(upstream_model),
+                                                   (effort or {}).get("applied") or "", up.get("thinking"))
+        if _disp:
+            up = dict(up, **_disp)
+            up.pop("temperature", None)
 
     url = base_url
     # anthropic-version is part of the Messages API protocol itself, not
@@ -1393,6 +1422,10 @@ def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
             # caller's temperature back), and remember not to send that level again.
             _note_effort_refused(effort, r)
             up = plain_up
+            r = send(up)
+        if r.status_code == 400 and up is not no_display_up and up is not plain_up and "display" in (r.text or "").lower():
+            # This upstream doesn't take display: the same request without it (thinking just isn't shown).
+            up = no_display_up
             r = send(up)
     except requests.RequestException as e:
         _upstream_failed(user_id, model_key, t0, breakdown, 0, f"unreachable: {e.__class__.__name__}: {e}")
@@ -1475,6 +1508,12 @@ def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
                     continue
                 et = ev.get("type")
                 _d = ev.get("delta") or {}
+                if (show_thinking and et == "content_block_delta" and _d.get("type") == "thinking_delta"
+                        and _d.get("thinking")):
+                    # Readable thinking for an app that shows it, in order with the reply.
+                    last_keepalive = time.time()
+                    yield chunk({"reasoning_content": _d["thinking"]})
+                    continue
                 if et == "ping" or (et == "content_block_delta"
                                     and _d.get("type") in ("thinking_delta", "signature_delta")):
                     if time.time() - last_keepalive >= _KEEPALIVE_EVERY:
@@ -1673,7 +1712,7 @@ def _gemini_native_base(base_url):
 
 
 def _proxy_gemini(body, base_url, upstream_model, api_key, user_id, model_key, t0,
-                  quota_info=None, extra_headers=None, breakdown=None, effort=None):
+                  quota_info=None, extra_headers=None, breakdown=None, effort=None, show_thinking=False):
     contents, system_parts = _openai_messages_to_gemini(body.get("messages"))
     up = {"contents": contents}
     if system_parts:
@@ -1703,6 +1742,12 @@ def _proxy_gemini(body, base_url, upstream_model, api_key, user_id, model_key, t
 
     base = _gemini_native_base(base_url)
     stream = bool(body.get("stream"))
+    if show_thinking and stream:
+        # Thought summaries in the stream, for an app that shows them (effort_caps.gemini_include_thoughts).
+        _gc = up.get("generationConfig") or {}
+        _tc = _effort.gemini_include_thoughts(upstream_model, _gc.get("thinkingConfig"))
+        if _tc.get("includeThoughts"):
+            up = dict(up, generationConfig=dict(_gc, thinkingConfig=_tc))
     if stream:
         url = f"{base}/v1beta/models/{upstream_model}:streamGenerateContent?alt=sse&key={api_key}"
     else:
@@ -1804,6 +1849,10 @@ def _proxy_gemini(body, base_url, upstream_model, api_key, user_id, model_key, t
                     parts = ((cand.get("content") or {}).get("parts")) or []
                     for p in parts:
                         if p.get("thought"):
+                            if show_thinking and p.get("text"):
+                                last_keepalive = time.time()
+                                yield chunk({"reasoning_content": p["text"]})
+                                continue
                             # A thought summary: never shown, but proof the model is working.
                             if time.time() - last_keepalive >= _KEEPALIVE_EVERY:
                                 last_keepalive = time.time()
