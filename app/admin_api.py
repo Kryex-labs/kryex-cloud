@@ -1431,6 +1431,11 @@ def set_code_policy(body: CodePolicyBody, admin: dict = Depends(admin_auth)):
         else:
             kc.pop("denied_tools", None)
         _apply_command_rules(kc, rules, deny_destructive)
+        # The free-users org's levels are what Kryex's free models offer everyone (policy.free_model_effort_levels).
+        # There "all levels" must be stored as the full list: saved as "no restriction" (the key removed), it looked
+        # exactly like "never set", and the free models kept offering only Off/Low/Medium.
+        if oid == _model_policy.FREE_ORG and effort_levels == []:
+            effort_levels = list(_effort_caps.LEVELS)
         _apply_effort_levels(kc, effort_levels)
         if own_key is not None and oid != _model_policy.FREE_ORG:
             kc["own_key_usage_reporting"] = bool(own_key)

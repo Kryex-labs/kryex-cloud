@@ -203,6 +203,7 @@ def list_models(user: dict = Depends(license_user)):
             # Fresh, never cached (two queries for the whole list): the picker must show an
             # admin's change the moment the app re-syncs.
             policy_levels = _effort.clean_levels(_policy.effort_levels_for(con, user["sub"]))
+            free_levels = _effort.clean_levels(_policy.free_model_effort_levels(con))
             per_model = _policy.model_effort_settings(con, [k for k, v in specs.items() if v])
             for r in rows:
                 spec = specs.get(r[0])
@@ -210,7 +211,7 @@ def list_models(user: dict = Depends(license_user)):
                     pm = per_model.get(r[0]) or {}
                     ml = _effort.clean_levels(pm.get("allowed") or [])
                     md = _effort.normalize_level(pm.get("default") or "")
-                    allowed, default, reason = _effort_scope(spec, r[10], ml, md, policy_levels)
+                    allowed, default, reason = _effort_scope(spec, r[10], ml, md, policy_levels, free_levels)
                     effort_pub[r[0]] = _effort.public_spec(spec, allowed, default, reason)
     limits = _model_limits([r[0] for r in rows])
     return {"object": "list",
@@ -585,7 +586,7 @@ def _is_free_model(model_org) -> bool:
 
 
 def _effort_inputs(con, user_id: str, model_key: str) -> tuple:
-    """(org+person allowed levels, per-model allowed levels, per-model default) for one call,
+    """(org+person allowed levels, per-model allowed levels, per-model default, free-model levels) for one call,
     read FRESH in one round trip -- no cache, so an admin's change applies to the very next
     request on every server instance (a person left on High whose admin just allowed only
     Low gets Low on their next call). Never raises: any failure means "no restriction known"."""
@@ -593,33 +594,38 @@ def _effort_inputs(con, user_id: str, model_key: str) -> tuple:
     try:
         rows = con.run(
             """select o.settings->'kryex_code'->'effort_levels',
-                      p.settings->'kryex_code'->'effort_levels'"""
+                      p.settings->'kryex_code'->'effort_levels',
+                      (select f.settings->'kryex_code'->'effort_levels' from kryex.orgs f where f.id = cast(:forg as uuid))"""
             + (""", m.effort_levels, m.effort_default""" if with_model else "") + """
                  from kryex.profiles p
                  left join kryex.orgs o on o.id = coalesce(p.org_id, cast(:dorg as uuid))"""
             + (""" left join kryex.gateway_models m on m.key = :k""" if with_model else "") + """
                 where p.user_id = cast(:u as uuid)""",
-            u=user_id, dorg=_policy.DEFAULT_ORG, **({"k": model_key} if with_model else {}))
+            u=user_id, dorg=_policy.DEFAULT_ORG, forg=_policy.FREE_ORG, **({"k": model_key} if with_model else {}))
     except Exception:
-        return [], [], ""
+        return [], [], "", []
     if not rows:
-        return [], [], ""
+        return [], [], "", []
     r = rows[0]
     policy_levels = _effort.clean_levels(_policy.merge_effort_levels(r[0], r[1]))
+    free_levels = _effort.clean_levels(_policy.valid_effort_levels(r[2]))
     if not with_model:
-        return policy_levels, [], ""
-    return (policy_levels, _effort.clean_levels(_policy.valid_model_effort_levels(r[2] or [])),
-            _effort.normalize_level(r[3] or ""))
+        return policy_levels, [], "", free_levels
+    return (policy_levels, _effort.clean_levels(_policy.valid_model_effort_levels(r[3] or [])),
+            _effort.normalize_level(r[4] or ""), free_levels)
 
 
-def _effort_scope(spec, model_org, model_levels, model_default, policy_levels) -> tuple:
+def _effort_scope(spec, model_org, model_levels, model_default, policy_levels, free_levels=None) -> tuple:
     """(allowed, default, reason) for one person on one model.
     allowed: the model's levels narrowed by the per-model setting (Kryex's free models: Off/Low/
     Medium unless Kryex staff set otherwise) and by the org/person policy. default: the per-model
     default, else the model's own default lowered to Medium if it's above (models configured in
-    Kryex Admin run at Medium unless an admin says otherwise) -- always moved inside `allowed`. reason: who narrowed it ("free"/"model"/"org")."""
+    Kryex Admin run at Medium unless an admin says otherwise) -- always moved inside `allowed`. reason: who narrowed it ("free"/"model"/"org").
+    free_levels: what Kryex staff set on the free-users org's Code policy (policy.free_model_effort_levels) -- the
+    free models' starting levels. It used to be ignored: staff saved "all levels" there, the app kept showing
+    Off/Low/Medium even after a restart, and nothing said why (a user's report, 2026-10-29)."""
     free = _is_free_model(model_org)
-    base = model_levels or (list(_effort.FREE_LEVELS) if free else [])
+    base = model_levels or ((list(free_levels) if free_levels else list(_effort.FREE_LEVELS)) if free else [])
     allowed = _effort.allowed_levels(spec, base, policy_levels)
     # Medium only ever brings a higher default DOWN; it never switches thinking on for a model
     # that doesn't think by default (Gemini 2.5 Flash, Opus 4.6-4.8 stay as they are).
@@ -659,8 +665,8 @@ def _resolve_effort(con, user_id, model_key, requested, kind, provider, base_url
                 return None
             report["capped_by"] = "model"
             return {"key": model_key, "applied": "", "fields": {}, "report": report}
-        policy_levels, model_levels, model_default = _effort_inputs(con, user_id, model_key)
-        allowed, default, reason = _effort_scope(spec, model_org, model_levels, model_default, policy_levels)
+        policy_levels, model_levels, model_default, free_levels = _effort_inputs(con, user_id, model_key)
+        allowed, default, reason = _effort_scope(spec, model_org, model_levels, model_default, policy_levels, free_levels)
         if requested:
             applied = _effort.pick(allowed, requested)
             if applied != requested:

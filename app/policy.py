@@ -1188,6 +1188,18 @@ def _clean_scalar_keys(out: dict, kc: dict) -> dict:
     return out
 
 
+def free_model_effort_levels(con) -> list:
+    """The effort levels Kryex's free models offer everyone, as Kryex staff set them on the free-users org's Code
+    policy ([] = never set: the free models then offer effort_caps.FREE_LEVELS). Read fresh; never raises.
+    Only the free-users org decides this -- another org's policy can narrow what ITS people get, never widen what
+    Kryex's free models offer at Kryex's cost."""
+    try:
+        r = con.run("select settings->'kryex_code'->'effort_levels' from kryex.orgs where id = cast(:o as uuid)", o=FREE_ORG)
+        return valid_effort_levels(r[0][0]) if r else []
+    except Exception:
+        return []
+
+
 def effort_levels_for(con, user_id: str) -> list:
     """The effort levels this person may use, org + user merged ([] = unrestricted),
     in ONE query: the gateway asks on calls that carry a level. Same merge as
