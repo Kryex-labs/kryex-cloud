@@ -2749,6 +2749,49 @@ def decide_access_request(body: DecideBody, admin: dict = Depends(admin_auth)):
             "usage": usage_view(new_st)}
 
 
+# ── Automatic extra usage (app/auto_usage.py) ──
+# The org's rules for answering "I need more" on the spot. Shown with what was given automatically in the last 24 hours.
+
+@router.get("/auto-more-usage")
+def get_auto_more_usage(admin: dict = Depends(admin_auth)):
+    from . import auto_usage as _auto_usage
+    with db() as con:
+        oid = _caller_org(con, admin)
+        rules = _auto_usage.org_settings(con, oid)
+        r = con.run("""select count(*), coalesce(sum(r.decided_amount), 0) from kryex.access_requests r
+                         join kryex.profiles p on p.user_id = r.user_id
+                        where coalesce(p.org_id, cast(:d as uuid)) = cast(:o as uuid)
+                          and r.resolved_by = 'auto' and r.resolved_at > now() - interval '24 hours'""",
+                    o=oid, d=_model_policy.DEFAULT_ORG)
+    return {"settings": rules, "last_24h": {"grants": int(r[0][0]), "tokens": int(r[0][1] or 0)},
+            "limits": _auto_usage.LIMITS}
+
+
+@router.put("/auto-more-usage")
+def put_auto_more_usage(body: dict, admin: dict = Depends(admin_auth)):
+    from . import auto_usage as _auto_usage
+    for k, (lo, hi) in _auto_usage.LIMITS.items():
+        if k in body:
+            try:
+                v = int(body[k])
+            except (TypeError, ValueError):
+                raise HTTPException(422, f"{k} must be a number")
+            if not (lo <= v <= hi):
+                raise HTTPException(422, f"{k} must be between {lo} and {hi}")
+    if "enabled" in body and not isinstance(body["enabled"], bool):
+        raise HTTPException(422, "enabled must be true or false")
+    with db() as con:
+        oid = _caller_org(con, admin)
+        rules = _auto_usage.clean_settings({**_auto_usage.org_settings(con, oid), **body}, oid)
+        n = con.run("""update kryex.orgs set settings = jsonb_set(coalesce(settings, '{}'::jsonb), '{auto_more_usage}',
+                                                             cast(:s as jsonb), true)
+                        where id = cast(:o as uuid) returning id""", s=json.dumps(rules), o=oid)
+        if not n:
+            raise HTTPException(404, "Organization not found")
+        _model_policy.audit_event(con, "admin", get_current_admin_email(admin), "auto_more_usage.updated", rules, org_id=oid)
+    return {"ok": True, "settings": rules}
+
+
 @router.get("/coupons")
 def coupons(admin: dict = Depends(admin_auth)):
     with db() as con:

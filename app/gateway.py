@@ -412,6 +412,18 @@ def request_access(body: dict, user: dict = Depends(license_user)):
                 u=uid, m=model_key)
         if row:
             rid = row[0][0]
+            # More of a model they use: answered on the spot when their org's rules allow it (app/auto_usage.py);
+            # otherwise it goes to the admin below, exactly as before.
+            if kind == "more_usage" and has_access and new_schema:
+                try:
+                    from . import auto_usage as _auto_usage
+                    o = con.run("select coalesce(org_id, cast(:d as uuid))::text from kryex.profiles where user_id = cast(:u as uuid)",
+                                u=uid, d=_DEFAULT_ORG)
+                    g = _auto_usage.try_grant(con, uid, o[0][0] if o else _DEFAULT_ORG, model_key, rid)
+                except Exception:
+                    g = None
+                if g:
+                    return {"ok": True, "created": True, "status": "granted", "id": rid, "kind": kind, "auto": True, **g}
             try:
                 org = con.run("select coalesce(org_id, cast(:d as uuid))::text, email from kryex.profiles where user_id = cast(:u as uuid)",
                               u=uid, d=_DEFAULT_ORG)
