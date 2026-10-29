@@ -406,7 +406,8 @@ def list_connections(admin: dict = Depends(admin_auth)):
                       c.auth_mode,
                       (select co.status from kryex.connection_oauth co
                         where co.connection_id = c.id)                as oauth_status,
-                      c.rules
+                      c.rules,
+                      c.everyone_capability
                  from kryex.connections c
                 where c.org_id = cast(:org as uuid)
                 order by c.name""", org=oid)
@@ -428,7 +429,34 @@ def list_connections(admin: dict = Depends(admin_auth)):
              "auth_mode": r[11] or "headers",
              "oauth_status": r[12],
              # Admin rules (operations / tables) -- the Connections page's Tools tab.
-             "rules": r[13] or {}} for r in rows]
+             "rules": r[13] or {},
+             # "Everyone in the organization" access (migration 061); null = only those granted it.
+             "everyone": r[14]} for r in rows]
+
+
+class EveryoneBody(BaseModel):
+    capability: str = "none"     # 'none' (only the people / groups granted it) | 'read' | 'write' | 'admin'
+
+
+@router.post("/connections/{connection_id}/everyone")
+def set_connection_everyone(connection_id: str, body: EveryoneBody, admin: dict = Depends(admin_auth)):
+    """Give every member of the org (now and later) this capability on the connection, or turn that off. Resolved like a
+    connection-level grant, so a person's own 'none' grant still blocks them. Everyone's app is pushed at once."""
+    cap = (body.capability or "none").strip().lower()
+    if cap not in ("none", "read", "write", "admin"):
+        raise HTTPException(422, "capability must be none, read, write or admin")
+    with db() as con:
+        ctype, name = _org_connection(con, admin, connection_id)
+        oid = _caller_org(con, admin)
+        con.run("update kryex.connections set everyone_capability = :c where id = cast(:i as uuid)",
+                c=None if cap == "none" else cap, i=connection_id)
+        policy.audit_event(con, "admin", get_current_admin_email(admin), "connection.everyone",
+                           {"connection_id": connection_id, "connection": name, "type": ctype, "capability": cap})
+        members = [str(r[0]) for r in con.run("""select user_id from kryex.profiles
+                                                          where coalesce(org_id, cast(:d as uuid)) = cast(:o as uuid)""",
+                                                       o=oid, d=policy.DEFAULT_ORG)]
+        policy.bump_manifests(con, members)
+    return {"ok": True, "everyone": None if cap == "none" else cap, "members": len(members)}
 
 
 class ConnUpdateBody(BaseModel):

@@ -820,6 +820,16 @@ def _principal_ids(con, user_id: str):
     return [str(user_id)] + [str(g[0]) for g in gids]
 
 
+# "Everyone in the organization" on a connection (migration 061): one connection-level row per such connection in the
+# person's own org, shaped exactly like a grant row (id 0, principal_kind 'org'). Resolved like any connection-level
+# grant, so a person's explicit 'none' at the same level, or a more specific tool / tool-class grant, still wins.
+_EVERYONE_SQL = """select 0, 'org', 'connection', cast(c.id as text), c.everyone_capability, false
+             from kryex.connections c
+            where c.everyone_capability in ('read', 'write', 'admin') and c.status = 'active'
+              and c.org_id = coalesce((select p.org_id from kryex.profiles p where p.user_id = cast(:uid as uuid)),
+                                      cast(:dorg as uuid))"""
+
+
 def _grants_for(con, user_id: str, connection_id: str):
     """Active grant rows for this user (direct or via groups) touching this
     connection at any specificity. Merged into one round-trip (was
@@ -843,8 +853,10 @@ def _grants_for(con, user_id: str, connection_id: str):
                    or (resource_kind = 'tool_class' and resource_id like :cls)
                    or (resource_kind = 'tool'       and resource_id in (
                           select cast(id as text) from kryex.connection_tools
-                           where connection_id = cast(:cid as uuid))))""",
-        uid=user_id, cid=str(connection_id), cls=f"{connection_id}:%")
+                           where connection_id = cast(:cid as uuid))))
+           union all
+           """ + _EVERYONE_SQL + """ and c.id = cast(:cid as uuid)""",
+        uid=user_id, cid=str(connection_id), cls=f"{connection_id}:%", dorg=DEFAULT_ORG)
 
 
 _SPECIFICITY = {"tool": 3, "tool_class": 2, "connection": 1}
@@ -932,8 +944,10 @@ def _all_grants_and_tools(con, user_id: str, connection_ids: list):
                   capability, approve_first
              from kryex.grants
             where revoked_at is null
-              and principal_id = any(cast(:pids as uuid[]))""",
-        pids=pids)
+              and principal_id = any(cast(:pids as uuid[]))
+           union all
+           """ + _EVERYONE_SQL,
+        pids=pids, uid=str(user_id), dorg=DEFAULT_ORG)
     tools = con.run(
         """select id, connection_id, tool_name, description, schema_json, op_class, org_policy
              from kryex.connection_tools
