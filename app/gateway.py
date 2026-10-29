@@ -556,18 +556,26 @@ async def chat_completions(request: Request, user: dict = Depends(license_user))
 
     t0 = time.time()
     bd = _prompt_breakdown(body)          # what the prompt is made of, for the console's usage view
-    if kind == "anthropic":
-        return _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
-                                user_id, model_key, t0, quota_info, extra_headers=extra_headers, breakdown=bd,
-                                effort=effort, show_thinking=show_thinking)
-    if kind == "gemini":
-        return _proxy_gemini(body, base_url, upstream_model, api_key,
-                             user_id, model_key, t0, quota_info, extra_headers=extra_headers, breakdown=bd,
-                             effort=effort, show_thinking=show_thinking)
-    return _proxy_openai(body, base_url, upstream_model, api_key,
-                         user_id, model_key, t0, quota_info, extra_headers=extra_headers,
-                         azure=(kind == "azure-openai"), api_version=api_version, breakdown=bd,
-                         effort=effort)
+    try:
+        if kind == "anthropic":
+            return _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
+                                    user_id, model_key, t0, quota_info, extra_headers=extra_headers, breakdown=bd,
+                                    effort=effort, show_thinking=show_thinking)
+        if kind == "gemini":
+            return _proxy_gemini(body, base_url, upstream_model, api_key,
+                                 user_id, model_key, t0, quota_info, extra_headers=extra_headers, breakdown=bd,
+                                 effort=effort, show_thinking=show_thinking)
+        return _proxy_openai(body, base_url, upstream_model, api_key,
+                             user_id, model_key, t0, quota_info, extra_headers=extra_headers,
+                             azure=(kind == "azure-openai"), api_version=api_version, breakdown=bd,
+                             effort=effort)
+    except HTTPException as e:
+        # The provider refused for Kryex's own account (usage / credit limits): the person can't fix that, so the error
+        # says what still works right now on another provider, for the app to offer.
+        if e.status_code == 502 and _CAPACITY_MARK in str(e.detail):
+            alts = _working_alternatives(user_id, model_key, base_url)
+            raise HTTPException(502, f"{e.detail} | kryex_alternatives: {json.dumps(alts)}")
+        raise
 
 
 # ── Effort levels ────────────────────────────────────────────────────────────
@@ -1062,6 +1070,40 @@ _TOKEN_LIMIT_PHRASES = (
 )
 
 
+# A provider refusing because of KRYEX's account with it (usage / credit / billing limits), not the request: nothing the
+# person can fix. Marked so the app says "temporarily unavailable on Kryex's side" (older apps already read the 402 as
+# "unavailable right now, pick another model") and the gateway can name models that still work.
+_CAPACITY_MARK = "provider capacity"
+
+
+def _is_capacity_refusal(status: int, low: str) -> bool:
+    # Same judgement as the model-call doctor's "billing" kind, so the incident it files and this message agree.
+    return status in (400, 402, 403, 429) and _model_health.classify(status, low) == "billing"
+
+
+def _working_alternatives(user_id: str, model_key: str, base_url: str) -> list:
+    """Models this person can use right now on a DIFFERENT provider than the one that refused (by host), leaving out any
+    with a fresh capacity incident. [{key, name}], at most four. Never raises."""
+    try:
+        from urllib.parse import urlparse
+        host = (urlparse(base_url or "").hostname or "").lower()
+        with db() as con:
+            allowed = _allowed_models(con, user_id)
+            bad = {r[0] for r in con.run("""select model_key from kryex.model_incidents
+                                              where status = 'open' and kind = 'billing'
+                                                and last_seen > now() - interval '2 hours'""")}
+        out = []
+        for r in allowed:
+            if r[0] == model_key or r[0] in bad:
+                continue
+            if (urlparse(r[3] or "").hostname or "").lower() == host:
+                continue
+            out.append({"key": r[0], "name": r[1]})
+        return out[:4]
+    except Exception:
+        return []
+
+
 def _upstream_error(r) -> HTTPException:
     """The error to raise for a non-200 upstream reply.
 
@@ -1076,6 +1118,8 @@ def _upstream_error(r) -> HTTPException:
     if r.status_code in (400, 413) and (any(p in low for p in _TOKEN_LIMIT_PHRASES)
                                         or ("context" in low and "exceed" in low)):
         return HTTPException(400, f"Upstream error {r.status_code}: {text[:600]}")
+    if _is_capacity_refusal(r.status_code, low):
+        return HTTPException(502, f"Upstream error 402: {_CAPACITY_MARK} (Kryex's account with this model's provider): {text[:300]}")
     return HTTPException(502, f"Upstream error {r.status_code}: {text[:300]}")
 
 

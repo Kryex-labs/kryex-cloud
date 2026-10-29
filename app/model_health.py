@@ -44,7 +44,8 @@ _CONTEXT_PHRASES = (
     "too many input tokens", "token limit", "tokens, however",
 )
 _BILLING_RE = re.compile(r"credit balance|insufficient[_ ]credits|insufficient[_ ]quota|billing|payment required|"
-                         r"spend(ing)? limit|exceeded your current quota|out of credits", re.I)
+                         r"spend(ing)? limit|exceeded your current quota|out of credits|"
+                         r"api usage limits?|usage limits? (reached|exceeded)|reached your specified|regain access", re.I)
 _MODEL_GONE_RE = re.compile(r"model[^\n]{0,40}(not found|does not exist|is not available|has been deprecated|retired)|"
                             r"no such model|unknown model|not_found_error", re.I)
 _AUTH_RE = re.compile(r"invalid[_ ]api[_ ]key|authentication|unauthori[sz]ed|permission_error|invalid x-api-key|"
