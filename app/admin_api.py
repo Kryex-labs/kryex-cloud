@@ -2763,8 +2763,86 @@ def get_auto_more_usage(admin: dict = Depends(admin_auth)):
                         where coalesce(p.org_id, cast(:d as uuid)) = cast(:o as uuid)
                           and r.resolved_by = 'auto' and r.resolved_at > now() - interval '24 hours'""",
                     o=oid, d=_model_policy.DEFAULT_ORG)
+        spent = _auto_usage.spent_today_usd(con, oid)
     return {"settings": rules, "last_24h": {"grants": int(r[0][0]), "tokens": int(r[0][1] or 0)},
-            "limits": _auto_usage.LIMITS}
+            "spent_today_usd": round(spent, 2), "limits": _auto_usage.LIMITS, "model_limits": _auto_usage.MODEL_LIMITS}
+
+
+_TOPUP_DECIDED = ("auto", "admin", "pending", "declined", "withdrawn")
+
+
+@router.get("/topups")
+def topup_activity(decided: str = "", model: str = "", q: str = "", days: int = 7, limit: int = 200,
+                   admin: dict = Depends(admin_auth)):
+    """Every ask for more usage in the caller's org, newest first, with filters: decided (auto / admin / pending /
+    declined / withdrawn), model key, person (email contains q), last N days. Plus today's picture: top-ups granted
+    automatically per model, tokens given, and what the org has cost today against its daily budget."""
+    from . import auto_usage as _auto_usage
+    days = max(1, min(int(days or 7), 90))
+    limit = max(1, min(int(limit or 200), 1000))
+    where = [_ORG_SCOPE, "r.kind = 'more_usage'", "r.created_at > now() - make_interval(days => :d)"]
+    args = {**{"d": days}}
+    if decided == "auto":
+        where.append("r.resolved_by = 'auto'")
+    elif decided == "admin":
+        where.append("r.status = 'granted' and coalesce(r.resolved_by, '') <> 'auto'")
+    elif decided == "pending":
+        where.append("r.status = 'pending'")
+    elif decided == "declined":
+        where.append("r.status = 'dismissed' and coalesce(r.decided_mode, '') = 'decline'")
+    elif decided == "withdrawn":
+        where.append("r.status = 'withdrawn'")
+    elif decided:
+        raise HTTPException(422, f"decided must be one of {', '.join(_TOPUP_DECIDED)}")
+    if model:
+        where.append("r.model_key = :m"); args["m"] = str(model)[:200]
+    if q:
+        where.append("p.email ilike :q"); args["q"] = f"%{str(q).strip()[:120]}%"
+    with db() as con:
+        oid = _caller_org(con, admin)
+        oargs = _org_args(oid)
+        rows = con.run(
+            f"""select r.id, r.created_at, p.email, r.model_key, coalesce(m.display_name, r.model_key), r.status,
+                       coalesce(r.resolved_by, ''), r.decided_mode, r.decided_amount, r.decided_until, r.resolved_at,
+                       coalesce(r.note, ''), coalesce(r.decline_reason, '')
+                  from kryex.access_requests r
+                  join kryex.profiles p on p.user_id = r.user_id
+                  left join kryex.gateway_models m on m.key = r.model_key
+                 where {' and '.join(where)}
+                 order by r.created_at desc limit {limit}""", **args, **oargs)
+        today = con.run(
+            f"""select r.model_key, coalesce(m.display_name, r.model_key), count(*), coalesce(sum(r.decided_amount), 0)
+                  from kryex.access_requests r
+                  join kryex.profiles p on p.user_id = r.user_id
+                  left join kryex.gateway_models m on m.key = r.model_key
+                 where {_ORG_SCOPE} and r.resolved_by = 'auto'
+                   and r.resolved_at >= date_trunc('day', now() at time zone 'utc') at time zone 'utc'
+                 group by 1, 2 order by 3 desc""", **oargs)
+        rules = _auto_usage.org_settings(con, oid)
+        spent = _auto_usage.spent_today_usd(con, oid)
+
+    def iso(v):
+        return v.isoformat() if hasattr(v, "isoformat") else (str(v) if v else None)
+
+    def how(r):
+        if r[5] == "pending":
+            return "pending"
+        if r[6] == "auto":
+            return "auto"
+        if r[5] == "granted":
+            return "admin"
+        if r[5] == "withdrawn":
+            return "withdrawn"
+        return "declined"
+    return {
+        "items": [{"id": r[0], "created_at": iso(r[1]), "email": r[2], "model": r[3], "model_name": r[4],
+                   "decided": how(r), "mode": r[7], "amount": int(r[8]) if r[8] is not None else None,
+                   "until": iso(r[9]), "resolved_at": iso(r[10]), "note": r[11], "reason": r[12]} for r in rows],
+        "today": {"by_model": [{"model": t[0], "model_name": t[1], "topups": int(t[2]), "tokens": int(t[3] or 0)} for t in today],
+                  "topups": sum(int(t[2]) for t in today), "tokens": sum(int(t[3] or 0) for t in today),
+                  "spent_usd": round(spent, 2), "budget_usd": rules.get("daily_usd") or 0},
+        "rules": rules,
+    }
 
 
 @router.put("/auto-more-usage")
@@ -2780,6 +2858,18 @@ def put_auto_more_usage(body: dict, admin: dict = Depends(admin_auth)):
                 raise HTTPException(422, f"{k} must be between {lo} and {hi}")
     if "enabled" in body and not isinstance(body["enabled"], bool):
         raise HTTPException(422, "enabled must be true or false")
+    if "models" in body:
+        # Per-model top-ups: {model key: {amount, per_day}}. Every entry must be valid (nothing silently dropped).
+        if not isinstance(body["models"], dict):
+            raise HTTPException(422, "models must be an object of {model key: {amount, per_day}}")
+        for mk, rule in body["models"].items():
+            for k, (lo, hi) in _auto_usage.MODEL_LIMITS.items():
+                try:
+                    v = int((rule or {}).get(k))
+                except (TypeError, ValueError, AttributeError):
+                    raise HTTPException(422, f"models.{mk}.{k} must be a number")
+                if not (lo <= v <= hi):
+                    raise HTTPException(422, f"models.{mk}.{k} must be between {lo} and {hi}")
     with db() as con:
         oid = _caller_org(con, admin)
         rules = _auto_usage.clean_settings({**_auto_usage.org_settings(con, oid), **body}, oid)

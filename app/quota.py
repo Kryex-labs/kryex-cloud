@@ -351,7 +351,10 @@ def limits_snapshot(con, user_id, now=None):
                     (select coalesce(sum(tokens_used), 0) from kryex.quota_counters c
                       where c.user_id = p.user_id and c.day = current_date) as today,
                     (select coalesce(array_agg(r.model_key), '{{}}') from kryex.access_requests r
-                      where r.user_id = p.user_id and r.status = 'pending') as pending
+                      where r.user_id = p.user_id and r.status = 'pending') as pending,
+                    coalesce(p.org_id, cast(:dorg as uuid))::text as org,
+                    (select o.settings->'auto_more_usage' from kryex.orgs o
+                      where o.id = coalesce(p.org_id, cast(:dorg as uuid))) as amu
                from kryex.profiles p
                cross join lateral (select coalesce((select e.tier from kryex.entitlements e
                                                      where e.user_id = p.user_id and e.starts_at <= now()
@@ -404,4 +407,5 @@ def limits_snapshot(con, user_id, now=None):
         models.append({"key": r["key"], "display_name": r["name"], "scope": scope, "limit": lim, "used": used,
                        "hours": hrs, "reset_at": reset_at, "mode": pool["mode"] if scope == "pool" else "rolling"})
     return {"tier": tier, "tokens_today": int(meta["today"] or 0), "pool": pool, "models": models,
-            "pending": list(meta["pending"] or [])}
+            "pending": list(meta["pending"] or []), "org_id": meta.get("org") or _DEFAULT_ORG,
+            "auto_more_usage": meta.get("amu")}

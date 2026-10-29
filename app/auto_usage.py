@@ -1,19 +1,23 @@
-"""Automatic extra usage: a request for more of a model is answered on the spot, within the org's rules.
+"""Automatic extra usage ("top-ups"): a request for more of a model is answered on the spot, within the org's rules.
 
 Someone who spends their limit asks for more from Kryex Code (the limit sheet, the 70% strip, Settings > Usage). If their
 org allows it, they get extra tokens right away instead of waiting for an admin:
 
     orgs.settings -> 'auto_more_usage' = {
         "enabled":          true | false,   # default: on for Kryex's own free users (FREE_ORG), off for every other org
-        "extra_percent":    50,             # each grant = this share of their current limit (10-200)
-        "per_day":          1,              # automatic grants per person per 24 hours (1-10); then it goes to an admin
-        "org_daily_tokens": 0               # all automatic grants in the org per 24 hours; 0 = no org-wide budget
+        "extra_percent":    50,             # a top-up = this share of their current limit (10-200) ...
+        "per_day":          1,              # ... at most this many per person per model per 24 hours (1-10)
+        "models":           {"<model key>": {"amount": tokens, "per_day": n}},   # per-model top-ups (override the two above)
+        "org_daily_tokens": 0,              # all top-ups in the org per 24 hours; 0 = no token budget
+        "daily_usd":        0               # what the org's people may cost per UTC day before top-ups pause; 0 = none
     }
 
-A grant is the same thing an admin's "Give extra until it resets" is (quota.add_bonus): extra on the limit that governs the
-model, ending when that limit next resets. The request is resolved as granted by 'auto', audited, and pushed to the
-person's app. Past the rules (a second ask today, the org budget spent, no limit to add to) the request stays with the
-admin exactly as before. Never raises: any problem means "not automatic".
+Kryex's free-users org gets FREE_DEFAULTS when it has set nothing: generous Haiku, small Opus / Sonnet, $60 a day.
+
+A top-up is the same thing an admin's "Give extra until it resets" is (quota.add_bonus): extra on the limit that governs
+the model, ending when that limit next resets. The request is resolved as granted by 'auto', audited, and pushed to the
+person's app. Past the rules (top-ups used up, a budget spent, nothing to add to) the request stays with the admin exactly
+as before. Never raises: any problem means "not automatic".
 """
 import logging
 
@@ -23,23 +27,59 @@ from . import policy as _policy
 
 log = logging.getLogger("kryex.auto_usage")
 
-DEFAULTS = {"extra_percent": 50, "per_day": 1, "org_daily_tokens": 0}
-LIMITS = {"extra_percent": (10, 200), "per_day": (1, 10), "org_daily_tokens": (0, 10**12)}
+DEFAULTS = {"extra_percent": 50, "per_day": 1, "org_daily_tokens": 0, "daily_usd": 0}
+LIMITS = {"extra_percent": (10, 200), "per_day": (1, 10), "org_daily_tokens": (0, 10**12), "daily_usd": (0, 100_000)}
+MODEL_LIMITS = {"amount": (1_000, 10**12), "per_day": (1, 10)}
 MIN_EXTRA = 1_000
 ASK_FROM = 0.7                      # the same point Kryex Code starts offering "Ask for more"
+BUDGET_ALERT_AT = 0.8               # staff hear about the free budget at 80% (and when it is spent)
+
+# Kryex's free users, until staff change it: Haiku is the everyday workhorse, Sonnet / Opus for the bigger pieces.
+FREE_DEFAULTS = {
+    "models": {
+        "kryex/claude-haiku-5-5":  {"amount": 50_000_000, "per_day": 3},
+        "kryex/claude-sonnet-5-5": {"amount": 4_000_000, "per_day": 2},
+        "kryex/claude-opus-5-5":   {"amount": 2_000_000, "per_day": 2},
+    },
+    "daily_usd": 60,
+}
+
+
+def _clean_models(raw) -> dict:
+    out = {}
+    if not isinstance(raw, dict):
+        return out
+    for key, rule in list(raw.items())[:200]:
+        if not isinstance(key, str) or not key.strip() or not isinstance(rule, dict):
+            continue
+        r = {}
+        for k, (lo, hi) in MODEL_LIMITS.items():
+            try:
+                r[k] = max(lo, min(hi, int(rule.get(k))))
+            except (TypeError, ValueError):
+                r = None
+                break
+        if r:
+            out[key.strip()[:200]] = r
+    return out
 
 
 def clean_settings(raw, org_id: str = "") -> dict:
-    """The org's rules with defaults filled in and numbers clamped. `enabled` defaults to on only for the free-users org."""
+    """The org's rules with defaults filled in and numbers clamped. `enabled` defaults to on only for the free-users org,
+    which also gets FREE_DEFAULTS for anything it hasn't set."""
     raw = raw if isinstance(raw, dict) else {}
-    out = {"enabled": bool(raw["enabled"]) if isinstance(raw.get("enabled"), bool) else (org_id == _policy.FREE_ORG)}
+    free = org_id == _policy.FREE_ORG
+    out = {"enabled": bool(raw["enabled"]) if isinstance(raw.get("enabled"), bool) else free}
     for k, d in DEFAULTS.items():
         lo, hi = LIMITS[k]
+        d = FREE_DEFAULTS.get(k, d) if free else d
         try:
             v = int(raw.get(k, d))
         except (TypeError, ValueError):
             v = d
         out[k] = max(lo, min(hi, v))
+    out["models"] = _clean_models(raw["models"]) if isinstance(raw.get("models"), dict) else (
+        _clean_models(FREE_DEFAULTS["models"]) if free else {})
     return out
 
 
@@ -55,9 +95,82 @@ def _resets_text(st) -> str:
     return _quota.reset_text(st)
 
 
+def spent_today_usd(con, org_id: str) -> float:
+    """What the org's people have cost since midnight UTC (the gateway's recorded cost of their calls)."""
+    try:
+        r = con.run("""select coalesce(sum(g.cost_usd), 0) from kryex.gateway_usage g
+                         join kryex.profiles p on p.user_id = g.user_id
+                        where coalesce(p.org_id, cast(:d as uuid)) = cast(:o as uuid)
+                          and g.ts >= date_trunc('day', now() at time zone 'utc') at time zone 'utc'""",
+                    o=org_id, d=_policy.DEFAULT_ORG)
+        return float(r[0][0] or 0)
+    except Exception:
+        return 0.0
+
+
+def _rule_for(rules: dict, model_key: str, base: int) -> tuple:
+    """(amount, per_day) for one top-up of this model."""
+    m = (rules.get("models") or {}).get(model_key)
+    if m:
+        return int(m["amount"]), int(m["per_day"])
+    return max(MIN_EXTRA, round(base * rules["extra_percent"] / 100)), int(rules["per_day"])
+
+
+def _used_today(con, user_id: str, model_key: str) -> int:
+    return int(con.run("""select count(*) from kryex.access_requests
+                           where user_id = cast(:u as uuid) and model_key = :m and resolved_by = 'auto'
+                             and resolved_at > now() - interval '24 hours'""", u=user_id, m=model_key)[0][0])
+
+
+def topup_status(con, user_id: str, org_id: str, model_key: str, st: dict | None = None) -> dict | None:
+    """What the app shows next to a limit: {used, max, amount, left, auto, paused}. None when this org doesn't top up
+    automatically or the model has no limit to add to. `paused`: the org's daily budget is spent (asks go to an admin)."""
+    try:
+        rules = org_settings(con, org_id)
+        if not rules["enabled"]:
+            return None
+        st = st or _quota.states(con, user_id, [model_key])[model_key]
+        if not int(st.get("limit") or 0):
+            return None
+        amount, per_day = _rule_for(rules, model_key, int(st.get("base_limit") or st.get("limit") or 0))
+        used = min(_used_today(con, user_id, model_key), per_day)
+        paused = bool(rules["daily_usd"]) and spent_today_usd(con, org_id) >= rules["daily_usd"]
+        return {"used": used, "max": per_day, "left": per_day - used, "amount": amount,
+                "auto": not paused and used < per_day, "paused": paused}
+    except Exception as e:
+        log.info("top-up status for %s on %s skipped: %s", user_id, model_key, e)
+        return None
+
+
+def topup_statuses(con, user_id: str, org_id: str, model_states: dict, rules: dict | None = None) -> dict:
+    """topup_status for many models at once ({model key: state} -> {model key: status}) in a fixed number of queries,
+    however many models there are (the Usage page polls this). Only models with a limit of their own."""
+    try:
+        rules = rules or org_settings(con, org_id)
+        keys = [k for k, s in model_states.items() if int(s.get("limit") or 0)]
+        if not rules["enabled"] or not keys:
+            return {}
+        used = {r[0]: int(r[1]) for r in con.run(
+            """select model_key, count(*) from kryex.access_requests
+                where user_id = cast(:u as uuid) and model_key = any(:ks) and resolved_by = 'auto'
+                  and resolved_at > now() - interval '24 hours' group by 1""", u=user_id, ks=keys)}
+        paused = bool(rules["daily_usd"]) and spent_today_usd(con, org_id) >= rules["daily_usd"]
+        out = {}
+        for k in keys:
+            s = model_states[k]
+            amount, per_day = _rule_for(rules, k, int(s.get("base_limit") or s.get("limit") or 0))
+            n = min(used.get(k, 0), per_day)
+            out[k] = {"used": n, "max": per_day, "left": per_day - n, "amount": amount,
+                      "auto": not paused and n < per_day, "paused": paused}
+        return out
+    except Exception as e:
+        log.info("top-up statuses for %s skipped: %s", user_id, e)
+        return {}
+
+
 def try_grant(con, user_id: str, org_id: str, model_key: str, request_id: int) -> dict | None:
     """Answer request `request_id` (pending, kind more_usage) automatically if the org's rules allow it.
-    Returns {amount, until, message} when granted, else None (the request stays with the admin)."""
+    Returns {amount, until, message, topups} when granted, else None (the request stays with the admin)."""
     try:
         rules = org_settings(con, org_id)
         if not rules["enabled"]:
@@ -66,13 +179,11 @@ def try_grant(con, user_id: str, org_id: str, model_key: str, request_id: int) -
         limit, used = int(st.get("limit") or 0), int(st.get("used") or 0)
         if not limit or used < limit * ASK_FROM:
             return None                                   # no limit to add to, or plenty left
-        n = con.run("""select count(*) from kryex.access_requests
-                        where user_id = cast(:u as uuid) and resolved_by = 'auto' and resolved_at > now() - interval '24 hours'""",
-                    u=user_id)[0][0]
-        if n >= rules["per_day"]:
-            return None
         base = int(st.get("base_limit") or limit)
-        amount = max(MIN_EXTRA, round(base * rules["extra_percent"] / 100))
+        amount, per_day = _rule_for(rules, model_key, base)
+        n = _used_today(con, user_id, model_key)
+        if n >= per_day:
+            return None
         if rules["org_daily_tokens"]:
             spent = con.run("""select coalesce(sum(r.decided_amount), 0) from kryex.access_requests r
                                  join kryex.profiles p on p.user_id = r.user_id
@@ -81,6 +192,8 @@ def try_grant(con, user_id: str, org_id: str, model_key: str, request_id: int) -
                             o=org_id, d=_policy.DEFAULT_ORG)[0][0]
             if int(spent or 0) + amount > rules["org_daily_tokens"]:
                 return None
+        if rules["daily_usd"] and spent_today_usd(con, org_id) >= rules["daily_usd"]:
+            return None                                   # today's budget is spent: an admin decides
         # The extra and the answered request land together, or not at all.
         tx = _dbtx.begin(con)
         try:
@@ -97,19 +210,21 @@ def try_grant(con, user_id: str, org_id: str, model_key: str, request_id: int) -
             _dbtx.rollback(con, tx)
             raise
         resets = _resets_text(st)
+        left = per_day - n - 1
         message = (f"You've used more than {_quota.fmt_tokens(limit)} tokens, so we've added {_quota.fmt_tokens(amount)} more "
-                   f"to keep you going. Your usage restores at {resets}.")
+                   f"to keep you going ({n + 1} of {per_day} top-ups today). Your usage restores at {resets}.")
         _policy.audit_event(con, "system", "auto_more_usage", "model_request.auto_extra",
                             {"request_id": request_id, "user_id": user_id, "model_key": model_key, "amount": amount,
                              "until": until.isoformat() if hasattr(until, "isoformat") else str(until),
-                             "limit_before": limit, "used": used, "scope": st.get("scope"), "rules": rules}, org_id=org_id)
+                             "limit_before": limit, "used": used, "scope": st.get("scope"),
+                             "topup": n + 1, "topups_per_day": per_day, "rules": rules}, org_id=org_id)
         try:
             _policy.bump_manifest(con, user_id)
             _policy.notify_user_event(user_id, {"type": "model_request", "id": request_id, "status": "granted"})
         except Exception:
             pass
         return {"amount": amount, "until": until.isoformat() if hasattr(until, "isoformat") else str(until),
-                "message": message}
+                "message": message, "topups": {"used": n + 1, "max": per_day, "left": left}}
     except Exception as e:
         log.warning("auto more-usage for %s on %s skipped: %s", user_id, model_key, e)
         return None

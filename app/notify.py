@@ -40,7 +40,8 @@ _TEST_DOMAINS = {"example.com", "example.org", "example.net", "localhost"}
 # Hard cap per recipient per 24 hours, by kind. Dedupe by `ref` handles "the same event twice"; this handles floods.
 CAPS = {"welcome": 1, "new_device": 5, "request_approved": 30, "request_declined": 30, "model_access": 30, "limit_raised": 30, "plan_changed": 10,
         "account_status": 10, "device_revoked": 10, "admin_request": 60, "feedback": 200,
-        "feedback_reply": 30, "connector_incident": 50, "license_tamper": 20, "new_signup": 300, "model_incident": 50}
+        "feedback_reply": 30, "connector_incident": 50, "license_tamper": 20, "new_signup": 300, "model_incident": 50,
+        "limit_reached": 6, "budget_alert": 4}
 
 SENT, SKIPPED, FAILED = "sent", "skipped", "failed"
 
@@ -294,6 +295,13 @@ def new_approval(con, approval_id, user):
         tell_admins(con, org_id, data, ref=f"approval-{approval_id}")
     except Exception as e:
         log.warning("new_approval skipped: %s", e)
+
+
+def limit_reached(email: str, data: dict, ref: str = ""):
+    """A Kryex model's limit is used up for now: what they can still use right away, top-ups, when it restores, and a short
+    guide to which model to use for what (kryex-admin notify-mail.js "limit_reached"). One per model per window (ref)."""
+    if email:
+        send_async("limit_reached", email, data, ref=ref)
 
 
 def plan_changed(email: str, plan: str, until: str = "", source: str = "admin"):

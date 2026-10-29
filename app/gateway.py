@@ -214,6 +214,18 @@ def list_models(user: dict = Depends(license_user)):
                     allowed, default, reason = _effort_scope(spec, r[10], ml, md, policy_levels, free_levels)
                     effort_pub[r[0]] = _effort.public_spec(spec, allowed, default, reason)
     limits = _model_limits([r[0] for r in rows])
+    if FREE_CONTEXT_CAP:
+        try:
+            with db() as con:
+                free_user = _user_org(con, user["sub"]) == _policy.FREE_ORG
+        except Exception:
+            free_user = False
+        if free_user:
+            # Free users: conversations compress before they grow huge (the app compresses relative to this window).
+            for r in rows:
+                if _is_free_model(r[10]):
+                    cur = limits.setdefault(r[0], {})
+                    cur["context_window"] = min(int(cur.get("context_window") or FREE_CONTEXT_CAP), FREE_CONTEXT_CAP)
     return {"object": "list",
             "data": [{"id": r[0], "object": "model", "owned_by": "kryex",
                       "display_name": r[1], **limits.get(r[0], {}),
@@ -337,6 +349,19 @@ def usage_limits(user: dict = Depends(license_user)):
     more. Read live on every call (the desktop's Usage page polls it), in two queries."""
     with db() as con:
         snap = _quota.limits_snapshot(con, user["sub"])
+        # Top-ups per limited model ("1 of 2 used today"), when the person's org tops up automatically.
+        topups = {}
+        if snap is not None:
+            try:
+                # The org and its top-up rules come with the snapshot (still one query for an org without top-ups).
+                from . import auto_usage as _auto_usage
+                rules = _auto_usage.clean_settings(snap.get("auto_more_usage"), snap.get("org_id") or "")
+                if rules["enabled"]:
+                    topups = _auto_usage.topup_statuses(
+                        con, user["sub"], snap["org_id"],
+                        {m["key"]: m for m in snap["models"] if m["limit"] and m["scope"] != "pool"}, rules=rules)
+            except Exception:
+                topups = {}
     if snap is None:
         raise HTTPException(404, "profile not found")
 
@@ -351,7 +376,8 @@ def usage_limits(user: dict = Depends(license_user)):
                  "source": pool["source"], "reset_at": iso(pool["reset_at"])},
         "models": [{"key": m["key"], "display_name": m["display_name"], "scope": m["scope"], "limit": m["limit"],
                     "used": m["used"], "hours": m["hours"], "mode": m["mode"], "reset_at": iso(m["reset_at"]),
-                    "started": m["used"] > 0} for m in snap["models"]],
+                    "started": m["used"] > 0, **({"topups": topups[m["key"]]} if m["key"] in topups else {})}
+                   for m in snap["models"]],
         "pending": snap["pending"],
     }
 
@@ -465,7 +491,13 @@ async def chat_completions(request: Request, user: dict = Depends(license_user))
     user_id   = user["sub"]
 
     with db() as con:
-        rows = [r for r in _allowed_models(con, user_id) if r[0] == model_key]
+        allowed = _allowed_models(con, user_id)
+        # A free user's background work (compression, titles, suggestions, sub-agents -- "kryex_call" from Kryex Code)
+        # runs on the everyday model; the conversation itself stays on the model they picked.
+        if str(body.get("kryex_call") or "") in ("side", "subagent"):
+            model_key = _free_side_model(con, user_id, model_key, allowed)
+            body = dict(body, model=model_key)
+        rows = [r for r in allowed if r[0] == model_key]
         if not rows:
             # 403, not 404: the model EXISTS — the caller just isn't granted
             # it (revoked, or never granted). 404 read as "unknown model" and
@@ -493,6 +525,8 @@ async def chat_completions(request: Request, user: dict = Depends(license_user))
         if st["limit"] and st["used"] >= st["limit"]:
             names = {r[0]: r[1] for r in _allowed_models(con, user_id)}
             blocked = _quota.blocked_response(con, user_id, model_key, names, list(names), st)
+            _limit_reached_extras(con, user, model_key, model_org, st, blocked, names)
+        _free_budget_watch(con)
 
         # Effort level (effort_caps.py). Reasoning fields from the client never reach the upstream
         # as-is; a requested level is clamped to what the model supports and the free/org caps,
@@ -610,6 +644,94 @@ def _shows_thinking(kind, provider, base_url, upstream_model) -> bool:
         return _effort.shows_thinking(route, upstream_model or "", meta, base_url or "")
     except Exception:
         return False
+
+
+# Kryex's free users: background work runs on the everyday model, and conversations are compressed sooner (the window
+# the app is told is capped), which cuts what every call resends without anyone noticing.
+FREE_SIDE_MODEL = os.environ.get("KRYEX_FREE_SIDE_MODEL", "kryex/claude-haiku-5-5")
+FREE_CONTEXT_CAP = int(os.environ.get("KRYEX_FREE_CONTEXT_CAP", "250000") or 0)
+
+
+def _user_org(con, user_id: str) -> str:
+    o = con.run("select coalesce(org_id, cast(:d as uuid))::text from kryex.profiles where user_id = cast(:u as uuid)",
+                u=user_id, d=_DEFAULT_ORG)
+    return o[0][0] if o else _DEFAULT_ORG
+
+
+def _free_side_model(con, user_id: str, model_key: str, allowed) -> str:
+    """The model a free user's background call runs on: FREE_SIDE_MODEL when they are in the free org, the picked
+    model is one of Kryex's free models and the everyday model is available to them; otherwise the picked model."""
+    try:
+        if not FREE_SIDE_MODEL or model_key == FREE_SIDE_MODEL:
+            return model_key
+        picked = next((r for r in allowed if r[0] == model_key), None)
+        if not picked or not _is_free_model(picked[10]) or not any(r[0] == FREE_SIDE_MODEL for r in allowed):
+            return model_key
+        return FREE_SIDE_MODEL if _user_org(con, user_id) == _policy.FREE_ORG else model_key
+    except Exception:
+        return model_key
+
+
+def _limit_reached_extras(con, user: dict, model_key: str, model_org, st: dict, blocked: dict, names: dict) -> None:
+    """A spent limit: the 429 also says where the person stands on top-ups ("1 of 2 used"), and on Kryex's own models
+    they get ONE email per model per window -- what they can still use right now, how to ask for more, when it restores,
+    and a short guide to which model to use for what. Never raises."""
+    try:
+        from . import auto_usage as _auto_usage
+        uid = user["sub"]
+        o = con.run("select coalesce(org_id, cast(:d as uuid))::text, email from kryex.profiles where user_id = cast(:u as uuid)",
+                    u=uid, d=_DEFAULT_ORG)
+        org_id, email = (o[0][0], o[0][1] or "") if o else (_DEFAULT_ORG, "")
+        tu = _auto_usage.topup_status(con, uid, org_id, model_key, st)
+        if tu:
+            blocked["topups"] = tu
+        if not _is_free_model(model_org):
+            return
+        guide = []
+        for k, s2 in _quota.states(con, uid, list(names)).items():
+            lim = int(s2.get("limit") or 0)
+            guide.append({"name": names.get(k, k), "limit": lim, "unlimited": not lim,
+                          "left": max(0, lim - int(s2.get("used") or 0)) if lim else None, "current": k == model_key})
+        guide.sort(key=lambda g: (g["current"], -(g["limit"] or 10**15)))
+        _notify.limit_reached(email or user.get("email") or "", {
+            "model": names.get(model_key, model_key), "limit": int(st.get("limit") or 0),
+            "reset_at": st["reset_at"].isoformat() if hasattr(st.get("reset_at"), "isoformat") else str(st.get("reset_at") or ""),
+            "alternatives": [{"name": a["display_name"], "left": a.get("remaining"), "unlimited": bool(a.get("unlimited"))}
+                             for a in (blocked.get("alternatives") or [])],
+            "topups": tu, "models": guide[:6]},
+            ref=f"limit-{model_key}-{str(st.get('reset_at'))[:13]}")
+    except Exception as e:
+        log.info("limit-reached extras for %s skipped: %s", model_key, e)
+
+
+_BUDGET_CHECK = {"at": 0.0}
+_BUDGET_EVERY_S = 120
+
+
+def _free_budget_watch(con) -> None:
+    """Kryex staff hear when the free users' daily budget (auto_more_usage.daily_usd on the free org) passes 80% and
+    when it is spent -- once each per UTC day (the email log dedupes), checked at most every 2 minutes per instance."""
+    now = time.time()
+    if now - _BUDGET_CHECK["at"] < _BUDGET_EVERY_S:
+        return
+    _BUDGET_CHECK["at"] = now
+    try:
+        from . import auto_usage as _auto_usage
+        rules = _auto_usage.org_settings(con, _policy.FREE_ORG)
+        budget = rules.get("daily_usd") or 0
+        if not budget:
+            return
+        spent = _auto_usage.spent_today_usd(con, _policy.FREE_ORG)
+        level = 100 if spent >= budget else 80 if spent >= budget * _auto_usage.BUDGET_ALERT_AT else 0
+        if not level:
+            return
+        from .feedback_api import NOTIFY_TO
+        day = datetime.now(timezone.utc).date().isoformat()
+        for addr in NOTIFY_TO:
+            _notify.send_async("budget_alert", addr, {"spent": round(spent, 2), "budget": budget, "level": level, "day": day},
+                               ref=f"free-budget-{day}-{level}")
+    except Exception as e:
+        log.info("free budget watch skipped: %s", e)
 
 
 def _is_free_model(model_org) -> bool:
