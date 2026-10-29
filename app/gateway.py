@@ -215,9 +215,14 @@ def list_models(user: dict = Depends(license_user)):
                     effort_pub[r[0]] = _effort.public_spec(spec, allowed, default, reason)
     limits = _model_limits([r[0] for r in rows])
     if FREE_CONTEXT_CAP:
+        own_cap = 0
         try:
             with db() as con:
                 free_user = _user_org(con, user["sub"]) == _policy.FREE_ORG
+                # A person Kryex gave more room (profiles.settings.kryex_code.context_window), e.g. a valued tester.
+                oc = con.run("""select settings->'kryex_code'->>'context_window' from kryex.profiles
+                                 where user_id = cast(:u as uuid)""", u=user["sub"])
+                own_cap = int(oc[0][0]) if oc and str(oc[0][0] or "").isdigit() else 0
         except Exception:
             free_user = False
         if free_user:
@@ -226,10 +231,11 @@ def list_models(user: dict = Depends(license_user)):
             if default_key:
                 limits.setdefault(default_key, {})["default"] = True
             # Free users: conversations compress before they grow huge (the app compresses relative to this window).
+            cap = max(FREE_CONTEXT_CAP, own_cap)
             for r in rows:
                 if _is_free_model(r[10]):
                     cur = limits.setdefault(r[0], {})
-                    cur["context_window"] = min(int(cur.get("context_window") or FREE_CONTEXT_CAP), FREE_CONTEXT_CAP)
+                    cur["context_window"] = min(int(cur.get("context_window") or FREE_CONTEXT_CAP), cap)   # never above what the model declares
     return {"object": "list",
             "data": [{"id": r[0], "object": "model", "owned_by": "kryex",
                       "display_name": r[1], **limits.get(r[0], {}),
