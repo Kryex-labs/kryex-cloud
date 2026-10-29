@@ -41,7 +41,7 @@ _TEST_DOMAINS = {"example.com", "example.org", "example.net", "localhost"}
 CAPS = {"welcome": 1, "new_device": 5, "request_approved": 30, "request_declined": 30, "model_access": 30, "limit_raised": 30, "plan_changed": 10,
         "account_status": 10, "device_revoked": 10, "admin_request": 60, "feedback": 200,
         "feedback_reply": 30, "connector_incident": 50, "license_tamper": 20, "new_signup": 300, "model_incident": 50,
-        "limit_reached": 6, "budget_alert": 4}
+        "limit_reached": 6, "budget_alert": 4, "device_blocked": 3, "device_rule_block": 100}
 
 SENT, SKIPPED, FAILED = "sent", "skipped", "failed"
 
@@ -308,8 +308,10 @@ def plan_changed(email: str, plan: str, until: str = "", source: str = "admin"):
     send_async("plan_changed", email, {"plan": plan, "until": until, "source": source})
 
 
-def account_status(email: str, status: str, ref: str = ""):
-    send_async("account_status", email, {"status": status})
+def account_status(email: str, status: str, ref: str = "", reason: str = ""):
+    """Suspended / active again. `reason` (optional, staff's words) is said in the email, with how to reach support."""
+    send_async("account_status", email, {"status": status, "reason": (reason or "")[:500],
+                                         "support": os.environ.get("KRYEX_SUPPORT_EMAIL", "support@kryexlabs.com")}, ref=ref)
 
 
 def device_revoked(email: str, label: str):

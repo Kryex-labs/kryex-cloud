@@ -132,14 +132,24 @@ def _add_block(con, kind: str, value: str, reason: str, actor: str) -> None:
 
 
 # ── actions ────────────────────────────────────────────────────────────────
-def set_suspended(con, user_id: str, suspended: bool, actor: str) -> dict:
+def set_suspended(con, user_id: str, suspended: bool, actor: str, reason: str = "") -> dict:
     p = _person(con, user_id)
     if not p["has_profile"]:
         raise HTTPException(409, "This account never signed in to Kryex Code, so there is nothing to suspend.")
+    was = con.run("select status from kryex.profiles where user_id = cast(:u as uuid)", u=user_id)
     con.run("update kryex.profiles set status = :s where user_id = cast(:u as uuid)",
             s="suspended" if suspended else "active", u=user_id)
-    _audit(con, actor, "platform.account.suspended" if suspended else "platform.account.reactivated", p, {})
-    return {"ok": True, "status": "suspended" if suspended else "active"}
+    _audit(con, actor, "platform.account.suspended" if suspended else "platform.account.reactivated", p,
+           {"reason": (reason or "")[:300]})
+    # The person hears it from Kryex, with the reason staff gave and how to reach support (only on a real change).
+    new = "suspended" if suspended else "active"
+    if not was or was[0][0] != new:
+        try:
+            from . import notify as _notify
+            _notify.account_status(p.get("email") or "", new, reason=reason or "")
+        except Exception:
+            pass
+    return {"ok": True, "status": new}
 
 
 def revoke_access(con, user_id: str, actor: str, reason: str = "") -> dict:

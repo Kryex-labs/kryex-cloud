@@ -180,9 +180,9 @@ def account_action(user_id: str, action: str, body: AccountActionBody | None = N
     actor = admin.get("email") or "platform"
     with db() as con:
         if action == "suspend":
-            return user_admin.set_suspended(con, uid, True, actor)
+            return user_admin.set_suspended(con, uid, True, actor, b.reason)
         if action == "reactivate":
-            return user_admin.set_suspended(con, uid, False, actor)
+            return user_admin.set_suspended(con, uid, False, actor, b.reason)
         if action == "revoke-access":
             return user_admin.revoke_access(con, uid, actor, b.reason)
         if action == "block":

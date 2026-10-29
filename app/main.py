@@ -776,6 +776,12 @@ def license_exchange(body: ExchangeBody | None = None,
                 so = []
             if so and so[0][0] and (not sid or sid == so[0][0]):
                 raise HTTPException(401, "This device was signed out of your Kryex account. Sign in again to continue.")
+        # Kryex's free plan: one account per computer, and a suspended account's computer stays off it (app/device_rule.py).
+        # Checked before this computer is registered to the account; the message is shown to the person as-is.
+        from . import device_rule as _device_rule
+        _dev_msg = _device_rule.check(con, user, device_id, ip, org_id)
+        if _dev_msg:
+            raise HTTPException(403, _dev_msg)
         is_new_device = _register_device(con, user["user_id"], device_id, b.model_dump(), ip)
         if device_id:
             try:
