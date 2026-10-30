@@ -68,13 +68,15 @@ def _fingerprint(kind, user_id, evidence):
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]
 
 
-def _finding(kind, severity, user_id, email, summary, detail, evidence):
+def _finding(kind, severity, user_id, email, summary, detail, evidence, key=None):
+    """key: what identifies the finding when the evidence keeps changing (a growing count) -- defaults to the
+    evidence itself."""
     return {
         "kind": kind, "severity": severity,
         "user_id": user_id, "email": email,
         "summary": summary, "detail": detail,
         "evidence": evidence,
-        "fingerprint": _fingerprint(kind, user_id or email, evidence),
+        "fingerprint": _fingerprint(kind, user_id or email, evidence if key is None else key),
     }
 
 
@@ -235,24 +237,60 @@ def revoked_device_retry(con, org_id: str, hours: int) -> list:
     has not been told to stop trying, or someone actively working around the
     revocation.
     """
-    rows = con.run(
-        """select actor_id, payload->>'device_id' as device_id,
-                  payload->>'ip' as ip, ts
-             from kryex.audit_events
-            where org_id = cast(:org as uuid)
-              and kind = 'auth.token_issued.blocked'
-              and ts > now() - make_interval(hours => :hrs)
-            order by ts desc""",
-        org=org_id, hrs=hours)
-
+    # ONE finding per person and device, however many times it retried: a client that keeps retrying used to put a
+    # new HIGH card on the page for every single attempt (hundreds a day). The fingerprint (what an acknowledgement
+    # keys on) is the person + device + the day it started, so a growing count doesn't resurface an acknowledged one.
+    # Refusals by the free plan's one-account-per-computer rule share the audit kind but carry a `reason` -- nobody
+    # revoked anything there; free_device_rule() below reports those.
+    rows = _blocked_groups(con, org_id, hours, rule=False)
     return [
         _finding(
             "revoked_device_retry", SEVERITY_HIGH, None, actor_id,
-            "Retried a revoked device",
-            f"A sign-in was attempted on device {device_id[:12]}… "
-            f"({ip or 'unknown IP'}), which an admin has revoked.",
-            {"device_id": device_id, "ip": ip, "ts": str(ts)})
-        for actor_id, device_id, ip, ts in rows
+            "Retried a revoked device" + (f" ({n}×)" if n > 1 else ""),
+            f"{n} sign-in attempt{'s' if n != 1 else ''} on device {(device_id or '')[:12]}… "
+            f"({', '.join(ips) or 'unknown IP'}), which an admin has revoked, between {first_ts} and {last_ts}.",
+            {"device_id": device_id, "count": n, "ips": ips, "first_ts": str(first_ts), "last_ts": str(last_ts)},
+            key={"device_id": device_id, "since": str(first_ts)[:10]})
+        for actor_id, device_id, n, ips, first_ts, last_ts, _reason in rows
+    ]
+
+
+def _blocked_groups(con, org_id: str, hours: int, rule: bool) -> list:
+    """auth.token_issued.blocked events grouped by person + device (+ reason): real revocations (no reason) when
+    rule is False, the free plan's device-rule refusals when True."""
+    rows = con.run(
+        f"""select actor_id, payload->>'device_id', count(*),
+                   array_remove(array_agg(distinct payload->>'ip'), null), min(ts), max(ts),
+                   coalesce(payload->>'reason', '')
+              from kryex.audit_events
+             where org_id = cast(:org as uuid)
+               and kind = 'auth.token_issued.blocked'
+               and ts > now() - make_interval(hours => :hrs)
+               and payload->>'reason' is {'not ' if rule else ''}null
+             group by actor_id, payload->>'device_id', coalesce(payload->>'reason', '')
+             order by max(ts) desc""",
+        org=org_id, hrs=hours)
+    return [(a, d, int(n), sorted(ips or [])[:5], f, l, r) for a, d, n, ips, f, l, r in rows]
+
+
+_RULE_TEXT = {"second_account": "another free account already uses this computer",
+              "device_suspended": "an account that used this computer is suspended"}
+
+
+def free_device_rule(con, org_id: str, hours: int) -> list:
+    """The free plan's one-account-per-computer rule (app/device_rule.py) refused a sign-in. Not a revoked device
+    and not necessarily abuse (a family computer, an old test account): MEDIUM, one finding per person + device."""
+    rows = _blocked_groups(con, org_id, hours, rule=True)
+    return [
+        _finding(
+            "free_device_rule", SEVERITY_MEDIUM, None, actor_id,
+            "Free plan: sign-in refused on a shared computer" + (f" ({n}×)" if n > 1 else ""),
+            f"{actor_id} was refused on device {(device_id or '')[:12]}… because {_RULE_TEXT.get(reason, reason)} "
+            f"({n} attempt{'s' if n != 1 else ''}, {', '.join(ips) or 'unknown IP'}, {first_ts} – {last_ts}).",
+            {"device_id": device_id, "reason": reason, "count": n, "ips": ips,
+             "first_ts": str(first_ts), "last_ts": str(last_ts)},
+            key={"device_id": device_id, "reason": reason, "since": str(first_ts)[:10]})
+        for actor_id, device_id, n, ips, first_ts, last_ts, reason in rows
     ]
 
 
@@ -325,7 +363,7 @@ def denial_spike(con, org_id: str, hours: int) -> list:
 
 _DETECTORS = [
     concurrent_devices, ip_churn, new_device_burst,
-    revoked_device_retry, denial_spike, license_tamper,
+    revoked_device_retry, free_device_rule, denial_spike, license_tamper,
 ]
 
 

@@ -2,7 +2,7 @@
 
 Checked when a computer asks for a license (/license/exchange: every sign-in and every renewal), BEFORE the device is
 registered to the account, and only for Kryex's own free users (the free-users org; admins and staff are never
-stopped). Two rules, by the device id Kryex Code sends:
+stopped, nor are the computers listed in KRYEX_DEVICE_RULE_EXEMPT_DEVICES). Two rules, by the device id Kryex Code sends:
 
   * device_suspended   another account that used this computer is suspended -> no free account works on it
   * second_account     another free account already uses this computer (and got there first) -> this one is refused
@@ -18,6 +18,11 @@ import os
 log = logging.getLogger("kryex.device_rule")
 
 SUPPORT = os.environ.get("KRYEX_SUPPORT_EMAIL", "support@kryexlabs.com")
+# Computers the rule never judges: Kryex's own development machines, where test accounts are created on purpose.
+# By device id (the id Kryex Code sends), not IP -- a laptop on mobile data changes IP several times a day.
+# Comma-separated, set on the server (e.g. KRYEX_DEVICE_RULE_EXEMPT_DEVICES=1413ea33...,abcd...).
+def _exempt_devices() -> set:
+    return {d.strip().lower() for d in os.environ.get("KRYEX_DEVICE_RULE_EXEMPT_DEVICES", "").split(",") if d.strip()}
 MESSAGES = {
     "device_suspended": ("This computer was used by a Kryex account that has been suspended, so it can't be used with "
                          f"Kryex's free plan. If you think this is a mistake, email {SUPPORT} and we'll look into it."),
@@ -65,6 +70,8 @@ def check(con, user: dict, device_id: str, ip: str, org_id: str) -> str | None:
         from . import policy as _policy
         if not device_id or (org_id or _policy.DEFAULT_ORG) != _policy.FREE_ORG:
             return None
+        if device_id.strip().lower() in _exempt_devices():
+            return None
         uid, email = str(user["user_id"]), str(user.get("email") or "")
         if _is_staff(con, uid, email):
             return None
@@ -106,11 +113,21 @@ def _record(con, user: dict, device_id: str, ip: str, reason: str, other, others
     uid, email = str(user["user_id"]), str(user.get("email") or "")
     day = datetime.now(timezone.utc).date().isoformat()
     try:
-        _policy.audit_event(con, "user", email, "auth.token_issued.blocked",
-                            {"device_id": device_id, "ip": ip, "reason": reason, "other_user": other[0],
-                             "other_status": other[2]}, org_id=_policy.FREE_ORG)
+        # One audit row per person + computer + reason every 10 minutes: an app that keeps retrying the refused
+        # sign-in (0.2.33 and older did, many times a minute) must not flood the audit log and the Security page.
+        recent = con.run("""select 1 from kryex.audit_events
+                             where kind = 'auth.token_issued.blocked' and actor_id = :e
+                               and payload->>'device_id' = :d and payload->>'reason' = :r
+                               and ts > now() - interval '10 minutes' limit 1""", e=email, d=device_id, r=reason)
     except Exception:
-        pass
+        recent = []
+    if not recent:
+        try:
+            _policy.audit_event(con, "user", email, "auth.token_issued.blocked",
+                                {"device_id": device_id, "ip": ip, "reason": reason, "other_user": other[0],
+                                 "other_status": other[2]}, org_id=_policy.FREE_ORG)
+        except Exception:
+            pass
     try:
         _notify.send_async("device_blocked", email, {"reason": reason, "other": mask(other[1]), "message": msg,
                                                      "support": SUPPORT}, ref=f"device-block-{uid}-{device_id[:16]}-{reason}-{day}")
