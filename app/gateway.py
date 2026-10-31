@@ -1249,6 +1249,10 @@ def _proxy_openai(body, base_url, upstream_model, api_key, user_id, model_key, t
 # translation path back into OpenAI's tool_calls shape either. Confirmed live
 # against production before writing this fix — see the code review that
 # reproduced it with a real request.
+# Desktop tools whose input is shown live while the model writes it.
+_EAGER_INPUT_TOOLS = frozenset({"create_artifact"})
+
+
 def _openai_tools_to_anthropic(tools):
     out = []
     for t in tools or []:
@@ -1541,6 +1545,16 @@ def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
         up["temperature"] = body["temperature"]
     if body.get("tools"):
         up["tools"] = _openai_tools_to_anthropic(body["tools"])
+        # Kryex Artifacts stream into the desktop pane as they are written.
+        # Without eager_input_streaming Anthropic buffers a tool's large
+        # string parameter (the page's whole HTML) until it is complete, so
+        # the page only appeared at the end. Documented as stable on the
+        # Claude API, Google Cloud and Microsoft Foundry; other Anthropic-
+        # compatible upstreams keep standard buffered streaming.
+        _bu = (base_url or "").lower()
+        if up["stream"] and ("anthropic.com" in _bu or ".azure." in _bu or "aiplatform.googleapis.com" in _bu):
+            up["tools"] = [dict(t, eager_input_streaming=True) if t.get("name") in _EAGER_INPUT_TOOLS else t
+                           for t in up["tools"]]
         choice = _openai_tool_choice_to_anthropic(body.get("tool_choice"))
         if choice:
             up["tool_choice"] = choice
