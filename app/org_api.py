@@ -2843,7 +2843,7 @@ def audit_public_key(admin: dict = Depends(admin_auth)):
 # picking another value would give). Every query is pinned to the caller's org by
 # _caller_org; user input only ever travels as bind parameters -- the SQL text below is built
 # from fixed fragments chosen by which filters are present, never from the values themselves.
-AUDIT_GROUPS = ("tool", "access", "connection", "approval", "mcp", "connector", "other")
+AUDIT_GROUPS = ("tool", "access", "connection", "approval", "mcp", "connector", "artifact", "other")
 AUDIT_ACTOR_KINDS = ("agent", "admin", "user", "system")
 AUDIT_SEARCH_MAX = 500
 AUDIT_EXACT_TOTAL_MAX = 50_000      # count exactly up to here; beyond it, the planner's estimate
@@ -2858,6 +2858,7 @@ _AU_GROUP = """(case when starts_with(e.kind, 'tool.') then 'tool'
        when starts_with(e.kind, 'approval.') then 'approval'
        when e.kind ~ '^mcp_(connection|tool|tier|user_tools)\\.' then 'mcp'
        when starts_with(e.kind, 'connector.') then 'connector'
+       when starts_with(e.kind, 'artifact.') or starts_with(e.kind, 'artifact_policy.') then 'artifact'
        else 'other' end)"""
 # Same as the console's isDenial().
 _AU_DENY = "(lower(coalesce(e.payload->>'decision', '')) in ('deny', 'denied', 'denied_by_policy'))"

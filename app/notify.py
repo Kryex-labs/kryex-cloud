@@ -41,7 +41,8 @@ _TEST_DOMAINS = {"example.com", "example.org", "example.net", "localhost"}
 CAPS = {"welcome": 1, "new_device": 5, "request_approved": 30, "request_declined": 30, "model_access": 30, "limit_raised": 30, "plan_changed": 10,
         "account_status": 10, "device_revoked": 10, "admin_request": 60, "feedback": 200,
         "feedback_reply": 30, "connector_incident": 50, "license_tamper": 20, "new_signup": 300, "model_incident": 50,
-        "limit_reached": 6, "budget_alert": 4, "device_blocked": 3, "device_rule_block": 100}
+        "limit_reached": 6, "budget_alert": 4, "device_blocked": 3, "device_rule_block": 100,
+        "artifact_shared": 40}
 
 SENT, SKIPPED, FAILED = "sent", "skipped", "failed"
 

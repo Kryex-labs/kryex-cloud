@@ -1050,6 +1050,10 @@ app.include_router(_own_key_usage.router)   # /v1/usage/own-key: own-key call me
 from . import org_search as _org_search  # noqa: E402
 app.include_router(_org_search.router)        # /v1/search: web search with the org's key
 app.include_router(_org_search.admin_router)  # /admin/web-search
+from . import artifacts as _artifacts  # noqa: E402
+app.include_router(_artifacts.member_router)  # /v1/artifacts: Kryex Code shares an artifact (migration 062)
+app.include_router(_artifacts.public_router)  # /v1/shared/{token}: the artifact viewer page
+app.include_router(_artifacts.router)         # /admin/artifacts: shares + sharing policy
 
 from . import background as _background  # noqa: E402
 # /internal/tasks/notify + /internal/jobs/<name>: Cloud Tasks / Cloud Scheduler on Cloud Run
