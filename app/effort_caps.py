@@ -489,6 +489,15 @@ def gemini_include_thoughts(model_id: str, thinking_config: dict | None) -> dict
 
 
 _THINKING_NAMES = re.compile(r"qwen3|qwq|deepseek|(^|[-_/:])r1([-_:.]|$)|gpt-oss|thinking|reasoner|grok-3-mini", re.I)
+# Qwen3-Coder (480B, 30B, Next) and the Qwen3 "-instruct" releases have no thinking mode at all: claiming they show
+# thinking promised something that never appears.
+_NO_THINKING_NAMES = re.compile(r"qwen3[^/]*(coder|instruct)", re.I)
+
+
+def _thinks_by_name(m: str) -> bool:
+    if _NO_THINKING_NAMES.search(m) and "thinking" not in m.lower():
+        return False
+    return bool(_THINKING_NAMES.search(m))
 
 
 def shows_thinking(route: str, model_id: str, openrouter_meta: dict | None = None, base_url: str = "") -> bool:
@@ -508,12 +517,12 @@ def shows_thinking(route: str, model_id: str, openrouter_meta: dict | None = Non
     if r == "openrouter" or "openrouter.ai" in host:
         if openrouter_meta:
             return bool(openrouter_spec(openrouter_meta))
-        return bool(_THINKING_NAMES.search(m) or re.match(r"^gemini-(2\.5|3)", m))
+        return bool(_thinks_by_name(m) or re.match(r"^gemini-(2\.5|3)", m))
     if r in ("openai", "azure-openai") or "api.openai.com" in host or "generativelanguage.googleapis.com" in host:
         return False
     if r == "deepseek" or "api.deepseek.com" in host:
         return True
-    return bool(_THINKING_NAMES.search(m))
+    return _thinks_by_name(m)
 
 
 # ── provider said no ─────────────────────────────────────────────────────────

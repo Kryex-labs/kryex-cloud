@@ -2187,9 +2187,25 @@ def manifest_stream(user: dict = Depends(license_user)):
         except Exception:
             return None
 
+    def app_version_event(sent: str):
+        """The newest Kryex Code release when it differs from what this stream last told the app (app/releases.py):
+        a running app hears about a release within minutes instead of at its next 6-hourly check."""
+        try:
+            from . import releases as _rel
+            rel = _rel.latest_desktop()
+        except Exception:
+            rel = None
+        if not rel or rel.get("version") == sent:
+            return None
+        return rel
+
     def pump():
         seen = version()
-        started = last_check = time.time()
+        started = last_check = last_rel_check = time.time()
+        rel = app_version_event("")
+        sent_rel = rel["version"] if rel else ""
+        if rel:
+            yield f"data: {json.dumps({'type': 'app_version', **rel})}\n\n"
         try:
             while True:
                 try:
@@ -2211,6 +2227,12 @@ def manifest_stream(user: dict = Depends(license_user)):
                         if v is not None and seen is not None and v != seen:
                             seen = v
                             yield 'data: {"type": "changed"}\n\n'
+                    if time.time() - last_rel_check >= 60:
+                        last_rel_check = time.time()
+                        rel = app_version_event(sent_rel)
+                        if rel:
+                            sent_rel = rel["version"]
+                            yield f"data: {json.dumps({'type': 'app_version', **rel})}\n\n"
                     continue
                 if ev.get("type") == "changed":
                     seen = version() or seen
