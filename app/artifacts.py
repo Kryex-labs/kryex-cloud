@@ -7,7 +7,9 @@ working) shows that snapshot until the owner updates, resets or stops it, or the
 Who can see a share is the owner's choice, inside the organization's sharing policy:
 
     private  only the owner           people  invited emails, signed in with that email
-    org      anyone in the owner's organization (never in the free-users org, whose members are strangers)
+    org      anyone in the owner's organization: their Kryex account is in it, their email domain is one the
+             organization proved it owns (DNS), or the organization has invited them (viewer_orgs). Never in the
+             free-users org, whose members are strangers
     public   anyone with the link (view only)
 
 Every share inherits, and is re-checked against on EVERY view (so a change takes effect on links that already exist):
@@ -142,8 +144,10 @@ def _check_emails(emails: list, owner_email: str, pol: dict) -> list:
     return out
 
 
-def _account_ok(con, user_id: str | None, email: str) -> bool:
-    """An active Kryex account that isn't on the block list (owner of a share, or a signed-in viewer)."""
+def _account_ok(con, user_id: str | None, email: str, need_profile: bool = True) -> bool:
+    """An active Kryex account that isn't on the block list. Owners always need an active Kryex profile; a viewer
+    (need_profile=False) may be someone signed in who hasn't used Kryex Code yet -- refused only if blocked or
+    suspended."""
     from . import user_admin as _ua
     try:
         if email and _ua.is_blocked(db, email):
@@ -153,7 +157,9 @@ def _account_ok(con, user_id: str | None, email: str) -> bool:
     if not user_id:
         return True
     rows = con.run("select coalesce(status, 'active') from kryex.profiles where user_id = cast(:u as uuid)", u=user_id)
-    return bool(rows) and rows[0][0] == "active"
+    if not rows:
+        return not need_profile
+    return rows[0][0] == "active"
 
 
 # ── helpers ──────────────────────────────────────────────────────────────────
@@ -344,6 +350,38 @@ def member_unshare(artifact_id: str, user: dict = Depends(license_user)):
 
 
 # ── Viewer (public) ──────────────────────────────────────────────────────────
+def viewer_orgs(con, viewer: dict) -> set:
+    """Every organization this signed-in person belongs to for "Anyone at <organization>" links:
+        • the organization their Kryex account is in
+        • an organization that has PROVEN it owns their email domain (DNS-verified, kryex.sso_domains) -- so
+          everyone with a company address can open company links, even before they first use Kryex Code
+        • an organization that has invited their email and is waiting for them (kryex.pending_org_invites)
+    The free-users organization never counts: its members are strangers to each other."""
+    out = set()
+    email = (viewer.get("email") or "").strip().lower()
+    try:
+        r = con.run("select org_id::text from kryex.profiles where user_id = cast(:u as uuid)", u=viewer.get("user_id"))
+        if r and r[0][0]:
+            out.add(r[0][0])
+    except Exception:
+        pass
+    if "@" in email:
+        dom = email.rsplit("@", 1)[1]
+        try:
+            for (o,) in con.run("select org_id::text from kryex.sso_domains where domain = :d and verified_at is not null",
+                                d=dom):
+                out.add(o)
+        except Exception:
+            pass
+        try:
+            for (o,) in con.run("select org_id::text from kryex.pending_org_invites where lower(email) = :e", e=email):
+                out.add(o)
+        except Exception:
+            pass
+    out.discard(_policy.FREE_ORG)
+    return out
+
+
 def _viewer(con, authorization: str, access: str):
     """The signed-in viewer for a restricted share, or 401 asking them to sign in. Never reveals the title."""
     if not authorization.startswith("Bearer "):
@@ -352,7 +390,7 @@ def _viewer(con, authorization: str, access: str):
         viewer = verify_supabase_bearer(authorization[7:])
     except HTTPException:
         raise HTTPException(401, {"sign_in": True, "access": access, "expired": True})
-    if not _account_ok(con, viewer.get("user_id"), (viewer.get("email") or "").lower()):
+    if not _account_ok(con, viewer.get("user_id"), (viewer.get("email") or "").lower(), need_profile=False):
         raise HTTPException(403, "This Kryex account can't open shared artifacts.")
     return viewer
 
@@ -386,8 +424,7 @@ def view_shared(token: str, authorization: str = Header(default="")):
             if not allowed and access == "people":
                 allowed = vemail in [e.lower() for e in (emails or [])]
             if not allowed and access == "org":
-                vo = con.run("select org_id::text from kryex.profiles where user_id = cast(:u as uuid)", u=viewer["user_id"])
-                allowed = bool(vo and vo[0][0] == oid)
+                allowed = oid in viewer_orgs(con, viewer)
             if not allowed:
                 raise HTTPException(403, f"You're signed in as {vemail}, which doesn't have access to this artifact.")
         con.run("update kryex.artifact_shares set views = views + 1, last_viewed_at = now() where id = cast(:i as uuid)",
@@ -408,18 +445,17 @@ def listed_for_viewer(authorization: str = Header(default="")):
     with db() as con:
         viewer = _viewer(con, authorization, "people")
         vemail = (viewer.get("email") or "").lower()
-        vo = con.run("select org_id::text from kryex.profiles where user_id = cast(:u as uuid)", u=viewer["user_id"])
-        void = vo[0][0] if vo else None
+        orgs = sorted(viewer_orgs(con, viewer)) or [_policy.FREE_ORG]
         rows = con.run("""select s.token, s.title, s.access, s.owner_email, s.updated_at, s.expires_at, s.org_id::text,
                                  s.owner_id::text, s.listed, s.emails, coalesce(p.status, 'deleted')
                           from kryex.artifact_shares s left join kryex.profiles p on p.user_id = s.owner_id
                           where s.revoked_at is null and s.access <> 'private' and (
                                 lower(s.owner_email) = :e
                              or (s.access = 'people' and :e = any(s.emails))
-                             or (s.listed and s.access in ('org', 'public') and s.org_id = cast(:o as uuid)
+                             or (s.listed and s.access in ('org', 'public') and s.org_id::text = any(:os)
                                  and s.org_id <> cast(:free as uuid)))
                           order by s.updated_at desc limit 300""",
-                       e=vemail, o=void or _policy.FREE_ORG, free=_policy.FREE_ORG)
+                       e=vemail, os=orgs, free=_policy.FREE_ORG)
         pols: dict = {}
         out = {"mine": [], "shared_with_me": [], "organization": []}
         now = _now()
