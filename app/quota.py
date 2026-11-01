@@ -354,7 +354,8 @@ def limits_snapshot(con, user_id, now=None):
                       where r.user_id = p.user_id and r.status = 'pending') as pending,
                     coalesce(p.org_id, cast(:dorg as uuid))::text as org,
                     (select o.settings->'auto_more_usage' from kryex.orgs o
-                      where o.id = coalesce(p.org_id, cast(:dorg as uuid))) as amu
+                      where o.id = coalesce(p.org_id, cast(:dorg as uuid))) as amu,
+                    p.settings->'free_models' as fm
                from kryex.profiles p
                cross join lateral (select coalesce((select e.tier from kryex.entitlements e
                                                      where e.user_id = p.user_id and e.starts_at <= now()
@@ -408,4 +409,4 @@ def limits_snapshot(con, user_id, now=None):
                        "hours": hrs, "reset_at": reset_at, "mode": pool["mode"] if scope == "pool" else "rolling"})
     return {"tier": tier, "tokens_today": int(meta["today"] or 0), "pool": pool, "models": models,
             "pending": list(meta["pending"] or []), "org_id": meta.get("org") or _DEFAULT_ORG,
-            "auto_more_usage": meta.get("amu")}
+            "auto_more_usage": meta.get("amu"), "free_models": meta.get("fm") or {}}

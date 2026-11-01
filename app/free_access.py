@@ -53,13 +53,22 @@ MESSAGES = {
                           "client. " + _OWN_KEY + " Think this is a mistake? Email " + SUPPORT + "."),
     "staff": ("Kryex Labs switched off Kryex's free models for this account. " + _OWN_KEY +
               " Questions? Email " + SUPPORT + "."),
+    # app/free_guard.py: an account that kept flooding the free models after being told to slow down. {until} is UTC.
+    "rate_abuse": ("Kryex's free models are paused on this account until {until}, because it kept sending requests far "
+                   "faster than Kryex Code does, even after being asked to slow down. " + _OWN_KEY +
+                   " If you were just using Kryex Code, email " + SUPPORT + " and tell us: that shouldn't happen."),
+    "rate_abuse_repeat": ("Kryex's free models are switched off on this account until Kryex Labs looks at it, because it "
+                          "flooded them again after being paused twice this week. " + _OWN_KEY +
+                          " Email " + SUPPORT + " to sort it out."),
 }
 REASON_LABELS = {"second_account": "Computer already had a free account",
                  "device_suspended": "Computer used by a suspended account",
                  "network_blocked": "Network on the block list",
                  "network_limit": "Too many new free accounts on one network",
                  "unofficial_client": "Created from a client that isn't Kryex Code",
-                 "staff": "Switched off by Kryex Labs"}
+                 "staff": "Switched off by Kryex Labs",
+                 "rate_abuse": "Paused: kept flooding the free models",
+                 "rate_abuse_repeat": "Off: flooded the free models again after two pauses"}
 
 
 # ── Kryex Code only ──────────────────────────────────────────────────────────
@@ -118,10 +127,31 @@ def get(con, user_id: str) -> dict:
         return {}
 
 
-def message(st: dict) -> str:
+def active(st: dict) -> bool:
+    """The free models are off right now: switched off, and not a pause whose time has passed."""
     if not st or not st.get("off"):
+        return False
+    until = str(st.get("until") or "")
+    if not until:
+        return True
+    try:
+        return datetime.fromisoformat(until) > datetime.now(timezone.utc)
+    except ValueError:
+        return True
+
+
+def _until_text(st: dict) -> str:
+    try:
+        return datetime.fromisoformat(str(st.get("until"))).strftime("%H:%M UTC on %d %b")
+    except (TypeError, ValueError):
+        return "later today"
+
+
+def message(st: dict) -> str:
+    if not active(st):
         return ""
-    msg = MESSAGES.get(st.get("reason") or "staff", MESSAGES["staff"]).format(other=st.get("other") or "your other account")
+    msg = MESSAGES.get(st.get("reason") or "staff", MESSAGES["staff"]).format(other=st.get("other") or "your other account",
+                                                                              until=_until_text(st))
     note = str(st.get("note") or "").strip()
     return f"{msg} Note from Kryex Labs: {note}" if note and st.get("reason") == "staff" else msg
 
@@ -133,7 +163,7 @@ def _write(con, user_id: str, st: dict) -> None:
 
 
 def set_off(con, user_id: str, off: bool, actor: str, reason: str = "staff", note: str = "", other: str = "",
-            manual: bool = True, notify: bool = True) -> dict:
+            manual: bool = True, notify: bool = True, until: datetime | None = None) -> dict:
     """Switch the free models off or on for one account (staff: manual=True; the automatic rules: manual=False).
     Audited; the person gets one email when they are switched off (the reason and how to keep working)."""
     from . import policy as _policy
@@ -144,14 +174,15 @@ def set_off(con, user_id: str, off: bool, actor: str, reason: str = "staff", not
     email, org = row[0]
     was = get(con, user_id)
     st = {"off": bool(off), "reason": (reason if off else ""), "note": (note or "")[:300], "other": other[:120],
-          "by": actor, "at": datetime.now(timezone.utc).isoformat(), "manual": bool(manual)}
+          "by": actor, "at": datetime.now(timezone.utc).isoformat(), "manual": bool(manual),
+          "until": until.isoformat() if (off and until) else ""}
     _write(con, user_id, st)
     _policy.audit_event(con, "admin" if manual else "system", actor,
                         "platform.account.free_models_off" if off else "platform.account.free_models_on",
-                        {"user_id": user_id, "email": email, "reason": st["reason"], "note": st["note"]},
+                        {"user_id": user_id, "email": email, "reason": st["reason"], "note": st["note"], "until": st["until"]},
                         org_id=org or _policy.FREE_ORG)
     # The person hears about a real change only: switched off (why, and how to keep working), or back on.
-    if notify and email and bool(was.get("off")) != bool(off):
+    if notify and email and active(was) != bool(off):
         try:
             from . import notify as _notify
             day = datetime.now(timezone.utc).date().isoformat()
@@ -245,7 +276,7 @@ def gate(con, user_id: str, ip: str) -> None:
             st = {}
     st = st if isinstance(st, dict) else {}
     # "access": Kryex Code 0.2.34 and older read a 403 mentioning access as an access problem (no compress-and-retry).
-    if st.get("off"):
+    if active(st):
         raise HTTPException(403, detail={"code": "free_models_off", "reason": st.get("reason") or "staff",
                                          "access": "no access to Kryex's free models", "message": message(st)})
     if ip and ip_blocked(ip):
@@ -254,8 +285,9 @@ def gate(con, user_id: str, ip: str) -> None:
 
 
 def view(st: dict) -> dict:
-    """For the console: {off, reason, label, note, by, at, manual, message}."""
+    """For the console: {off, reason, label, note, by, at, manual, until, message}."""
     st = st or {}
-    return {"off": bool(st.get("off")), "reason": st.get("reason") or "", "label": REASON_LABELS.get(st.get("reason") or "", ""),
+    on = active(st)
+    return {"off": on, "reason": (st.get("reason") or "") if on else "", "label": REASON_LABELS.get(st.get("reason") or "", "") if on else "",
             "note": st.get("note") or "", "by": st.get("by") or "", "at": st.get("at") or "", "manual": bool(st.get("manual")),
-            "message": message(st)}
+            "until": (st.get("until") or "") if on else "", "message": message(st)}

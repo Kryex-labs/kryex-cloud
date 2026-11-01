@@ -205,6 +205,22 @@ def account_action(user_id: str, action: str, body: AccountActionBody | None = N
     raise HTTPException(404, "Unknown action")
 
 
+@router.get("/free-guard", dependencies=[Depends(platform_admin_auth)])
+def free_guard_status():
+    """The free plan's safety (app/free_guard.py): limits, today's spend and circuit level, accounts paused now."""
+    from . import free_guard
+    with db() as con:
+        return free_guard.status(con)
+
+
+@router.put("/free-guard")
+def free_guard_save(body: dict, admin: dict = Depends(platform_admin_auth)):
+    from . import free_guard
+    with db() as con:
+        free_guard.save_settings(con, body or {}, admin.get("email") or "platform")
+        return free_guard.status(con)
+
+
 class BlockBody(BaseModel):
     kind: str
     value: str

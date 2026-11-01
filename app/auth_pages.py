@@ -1045,8 +1045,24 @@ class OAuthInitBody(BaseModel):
                       # catches whichever one actually completes.
 
 
+def _signin_pace(request) -> None:
+    """One network starting sign-ins far faster than people do: 429 for a few minutes (app/free_guard.py).
+    No request (a direct call, e.g. console_auth's own Google sign-in): nothing to count."""
+    if request is None:
+        return
+    from . import free_guard as _free_guard
+    try:
+        ip = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip() \
+            or (request.client.host if request.client else "")
+    except Exception:
+        ip = ""
+    with db() as con:
+        _free_guard.check_signin(con, ip)
+
+
 @router.post("/auth/oauth/init")
-def oauth_init(body: OAuthInitBody):
+def oauth_init(body: OAuthInitBody, request: Request = None):
+    _signin_pace(request)
     _gc_oauth_store()
     provider = body.provider
     if provider not in _PROVIDERS:
@@ -1085,12 +1101,13 @@ def oauth_init(body: OAuthInitBody):
 
 
 @router.post("/auth/session/init")
-def session_init():
+def session_init(request: Request = None):
     """Mints a fresh pending-session `state` with no provider attached yet —
     the desktop calls this ONCE before opening /auth/login, then polls
     /auth/oauth/poll (already fully provider-agnostic: it just waits for
     ANY tokens to land against this state, however they got there) exactly
     like it already does for Google/Microsoft today."""
+    _signin_pace(request)
     _gc_oauth_store()
     state = secrets.token_urlsafe(24)
     with db() as con:

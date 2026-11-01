@@ -1,0 +1,303 @@
+"""Kryex's free plan, kept from being flooded or running away. Kryex's own free models and the free-users org only.
+
+Natural use never meets any of this. Every limit sits well above the busiest genuine free user so far (October 2026:
+at most 27 model calls in a minute and 249 in an hour), and Kryex Code waits and retries on its own when it's asked to
+slow down. People's own models and keys are never touched.
+
+1. Pace (per account): at most per_minute (60) calls a minute and per_hour (600) an hour to Kryex's free models.
+   Past that: 429 {"code": "rate_limited", "retry_after", "message"} with a Retry-After header.
+2. Flood (per account): an account that keeps going after being told to slow down (flood_refusals = 30 refused calls
+   in 10 minutes -- a script, not a person) has its free models paused for pause_hours (3), with one email saying why
+   and until when; Kryex staff are told. The third pause within 7 days switches them off until staff look.
+3. Circuit breaker (the whole free plan): today's spend on Kryex's free models (the recorded cost, plus an estimate for
+   calls the provider hasn't priced yet). Past pause_top_usd ($150) the top models (keys containing a top_models word,
+   "opus") pause for every free account until midnight UTC; past everyday_only_usd ($250) only the everyday model still
+   runs. 403 {"code": "free_plan_busy", ...} naming what still works (403: waiting won't help, so the app doesn't
+   retry). Kryex staff get one email per level per day.
+4. Sign-in pace (per IP): at most signin_per_10min (60) sign-in starts and licence requests from one IP in 10 minutes;
+   past that, 429 with a plain message. An office behind one address stays far below it.
+
+Settings: orgs.settings->'free_guard' on the free-users org overrides DEFAULTS (Kryex Admin > Sign-ups > Free plan
+safety). Every check fails open: if the counters can't be read, the call goes through.
+"""
+import json
+import logging
+import time
+from datetime import datetime, timedelta, timezone
+
+from fastapi import HTTPException
+
+log = logging.getLogger("kryex.free_guard")
+
+DEFAULTS = {"per_minute": 60, "per_hour": 600, "flood_refusals": 30, "pause_hours": 3,
+            "pause_top_usd": 150, "everyday_only_usd": 250, "top_models": ["opus"], "signin_per_10min": 60}
+LIMITS = {"per_minute": (10, 10_000), "per_hour": (60, 100_000), "flood_refusals": (5, 10_000), "pause_hours": (1, 72),
+          "pause_top_usd": (0, 100_000), "everyday_only_usd": (0, 100_000), "signin_per_10min": (10, 10_000)}
+_TTL = 60.0
+_SETTINGS = {"at": 0.0, "v": None}
+_SPEND = {"at": 0.0, "usd": 0.0}
+
+
+def _now():
+    return datetime.now(timezone.utc)
+
+
+def clean(raw) -> dict:
+    out = dict(DEFAULTS)
+    raw = raw if isinstance(raw, dict) else {}
+    for k, (lo, hi) in LIMITS.items():
+        if k in raw:
+            try:
+                out[k] = max(lo, min(hi, int(raw[k])))
+            except (TypeError, ValueError):
+                pass
+    tm = raw.get("top_models")
+    if isinstance(tm, list):
+        out["top_models"] = [str(x).strip().lower()[:60] for x in tm if str(x).strip()][:10]
+    return out
+
+
+def settings(con) -> dict:
+    if _SETTINGS["v"] is not None and time.time() - _SETTINGS["at"] < _TTL:
+        return _SETTINGS["v"]
+    from . import policy as _policy
+    try:
+        r = con.run("select settings->'free_guard' from kryex.orgs where id = cast(:o as uuid)", o=_policy.FREE_ORG)
+        raw = r[0][0] if r else None
+        if isinstance(raw, str):
+            raw = json.loads(raw)
+    except Exception:
+        raw = None
+    v = clean(raw)
+    _SETTINGS.update(at=time.time(), v=v)
+    return v
+
+
+def save_settings(con, raw: dict, actor: str) -> dict:
+    from . import policy as _policy
+    v = clean({**settings(con), **(raw or {})})
+    con.run("""update kryex.orgs set settings = jsonb_set(coalesce(settings, '{}'::jsonb), '{free_guard}', cast(:v as jsonb), true)
+                where id = cast(:o as uuid)""", v=json.dumps(v), o=_policy.FREE_ORG)
+    _policy.audit_event(con, "admin", actor, "platform.free_guard.updated", v, org_id=_policy.FREE_ORG)
+    _SETTINGS.update(at=0.0, v=None)
+    return v
+
+
+def _bump(con, keys_sql: list) -> dict:
+    """Add one to each (key, bucket SQL) counter; {key: new count}. One round trip."""
+    vals = ", ".join(f"(:k{i}, {b}, 1)" for i, (_, b) in enumerate(keys_sql))
+    params = {f"k{i}": k for i, (k, _) in enumerate(keys_sql)}
+    rows = con.run(f"""insert into kryex.rate_counters (key, bucket, n) values {vals}
+                       on conflict (key, bucket) do update set n = kryex.rate_counters.n + 1
+                       returning key, n""", **params)
+    if int(time.time()) % 97 == 0:          # now and then, drop yesterday's counters
+        try:
+            con.run("delete from kryex.rate_counters where bucket < now() - interval '1 day'")
+        except Exception:
+            pass
+    return {k: int(n) for k, n in rows}
+
+
+_MIN, _HOUR = "date_trunc('minute', now())", "date_trunc('hour', now())"
+_TEN = "date_bin('10 minutes', now(), timestamptz '2000-01-01')"
+
+
+def _free_user(con, user_id: str) -> dict | None:
+    from . import policy as _policy
+    r = con.run("select coalesce(org_id::text, ''), coalesce(email, '') from kryex.profiles where user_id = cast(:u as uuid)",
+                u=user_id)
+    if not r or r[0][0] != _policy.FREE_ORG:
+        return None
+    return {"user_id": user_id, "email": r[0][1]}
+
+
+def check_call(con, user_id: str, model_key: str, ip: str, side_model: str, names: dict) -> None:
+    """Before a call to one of Kryex's free models (gateway.chat_completions). Raises 429 or returns."""
+    try:
+        who = _free_user(con, user_id)
+        if not who:
+            return
+        cfg = settings(con)
+        _circuit(con, cfg, model_key, side_model, names)
+        n = _bump(con, [(f"m:{user_id}", _MIN), (f"h:{user_id}", _HOUR)])
+    except HTTPException:
+        raise
+    except Exception as e:
+        log.warning("free guard skipped for %s: %s", user_id, e)
+        return
+    over_min, over_hour = n.get(f"m:{user_id}", 0) > cfg["per_minute"], n.get(f"h:{user_id}", 0) > cfg["per_hour"]
+    if not (over_min or over_hour):
+        return
+    now = _now()
+    if over_hour:
+        retry = int(((now.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)) - now).total_seconds()) + 1
+        msg = (f"This account has sent {cfg['per_hour']} requests to Kryex's free models this hour, the most the free "
+               f"plan allows. Please wait {retry} seconds (about {max(1, retry // 60)} minutes), or keep going right away "
+               f"with your own model or API key (Settings → Models).")
+    else:
+        retry = 61 - now.second
+        # "Please wait N seconds": the words Kryex Code reads as the server's own retry hint (and waits exactly that).
+        msg = (f"Requests are coming faster than Kryex's free plan allows ({cfg['per_minute']} a minute). "
+               f"Please wait {retry} seconds; Kryex Code continues on its own.")
+    try:
+        # A refused call doesn't count against the window, so a person's app that waits never locks itself out.
+        con.run("""update kryex.rate_counters set n = n - 1
+                    where (key = :m and bucket = date_trunc('minute', now())) or (key = :h and bucket = date_trunc('hour', now()))""",
+                m=f"m:{user_id}", h=f"h:{user_id}")
+        refused = _bump(con, [(f"r:{user_id}", _TEN)]).get(f"r:{user_id}", 0)
+        if refused >= cfg["flood_refusals"]:
+            _pause(con, who, ip, cfg)
+    except Exception as e:
+        log.warning("flood check skipped for %s: %s", user_id, e)
+    raise HTTPException(429, detail={"code": "rate_limited", "retry_after": retry, "message": msg},
+                        headers={"Retry-After": str(retry)})
+
+
+def _pause(con, who: dict, ip: str, cfg: dict) -> None:
+    """A flood: the account's free models pause for pause_hours (the third time in 7 days: off until staff look)."""
+    from . import free_access as _free_access, device_rule as _device_rule
+    st = _free_access.get(con, who["user_id"])
+    if _free_access.active(st):
+        return                                           # already paused or off
+    before = con.run("""select count(*) from kryex.audit_events
+                         where kind = 'platform.account.free_models_off' and payload->>'user_id' = :u
+                           and payload->>'reason' in ('rate_abuse', 'rate_abuse_repeat') and ts > now() - interval '7 days'""",
+                     u=who["user_id"])[0][0]
+    repeat = int(before or 0) >= 2
+    until = None if repeat else _now() + timedelta(hours=cfg["pause_hours"])
+    st = _free_access.set_off(con, who["user_id"], True, "kryex-free-plan", reason="rate_abuse_repeat" if repeat else "rate_abuse",
+                              manual=False, notify=True, until=until)
+    _device_rule.record(con, {"user_id": who["user_id"], "email": who["email"]}, "", ip, st["reason"], None,
+                        _free_access.message(st))
+
+
+# ── circuit breaker ──────────────────────────────────────────────────────────
+def spend_today(con) -> float:
+    """Kryex's free models today (UTC), all free accounts: the recorded cost, plus each unpriced call (Anthropic's bill
+    arrives hourly) estimated at its model's cost per token over the last 7 days. Cached for a minute per instance."""
+    if time.time() - _SPEND["at"] < _TTL:
+        return _SPEND["usd"]
+    from . import policy as _policy
+    try:
+        r = con.run("""with rates as (
+                           select model, sum(cost_usd) / nullif(sum(tokens_in + tokens_out), 0) as r
+                             from kryex.gateway_usage
+                            where ts > now() - interval '7 days' and cost_usd is not null and status = 'ok'
+                            group by model)
+                       select coalesce(sum(coalesce(g.cost_usd, (g.tokens_in + g.tokens_out) * coalesce(rt.r, 0))), 0)
+                         from kryex.gateway_usage g
+                         join kryex.profiles p on p.user_id = g.user_id
+                         left join rates rt on rt.model = g.model
+                        where p.org_id = cast(:fo as uuid) and g.status = 'ok'
+                          and g.ts >= date_trunc('day', now() at time zone 'utc') at time zone 'utc'""", fo=_policy.FREE_ORG)
+        usd = float(r[0][0] or 0)
+    except Exception as e:
+        log.warning("free spend estimate failed: %s", e)
+        return _SPEND["usd"]
+    _SPEND.update(at=time.time(), usd=usd)
+    return usd
+
+
+def level(con, cfg: dict | None = None) -> int:
+    """0 normal, 1 the top models paused, 2 only the everyday model runs."""
+    cfg = cfg or settings(con)
+    usd = spend_today(con)
+    lvl = 2 if cfg["everyday_only_usd"] and usd >= cfg["everyday_only_usd"] else \
+          1 if cfg["pause_top_usd"] and usd >= cfg["pause_top_usd"] else 0
+    if lvl:
+        _tell_staff(lvl, usd, cfg)
+    return lvl
+
+
+def paused(model_key: str, lvl: int, cfg: dict, side_model: str) -> bool:
+    if lvl >= 2:
+        return model_key != side_model
+    if lvl >= 1:
+        k = (model_key or "").lower()
+        return any(w and w in k for w in cfg["top_models"])
+    return False
+
+
+def _midnight_text() -> str:
+    return "00:00 UTC (05:30 in India)"
+
+
+def _circuit(con, cfg: dict, model_key: str, side_model: str, names: dict) -> None:
+    lvl = level(con, cfg)
+    if not paused(model_key, lvl, cfg, side_model):
+        return
+    name = names.get(model_key, model_key)
+    still = [names.get(k, k) for k in names if k != model_key and not paused(k, lvl, cfg, side_model)]
+    alt = (f"{', '.join(still[:3])} still work{'s' if len(still) == 1 else ''}, and so does your own model or API key "
+           f"(Settings → Models).") if still else "Your own model or API key still works (Settings → Models)."
+    # 403, not 429: waiting a few seconds won't help (it's until midnight), so the app shouldn't retry; "access" makes
+    # Kryex Code 0.2.34 read it as an access problem (pick another model) rather than compressing the conversation.
+    raise HTTPException(403, detail={
+        "code": "free_plan_busy", "level": lvl, "model": model_key, "until": _midnight_text(),
+        "access": "no access to this model for free accounts until midnight UTC",
+        "message": f"Kryex's free plan is very busy today, so {name} is paused for free accounts until {_midnight_text()}. {alt}"})
+
+
+_TOLD: set = set()
+
+
+def _tell_staff(lvl: int, usd: float, cfg: dict) -> None:
+    day = _now().date().isoformat()
+    if (day, lvl) in _TOLD:                  # once per level per day per instance (the email log dedupes across instances)
+        return
+    _TOLD.add((day, lvl))
+    try:
+        from . import notify as _notify
+        from .feedback_api import NOTIFY_TO
+        for addr in NOTIFY_TO:
+            _notify.send_async("free_circuit", addr, {"level": lvl, "spent": round(usd, 2), "day": day,
+                                                      "pause_top_usd": cfg["pause_top_usd"],
+                                                      "everyday_only_usd": cfg["everyday_only_usd"],
+                                                      "top_models": cfg["top_models"]},
+                               ref=f"free-circuit-{day}-{lvl}")
+    except Exception as e:
+        log.info("free circuit email skipped: %s", e)
+
+
+def status(con) -> dict:
+    """For Kryex Admin: the settings, today's spend and level, and accounts paused right now."""
+    from . import free_access as _free_access, policy as _policy
+    cfg = settings(con)
+    _SPEND["at"] = 0.0
+    usd = spend_today(con)
+    lvl = 2 if cfg["everyday_only_usd"] and usd >= cfg["everyday_only_usd"] else \
+          1 if cfg["pause_top_usd"] and usd >= cfg["pause_top_usd"] else 0
+    rows = con.run("""select user_id::text, email, settings->'free_models' from kryex.profiles
+                       where org_id = cast(:fo as uuid) and settings->'free_models'->>'reason' in ('rate_abuse', 'rate_abuse_repeat')
+                         and settings->'free_models'->>'off' = 'true'""", fo=_policy.FREE_ORG)
+    paused_now = []
+    for uid, email, st in rows:
+        st = json.loads(st) if isinstance(st, str) else (st or {})
+        if _free_access.active(st):
+            paused_now.append({"user_id": uid, "email": email or "", "reason": st.get("reason"), "until": st.get("until") or ""})
+    return {"settings": cfg, "spent_today_usd": round(usd, 2), "level": lvl, "paused": paused_now}
+
+
+# ── sign-in pace (per IP) ────────────────────────────────────────────────────
+SIGNIN_MESSAGE = ("Too many sign-in attempts from your network in the last few minutes. Please wait {m} minutes and try "
+                  "again. Still stuck? Email support@kryexlabs.com.")
+
+
+def check_signin(con, ip: str) -> None:
+    """/auth/session/init, /auth/oauth/init and /license/exchange: 429 past signin_per_10min from one IP."""
+    if not ip:
+        return
+    try:
+        cfg = settings(con)
+        n = _bump(con, [(f"s:{ip}", _TEN)]).get(f"s:{ip}", 0)
+    except Exception as e:
+        log.warning("sign-in pace skipped for %s: %s", ip, e)
+        return
+    if n <= cfg["signin_per_10min"]:
+        return
+    now = _now()
+    nxt = now.replace(minute=(now.minute // 10) * 10, second=0, microsecond=0) + timedelta(minutes=10)
+    retry = int((nxt - now).total_seconds()) + 1
+    raise HTTPException(429, detail={"code": "signin_rate_limited", "retry_after": retry,
+                                     "message": SIGNIN_MESSAGE.format(m=max(1, (retry + 59) // 60))},
+                        headers={"Retry-After": str(retry)})

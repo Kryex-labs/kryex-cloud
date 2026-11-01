@@ -279,7 +279,9 @@ _RULE_TEXT = {"second_account": "the computer already had a free account",
               "network_blocked": "the network is on the block list",
               "network_limit": "several new free accounts came from the same network today",
               "unofficial_client": "it was created from a client that isn't Kryex Code",
-              "not_kryex_code": "the client isn't Kryex Code (a proxy or script)"}
+              "not_kryex_code": "the client isn't Kryex Code (a proxy or script)",
+              "rate_abuse": "it kept flooding the free models after being asked to slow down (paused for a few hours)",
+              "rate_abuse_repeat": "it flooded the free models again after two pauses this week (off until staff look)"}
 
 
 def free_device_rule(con, org_id: str, hours: int) -> list:

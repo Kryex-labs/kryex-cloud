@@ -33,6 +33,7 @@ from . import model_health as _model_health
 from . import crypto_vault as _crypto_vault
 from . import effort_caps as _effort
 from . import free_access as _free_access
+from . import free_guard as _free_guard
 
 log = logging.getLogger("kryex.gateway")
 
@@ -371,7 +372,20 @@ def usage_limits(user: dict = Depends(license_user)):
     more. Read live on every call (the desktop's Usage page polls it), in two queries."""
     with db() as con:
         snap = _quota.limits_snapshot(con, user["sub"])
-        no_free = _free_access.message(_free_access.get(con, user["sub"]))   # "" unless the free models are off
+        # Kryex's free plan only (app/free_access.py, app/free_guard.py): why the free models are off, and which are
+        # paused today. The state rides on the snapshot's one query; the circuit level is cached per instance.
+        free_plan = snap is not None and snap.get("org_id") == _policy.FREE_ORG
+        no_free = _free_access.message(snap.get("free_models") or {}) if free_plan else ""
+        busy = {}
+        try:
+            if free_plan:
+                cfg = _free_guard.settings(con)
+                lvl = _free_guard.level(con, cfg)
+                if lvl:
+                    busy = {"level": lvl, "until": _free_guard._midnight_text(),
+                            "paused": [m["key"] for m in snap["models"] if _free_guard.paused(m["key"], lvl, cfg, FREE_SIDE_MODEL)]}
+        except Exception:
+            busy = {}
         # Top-ups per limited model ("1 of 2 used today"), when the person's org tops up automatically.
         topups = {}
         if snap is not None:
@@ -404,6 +418,7 @@ def usage_limits(user: dict = Depends(license_user)):
         "pending": snap["pending"],
         # The account doesn't include Kryex's free models: why, and how to keep working (the Usage page shows it).
         **({"free_models_off": no_free} if no_free else {}),
+        **({"free_plan_busy": busy} if busy else {}),
     }
 
 
@@ -546,6 +561,9 @@ async def chat_completions(request: Request, user: dict = Depends(license_user))
         # (app/free_access.py). Org members and the person's own models are never affected.
         if _is_free_model(model_org):
             _free_access.gate(con, user_id, _client_ip(request))
+            # Pace, floods and the free plan's daily circuit breaker (app/free_guard.py): 429 with a plain message.
+            _free_guard.check_call(con, user_id, model_key, _client_ip(request), FREE_SIDE_MODEL,
+                                   {r[0]: r[1] for r in allowed if _is_free_model(r[10])})
         api_key, extra_headers = _open_model_secrets(con, model_key, api_key, extra_headers)
 
         # Which limit governs this model (most specific wins): the admin's per-user override, the

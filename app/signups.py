@@ -98,7 +98,9 @@ select u.id::text, u.email, u.created_at, u.email_confirmed_at, u.last_sign_in_a
        g.calls_7d, g.calls_total, g.last_call,
        t.tools_7d, t.tools_30d, t.last_tool,
        f.n_feedback,
-       coalesce(p.settings->'free_models'->>'off', 'false') = 'true',
+       coalesce(p.settings->'free_models'->>'off', 'false') = 'true'
+         and (coalesce(p.settings->'free_models'->>'until', '') = ''
+              or (p.settings->'free_models'->>'until')::timestamptz > now()),
        coalesce(p.settings->'free_models'->>'reason', '')
   from auth.users u
   left join kryex.profiles p on p.user_id = u.id
