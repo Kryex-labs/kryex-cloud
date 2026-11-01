@@ -287,6 +287,8 @@ def auth_error(reason: str = Query(default="Something went wrong")):
       <h1>Couldn't complete sign-in</h1>
       <p>{html.escape(reason)}</p>
       <a class="primary-link err" href="kryex://open">{_RETURN_ICON}Go back to Kryex Code</a>
+      <p class="close-note">Started on a Kryex web page (a shared artifact)? <b>Close this window</b> and choose
+        sign in again there.</p>
       <p style="margin-top:18px;font-size:12.5px;">If this keeps happening, contact
         <a href="mailto:support@kryexlabs.com" style="color:#ff9d94;">support@kryexlabs.com</a>.</p>
     """
