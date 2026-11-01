@@ -239,8 +239,25 @@ _CROSS_ICON = """<svg width="24" height="24" viewBox="0 0 24 24" fill="none" str
   stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>"""
 
 
+WEB_STATE_PREFIX = "w_"   # a sign-in started on www.kryexlabs.com (the shared-artifact viewer), not the desktop app
+
+
+def verified_url(state: str) -> str:
+    """Where a finished sign-in lands. A website sign-in (state minted with ?client=web) gets a page that closes
+    itself instead of one that launches the desktop app through kryex://."""
+    return f"{KRYEX_CLOUD_URL}/auth/verified?oauth=1" + ("&web=1" if str(state or "").startswith(WEB_STATE_PREFIX) else "")
+
+
 @router.get("/auth/verified", response_class=HTMLResponse)
-def auth_verified(oauth: str = Query(default="")):
+def auth_verified(oauth: str = Query(default=""), web: str = Query(default="")):
+    if web == "1":
+        return HTMLResponse(_page("Signed in", f"""
+      <div class="status-icon ok">{_CHECK_ICON}</div>
+      <h1>You're signed in</h1>
+      <p>Go back to the Kryex page you came from. This window closes on its own.</p>
+      <p class="close-note">If it stays open, you can <b>close it</b>.</p>
+      <script>setTimeout(function() {{ try {{ window.close(); }} catch (e) {{}} }}, 600);</script>
+    """))
     is_oauth = oauth == "1"
     body = f"""
       <div class="status-icon ok">{_CHECK_ICON}</div>
@@ -607,6 +624,7 @@ def auth_login(state: str = Query(default=""), mode: str = Query(default="")):
   var ANON_KEY = {json.dumps(ANON_KEY)};
   var CLOUD_URL = {json.dumps(KRYEX_CLOUD_URL)};
   var STATE = {json.dumps(state)};
+  var VERIFIED_URL = {json.dumps(verified_url(state))};
   var $ = function(id) {{ return document.getElementById(id); }};
   var mode = 'signin';   // 'signin' | 'signup'
   // ?mode=signup (the desktop's "Create account") opens on the sign-up view.
@@ -660,7 +678,7 @@ def auth_login(state: str = Query(default=""), mode: str = Query(default="")):
           refresh_token: refresh_token, expires_in: expires_in }})
       }});
       var d = await r.json();
-      if (d.ok) {{ window.location = CLOUD_URL + '/auth/verified?oauth=1'; }}
+      if (d.ok) {{ window.location = VERIFIED_URL; }}
       else {{ window.location = CLOUD_URL + '/auth/error?reason=' + encodeURIComponent(d.error || 'Relay failed'); }}
     }} catch (e) {{
       window.location = CLOUD_URL + '/auth/error?reason=' + encodeURIComponent(String(e));
@@ -1068,7 +1086,7 @@ def direct_oauth_callback(provider: str, code: str = Query(default=""), state: s
         return RedirectResponse(f"{KRYEX_CLOUD_URL}/auth/error?reason=Sign-in+session+expired+%E2%80%94+try+again")
     from . import console_auth
     back = console_auth.console_redirect_for(state)   # "Continue with Google" on the admin console
-    return RedirectResponse(back or f"{KRYEX_CLOUD_URL}/auth/verified?oauth=1")
+    return RedirectResponse(back or verified_url(state))
 
 
 class OAuthInitBody(BaseModel):
@@ -1133,7 +1151,7 @@ def oauth_init(body: OAuthInitBody, request: Request = None):
 
 
 @router.post("/auth/session/init")
-def session_init(request: Request = None):
+def session_init(request: Request = None, client: str = Query(default="")):
     """Mints a fresh pending-session `state` with no provider attached yet —
     the desktop calls this ONCE before opening /auth/login, then polls
     /auth/oauth/poll (already fully provider-agnostic: it just waits for
@@ -1141,7 +1159,7 @@ def session_init(request: Request = None):
     like it already does for Google/Microsoft today."""
     _signin_pace(request)
     _gc_oauth_store()
-    state = secrets.token_urlsafe(24)
+    state = (WEB_STATE_PREFIX if client == "web" else "") + secrets.token_urlsafe(24)
     with db() as con:
         con.run("insert into kryex.pending_auth_sessions(state) values (:s)", s=state)
     return {"ok": True, "state": state}
@@ -1176,7 +1194,7 @@ def oauth_callback(state: str = Query(default="")):
               refresh_token: refresh_token, expires_in: expires_in
             }})
           }}).then(function(r) {{ return r.json(); }}).then(function(d) {{
-            if (d.ok) {{ window.location = '{KRYEX_CLOUD_URL}/auth/verified?oauth=1'; }}
+            if (d.ok) {{ window.location = {json.dumps(verified_url(state))}; }}
             else {{ window.location = '{KRYEX_CLOUD_URL}/auth/error?reason=' + encodeURIComponent(d.error || 'Relay failed'); }}
           }}).catch(function(e) {{
             window.location = '{KRYEX_CLOUD_URL}/auth/error?reason=' + encodeURIComponent(String(e));

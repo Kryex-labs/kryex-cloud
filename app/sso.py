@@ -551,7 +551,8 @@ def sso_callback(code: str = Query(default=""), state: str = Query(default=""),
         return _err("Sign-in session expired — try again.")
     from . import console_auth
     back = console_auth.console_redirect_for(desktop_state)   # started on the admin console's login page
-    return RedirectResponse(back or f"{KRYEX_CLOUD_URL}/auth/verified?oauth=1")
+    from .auth_pages import verified_url
+    return RedirectResponse(back or verified_url(desktop_state))
 
 
 def sso_gate(con, user_id: str, session_id: str) -> "str | None":
