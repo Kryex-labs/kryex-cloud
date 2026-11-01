@@ -616,6 +616,17 @@ _EMAIL_RE = __import__("re").compile(r"^[^@\s]+@[^@\s]+\.[^@\s.]+$")   # one @, 
 _RESERVED_SIGNUP_DOMAINS = {d.strip().lower() for d in os.environ.get("KRYEX_RESERVED_SIGNUP_DOMAINS", "kryexlabs.com").split(",") if d.strip()}
 # Throwaway domains an abuser used to self-confirm junk accounts (2026-11-01: fldubai.com). Signup refused; editable here.
 _BLOCKED_SIGNUP_DOMAINS = {d.strip().lower() for d in os.environ.get("KRYEX_BLOCKED_SIGNUP_DOMAINS", "fldubai.com").split(",") if d.strip()}
+# Common disposable / temp-mail domains (app/disposable_domains.txt), merged with the abuse list above. Loaded once; a
+# missing or unreadable file just means an empty set (the other guards still apply). KRYEX_DISPOSABLE_BLOCK=0 turns it off.
+def _load_disposable_domains() -> set:
+    if os.environ.get("KRYEX_DISPOSABLE_BLOCK", "1").strip() == "0":
+        return set()
+    try:
+        with open(os.path.join(os.path.dirname(__file__), "disposable_domains.txt"), encoding="utf-8") as f:
+            return {ln.strip().lower() for ln in f if ln.strip() and not ln.startswith("#")}
+    except Exception:
+        return set()
+_BLOCKED_SIGNUP_DOMAINS |= _load_disposable_domains()
 
 
 def _client_ip(request) -> str:
