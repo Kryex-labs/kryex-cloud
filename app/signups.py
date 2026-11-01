@@ -31,6 +31,7 @@ log = logging.getLogger("kryex.signups")
 
 NOTIFY_EVERY_S = 120
 NOTIFY_LOOKBACK_HOURS = 24          # only accounts this recent are emailed
+SIGNUP_DIGEST_THRESHOLD = int(os.environ.get("KRYEX_SIGNUP_DIGEST_THRESHOLD", "8") or 8)   # past this per run, one digest not N emails
 ACTIVE_DAYS = 7
 _LIST_LIMIT = 5000
 
@@ -273,24 +274,51 @@ def notify_new_signups(con) -> int:
                                count(*) filter (where created_at > now() - interval '7 days'),
                                count(*)
                           from auth.users where deleted_at is null""")[0]
-    sent = 0
+    # Only announce an account that is really someone: email verified, or signed in through a provider (OAuth is verified
+    # by definition). An unconfirmed email sign-up is never announced -- that alone stops a flood of addresses that never
+    # confirm from reaching the inbox.
+    announced = {r[0] for r in con.run(
+        """select split_part(ref, 'signup-', 2) from kryex.email_log
+            where kind = 'new_signup' and ref like 'signup-%'""")}
+    cands = []
     for uid, email, created, confirmed, app_meta, user_meta in rows:
-        if is_test_address(email):
+        if is_test_address(email) or uid in announced:   # already emailed (individually or via a past digest): skip
             continue
         method = _method(app_meta)
-        # Only announce an account that is really someone: email verified, or signed in through a provider (OAuth is
-        # verified by definition). An unconfirmed email sign-up is not announced -- this is what keeps a sign-up flood
-        # (garbage addresses that never confirm) from flooding the staff inbox. A real person confirms within minutes
-        # and is announced then; the dedupe by ref=signup-{uid} still sends exactly one email per account.
         if not (bool(confirmed) or method != "email"):
             continue
-        data = {"email": email or "", "name": _name(user_meta), "method": method,
-                "confirmed": bool(confirmed) or method != "email",
-                "created_at": _iso(created), "user_id": uid,
-                "today": int(totals[0] or 0), "week": int(totals[1] or 0), "total": int(totals[2] or 0)}
-        for addr in recipients():
-            if notify.send("new_signup", addr, data, ref=f"signup-{uid}") == notify.SENT:
-                sent += 1
+        cands.append((uid, email, created, method, user_meta))
+    if not cands:
+        return 0
+    recips = recipients()
+    sent = 0
+    # Even confirmed sign-ups can be a flood if someone owns a catch-all domain and confirms junk (seen live 2026-11-01).
+    # So beyond a threshold in one run, send ONE digest instead of an email per account -- the inbox can never be flooded,
+    # whatever the attacker does -- and mark each account announced so no individual email follows later.
+    if len(cands) <= SIGNUP_DIGEST_THRESHOLD:
+        for uid, email, created, method, user_meta in cands:
+            data = {"email": email or "", "name": _name(user_meta), "method": method, "confirmed": True,
+                    "created_at": _iso(created), "user_id": uid,
+                    "today": int(totals[0] or 0), "week": int(totals[1] or 0), "total": int(totals[2] or 0)}
+            for addr in recips:
+                if notify.send("new_signup", addr, data, ref=f"signup-{uid}") == notify.SENT:
+                    sent += 1
+        return sent
+    from datetime import datetime, timezone
+    digest_ref = "signup-digest-" + datetime.now(timezone.utc).strftime("%Y%m%d%H%M")
+    data = {"count": len(cands), "emails": [e for _, e, _, _, _ in cands][:20], "more": max(0, len(cands) - 20),
+            "today": int(totals[0] or 0), "week": int(totals[1] or 0), "total": int(totals[2] or 0),
+            "hours": NOTIFY_LOOKBACK_HOURS}
+    for addr in recips:
+        if notify.send("signup_digest", addr, data, ref=digest_ref) == notify.SENT:
+            sent += 1
+    for uid, email, *_ in cands:        # mark every account announced, so none is individually emailed later
+        for addr in recips:
+            try:
+                con.run("""insert into kryex.email_log (to_email, kind, ref, status) values (:e, 'new_signup', :r, 'sent')
+                           on conflict (to_email, kind, ref) where ref <> '' do nothing""", e=addr.strip().lower(), r=f"signup-{uid}")
+            except Exception:
+                pass
     return sent
 
 

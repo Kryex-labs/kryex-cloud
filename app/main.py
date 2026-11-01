@@ -1151,6 +1151,8 @@ async def _network_guard(request, call_next):
     except Exception:
         ip = ""
     if ip:
+        if not _user_admin.cache_fresh():
+            await run_in_threadpool(_user_admin._ensure_loaded, db)   # seed a cold instance once (no-op after)
         blocked = _user_admin.network_blocked(db, ip) if _user_admin.cache_fresh() \
             else await run_in_threadpool(_user_admin.network_blocked, db, ip)
         if blocked:

@@ -67,18 +67,40 @@ def invalidate() -> None:
 
 
 def _listed(db, kind: str, value: str | None) -> bool:
-    """Never raises (fails open only if the database itself is unreachable, which fails the request anyway)."""
+    """True when `value` is on the block list `kind`. A blocked identity must NOT slip through just because a cache
+    reload failed: under a flood the shared DB pool can be momentarily exhausted, and treating "couldn't re-check" as
+    "not blocked" let an attacker's own blocked IP back in (confirmed live 2026-11-01). So a failed reload keeps serving
+    the last good cache and retries soon, instead of failing open. Only a cold instance that has never loaded has an
+    empty cache -- _ensure_loaded() seeds it at startup to shrink that window."""
     if not value:
         return False
-    try:
-        if time.time() - _CACHE["at"] > _TTL:
+    v = value.strip().lower()
+    if time.time() - _CACHE["at"] > _TTL:
+        try:
             with db() as con:
                 _load(con)
-        with _LOCK:
-            return value.strip().lower() in _CACHE[kind]
+        except Exception as e:
+            log.warning("block list reload failed; serving the last cached list: %s", e)
+            with _LOCK:
+                _CACHE["at"] = time.time() - _TTL + 5     # keep the cache; retry in ~5s, don't hammer the pool
+    with _LOCK:
+        return v in _CACHE[kind]
+
+
+_SEED_TRIED = {"done": False}
+
+
+def _ensure_loaded(db) -> None:
+    """Best-effort one-time seed of the block-list cache, so a fresh instance isn't briefly empty (fail-open)."""
+    if _SEED_TRIED["done"]:
+        return
+    _SEED_TRIED["done"] = True
+    try:
+        with db() as con:
+            _load(con)
     except Exception as e:
-        log.warning("block list check skipped: %s", e)
-    return False
+        _CACHE["at"] = 0.0        # not loaded yet: let the next _listed try again
+        log.info("block list startup seed skipped: %s", e)
 
 
 def is_blocked(db, email: str | None = None) -> bool:

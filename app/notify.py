@@ -40,7 +40,7 @@ _TEST_DOMAINS = {"example.com", "example.org", "example.net", "localhost"}
 # Hard cap per recipient per 24 hours, by kind. Dedupe by `ref` handles "the same event twice"; this handles floods.
 CAPS = {"welcome": 1, "new_device": 5, "request_approved": 30, "request_declined": 30, "model_access": 30, "limit_raised": 30, "plan_changed": 10,
         "account_status": 10, "device_revoked": 10, "admin_request": 60, "feedback": 200,
-        "feedback_reply": 30, "connector_incident": 50, "license_tamper": 20, "new_signup": 300, "model_incident": 50,
+        "feedback_reply": 30, "connector_incident": 50, "license_tamper": 20, "new_signup": 300, "signup_digest": 48, "model_incident": 50,
         "limit_reached": 6, "budget_alert": 4, "device_blocked": 3, "device_rule_block": 100,
         "artifact_shared": 40, "free_models_off": 3, "free_models_on": 3, "staff_message": 5, "free_circuit": 10, "network_blocked": 100}
 

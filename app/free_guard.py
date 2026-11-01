@@ -350,19 +350,41 @@ def check_signin(con, ip: str) -> None:
 
 
 # ── network guard (every endpoint) ───────────────────────────────────────────
+_REFUSED: dict = {}          # ip -> [minute_epoch, count], in memory: a flood must not add a DB write per refused request
+_REFUSED_LOCK = __import__("threading").Lock()
+
+
 def note_refused(db, ip: str) -> None:
-    """main.py's network guard, after a refused answer (401/403/404/405): count it per IP per minute; at
-    refused_per_minute the network is blocked entirely for auto_block_hours and staff are told. Never raises."""
+    """main.py's network guard, after a refused answer (401/403/404/405): count it per IP per minute IN MEMORY (no DB
+    write on the hot path -- a flood of refusals must not exhaust the shared pool). At refused_per_minute the network is
+    blocked entirely for auto_block_hours and staff are told (one DB write, once). Per instance, so the effective
+    threshold scales with instances; that is fine. Never raises."""
     if not ip:
         return
     try:
+        # Settings are cached in memory (_SETTINGS, 60s); only touch the DB when that cache is cold, so a flood of
+        # refusals doesn't add a DB hit per request.
+        cfg = _SETTINGS["v"]
+        if cfg is None:
+            try:
+                with db() as con:
+                    cfg = settings(con)
+            except Exception:
+                cfg = DEFAULTS
+        if ip.strip().lower() in cfg.get("trusted_networks", []):
+            return
+        minute = int(time.time()) // 60
+        with _REFUSED_LOCK:
+            row = _REFUSED.get(ip)
+            if not row or row[0] != minute:
+                if len(_REFUSED) > 20000:
+                    _REFUSED.clear()
+                row = _REFUSED[ip] = [minute, 0]
+            row[1] += 1
+            n = row[1]
+        if n != cfg["refused_per_minute"]:
+            return                                      # in memory, no DB, until the line is crossed exactly once
         with db() as con:
-            cfg = settings(con)
-            if ip.strip().lower() in cfg["trusted_networks"]:
-                return
-            n = _bump(con, [(f"x:{ip}", _MIN)]).get(f"x:{ip}", 0)
-            if n != cfg["refused_per_minute"]:
-                return                                  # exactly once, when the line is crossed
             from . import user_admin as _user_admin, policy as _policy
             new = _user_admin.block_network(con, ip, f"automatic: {n} refused requests in a minute", "kryex-network-guard",
                                             hours=cfg["auto_block_hours"])
