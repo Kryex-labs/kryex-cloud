@@ -1,19 +1,30 @@
 """The real client IP of a request, the ONE way every guard reads it.
 
-Cloud Run puts the connecting client's address in X-Forwarded-For. If the request already carries that header, Cloud
-Run APPENDS the real client to it -- so the trustworthy address is the LAST entry, never the first. Reading the first
-entry let anyone pick their own IP by sending `X-Forwarded-For: 8.8.8.8`, and on 2026-11-01 an attacker did exactly
-that to walk past the network block, the per-IP pace limits and the free-plan network rules while Cloud Run's own logs
-showed his blocked address the whole time.
+X-Forwarded-For is a list the client can start ("8.8.8.8, ...") and each proxy on the way appends to. The trustworthy
+client address is therefore found by walking from the RIGHT and skipping our own infrastructure -- the Google load
+balancer in front of auth.kryexlabs.com (it appends its own address, 34.107.225.42) and Google's front-end ranges. The
+first address that is NOT ours is the client.
 
-KRYEX_PROXY_HOPS (default 0) is how many trusted proxies sit between the client and Cloud Run and append their own
-address after the client's (0 = a Cloud Run domain mapping, as deployed). Behind a load balancer that adds one hop,
-set it to 1. Anything that isn't an IP literal is ignored.
+Two live incidents on 2026-11-01 shaped this:
+  * reading the FIRST entry let an attacker pick his own IP by sending `X-Forwarded-For: 8.8.8.8` and walk past the
+    network block and the per-IP limits;
+  * reading the LAST entry returned the load balancer's address for EVERY user of the custom domain, so the attacker's
+    refused requests were counted against it, the auto-blocker blocked it, and every real user was locked out.
+
+KRYEX_TRUSTED_PROXIES (comma-separated IPs or CIDRs) replaces the default list below.
 """
 import ipaddress
 import os
 
-_HOPS = int(os.environ.get("KRYEX_PROXY_HOPS", "0") or 0)
+_DEFAULT_TRUSTED = "34.107.225.42,35.191.0.0/16,130.211.0.0/22"
+_TRUSTED = []
+for _t in (os.environ.get("KRYEX_TRUSTED_PROXIES") or _DEFAULT_TRUSTED).split(","):
+    _t = _t.strip()
+    if _t:
+        try:
+            _TRUSTED.append(ipaddress.ip_network(_t, strict=False))
+        except ValueError:
+            pass
 
 
 def _is_ip(s: str) -> bool:
@@ -24,17 +35,32 @@ def _is_ip(s: str) -> bool:
         return False
 
 
+def is_trusted_proxy(ip: str) -> bool:
+    """Our own infrastructure (load balancer, Google front ends): never a client, never to be blocked."""
+    try:
+        a = ipaddress.ip_address((ip or "").strip())
+    except ValueError:
+        return False
+    return any(a in n for n in _TRUSTED)
+
+
+def _xff_hops(request) -> list:
+    # A proxy may append as a SECOND header line instead of joining with a comma; headers.get() returns only the first
+    # line, so read every line.
+    getlist = getattr(request.headers, "getlist", None)
+    lines = getlist("x-forwarded-for") if getlist else [request.headers.get("x-forwarded-for") or ""]
+    return [h.strip() for v in lines if v for h in v.split(",") if h.strip()]
+
+
 def all_hops(request) -> list:
-    """Every IP literal in X-Forwarded-For (all lines) plus the socket peer -- for a BLOCK decision, where any hop
-    being a fully blocked network is enough (a chain that passes through a blocked machine is that machine's traffic)."""
+    """Every client-side IP literal in X-Forwarded-For plus the socket peer, minus our own infrastructure -- for a BLOCK
+    decision, where any of them being a fully blocked network is enough."""
     if request is None:
         return []
     try:
-        getlist = getattr(request.headers, "getlist", None)
-        lines = getlist("x-forwarded-for") if getlist else [request.headers.get("x-forwarded-for") or ""]
-        hops = [h.strip() for v in lines if v for h in v.split(",") if h.strip() and _is_ip(h.strip())]
+        hops = [h for h in _xff_hops(request) if _is_ip(h) and not is_trusted_proxy(h)]
         host = request.client.host if request.client else ""
-        if host and _is_ip(host):
+        if host and _is_ip(host) and not is_trusted_proxy(host):
             hops.append(host)
         return hops
     except Exception:
@@ -42,22 +68,16 @@ def all_hops(request) -> list:
 
 
 def client_ip(request) -> str:
-    """"" when there is no request or no usable address."""
+    """The client's address: the right-most X-Forwarded-For entry that isn't our own infrastructure ("" if none)."""
     if request is None:
         return ""
     try:
-        # A proxy may append its value as a SECOND X-Forwarded-For header line instead of joining with a comma, and
-        # headers.get() returns only the first line -- which would be the client's own, spoofed one. Take every line.
-        getlist = getattr(request.headers, "getlist", None)
-        lines = getlist("x-forwarded-for") if getlist else [request.headers.get("x-forwarded-for") or ""]
-        xff = ",".join(v for v in lines if v)
-        hops = [h.strip() for h in xff.split(",") if h.strip()]
-        if hops:
-            idx = len(hops) - 1 - _HOPS
-            cand = hops[idx] if idx >= 0 else hops[0]
-            if _is_ip(cand):
-                return cand
+        for h in reversed(_xff_hops(request)):
+            if _is_ip(h) and not is_trusted_proxy(h):
+                return h
         host = request.client.host if request.client else ""
-        return host if _is_ip(host or "") else (host or "")
+        if host and _is_ip(host) and not is_trusted_proxy(host):
+            return host
+        return ""
     except Exception:
         return ""

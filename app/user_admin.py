@@ -123,7 +123,11 @@ def ip_listed(db, ip: str | None) -> bool:
 
 
 def network_blocked(db, ip: str | None) -> bool:
-    """True when every request from this IP is refused (kind 'ip_all', not expired)."""
+    """True when every request from this IP is refused (kind 'ip_all', not expired). Never for our own load balancer /
+    proxies, even if a row for one exists (blocking it would lock out every user)."""
+    from .client_ip import is_trusted_proxy
+    if ip and is_trusted_proxy(ip):
+        return False
     return _listed(db, "ips_all", ip)
 
 
@@ -293,7 +297,13 @@ def add_block(con, kind: str, value: str, reason: str, actor: str) -> None:
 
 
 def block_network(con, ip: str, reason: str, actor: str, hours: float | None = None) -> bool:
-    """Refuse every request from this IP (kind ip_all), for `hours` or until removed. True when newly added."""
+    """Refuse every request from this IP (kind ip_all), for `hours` or until removed. True when newly added.
+    Never blocks our own infrastructure (the load balancer / Google front ends, app/client_ip.py): that would lock out
+    every user at once, which is what happened on 2026-11-01 when the auto-blocker blocked 34.107.225.42."""
+    from .client_ip import is_trusted_proxy
+    if is_trusted_proxy(ip):
+        log.warning("refusing to block %s: it is Kryex's own load balancer / proxy", ip)
+        return False
     rows = con.run("""insert into kryex.blocked_identities (kind, value, reason, created_by, expires_at)
                       values ('ip_all', :v, :r, :by, case when cast(:h as float8) is null then null
                                                           else now() + make_interval(secs => cast(:h as float8) * 3600) end)
