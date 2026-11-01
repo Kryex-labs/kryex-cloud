@@ -1051,11 +1051,8 @@ def _signin_pace(request) -> None:
     if request is None:
         return
     from . import free_guard as _free_guard
-    try:
-        ip = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip() \
-            or (request.client.host if request.client else "")
-    except Exception:
-        ip = ""
+    from .client_ip import client_ip as _real_ip
+    ip = _real_ip(request)
     with db() as con:
         _free_guard.check_signin(con, ip)
 

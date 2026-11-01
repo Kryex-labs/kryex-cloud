@@ -632,8 +632,8 @@ _BLOCKED_SIGNUP_DOMAINS |= _load_disposable_domains()
 def _client_ip(request) -> str:
     if request is None:            # called directly (scripts/tests), not over HTTP
         return "direct"
-    fwd = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
-    return fwd or (request.client.host if request.client else "") or "unknown"
+    from .client_ip import client_ip as _real_ip      # the LAST X-Forwarded-For hop: the one Cloud Run appended
+    return _real_ip(request) or "unknown"
 
 
 def _signup_rate_check(request: Request, email: str) -> None:
@@ -780,11 +780,8 @@ def license_exchange(body: ExchangeBody | None = None,
                      user: dict = Depends(verify_supabase_user)):
     b = body or ExchangeBody()
     device_id = (b.device_id or "").strip()[:128]
-    ip = ""
-    try:
-        ip = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()              or (request.client.host if request and request.client else "")
-    except Exception:
-        pass
+    from .client_ip import client_ip as _real_ip
+    ip = _real_ip(request)
     with db() as con:
         tier = current_tier(con, user["user_id"])
         org_id = ""
@@ -944,12 +941,8 @@ def license_tamper(body: TamperBody, request: Request = None,
     user = verify_supabase_bearer(authorization[7:])
     if body.kind not in TAMPER_KINDS:
         raise HTTPException(422, "Unknown report kind")
-    ip = ""
-    try:
-        ip = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip() \
-             or (request.client.host if request and request.client else "")
-    except Exception:
-        pass
+    from .client_ip import client_ip as _real_ip
+    ip = _real_ip(request)
     payload = {"reason": body.kind, "summary": TAMPER_KINDS[body.kind],
                "detail": (body.detail or "")[:200], "kid": (body.kid or "")[:32],
                "device_id": (body.device_id or "")[:128], "app_version": (body.app_version or "")[:32],
@@ -1150,11 +1143,8 @@ async def _network_guard(request, call_next):
     from fastapi.responses import JSONResponse
     from starlette.concurrency import run_in_threadpool
     from . import user_admin as _user_admin, free_guard as _free_guard
-    try:
-        ip = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip() \
-             or (request.client.host if request.client else "")
-    except Exception:
-        ip = ""
+    from .client_ip import client_ip as _real_ip
+    ip = _real_ip(request)
     if ip:
         blocked = _user_admin.network_blocked(db, ip) if _user_admin.cache_fresh() \
             else await run_in_threadpool(_user_admin.network_blocked, db, ip)   # a stale reload off the event loop

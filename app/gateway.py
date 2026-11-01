@@ -47,11 +47,9 @@ _DEFAULT_ORG = "00000000-0000-0000-0000-000000000001"
 
 
 def _client_ip(request) -> str:
-    """The caller's IP as Cloud Run passes it (first X-Forwarded-For hop), "" when unknown."""
-    try:
-        return (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()             or (request.client.host if request.client else "")
-    except Exception:
-        return ""
+    """The caller's real IP (app/client_ip.py: the last X-Forwarded-For hop, the one Cloud Run appended), "" when unknown."""
+    from .client_ip import client_ip as _real_ip
+    return _real_ip(request)
 
 
 # ── License auth ─────────────────────────────────────────────────────────────

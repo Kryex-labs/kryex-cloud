@@ -39,7 +39,10 @@ and either way teach the admin to ignore this page.
 """
 import hashlib
 import json
+import logging
 from datetime import timedelta
+
+log = logging.getLogger("kryex.anomaly")
 
 DEFAULT_WINDOW_HOURS = 24
 
@@ -399,6 +402,29 @@ def run_all(con, org_id: str, hours: int = DEFAULT_WINDOW_HOURS) -> list:
                 f"{fn.__name__} could not run",
                 f"{type(exc).__name__}: {exc}", {}))
 
+    findings = _drop_handled(con, findings)
     order = {SEVERITY_HIGH: 0, SEVERITY_MEDIUM: 1}
     findings.sort(key=lambda f: order.get(f["severity"], 9))
     return findings
+
+
+def _drop_handled(con, findings: list) -> list:
+    """Findings about an account that is already blocked or suspended are done: staff acted, and keeping them on the
+    page only buries what still needs a look. An attacker's 100+ blocked throwaway accounts put 2,500 such findings in
+    the inbox on 2026-11-01. Findings with no actor (detector errors, system) are always kept. Never raises."""
+    actors = {str(f.get("email") or "").lower() for f in findings if f.get("email")}
+    actors.discard("system")
+    if not actors:
+        return findings
+    try:
+        handled = {r[0] for r in con.run(
+            """select lower(value) from kryex.blocked_identities where kind = 'email' and lower(value) = any(:a)
+               union
+               select lower(p.email) from kryex.profiles p where p.status <> 'active' and lower(p.email) = any(:a)""",
+            a=sorted(actors))}
+    except Exception as exc:
+        log.warning("anomaly: could not check handled actors: %s", exc)
+        return findings
+    if not handled:
+        return findings
+    return [f for f in findings if str(f.get("email") or "").lower() not in handled]
