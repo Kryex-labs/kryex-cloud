@@ -1129,6 +1129,11 @@ _audit_seal.start()
 from . import provider_costs as _provider_costs  # noqa: E402
 _provider_costs.start()
 
+# Load the block list (banned emails, blocked / fully-blocked IPs) into memory at startup, so a cold instance never
+# serves an empty cache and lets an attacker's blocked IP through under flood (app/user_admin.py).
+from . import user_admin as _user_admin_boot  # noqa: E402
+_user_admin_boot.warm_cache(db)
+
 
 @app.exception_handler(_crypto_vault.VaultError)
 async def _vault_error(request, exc):
@@ -1151,10 +1156,8 @@ async def _network_guard(request, call_next):
     except Exception:
         ip = ""
     if ip:
-        if not _user_admin.cache_fresh():
-            await run_in_threadpool(_user_admin._ensure_loaded, db)   # seed a cold instance once (no-op after)
         blocked = _user_admin.network_blocked(db, ip) if _user_admin.cache_fresh() \
-            else await run_in_threadpool(_user_admin.network_blocked, db, ip)
+            else await run_in_threadpool(_user_admin.network_blocked, db, ip)   # a stale reload off the event loop
         if blocked:
             return JSONResponse(status_code=403, content={
                 "detail": "Access from this network has been blocked by Kryex Labs. "

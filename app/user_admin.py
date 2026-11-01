@@ -66,12 +66,15 @@ def invalidate() -> None:
         _CACHE["at"] = 0.0
 
 
+_LOADED_OK = {"v": False}      # has the cache ever been loaded successfully? (guards against serving an empty cache)
+
+
 def _listed(db, kind: str, value: str | None) -> bool:
-    """True when `value` is on the block list `kind`. A blocked identity must NOT slip through just because a cache
-    reload failed: under a flood the shared DB pool can be momentarily exhausted, and treating "couldn't re-check" as
-    "not blocked" let an attacker's own blocked IP back in (confirmed live 2026-11-01). So a failed reload keeps serving
-    the last good cache and retries soon, instead of failing open. Only a cold instance that has never loaded has an
-    empty cache -- _ensure_loaded() seeds it at startup to shrink that window."""
+    """True when `value` is on the block list `kind`. Reads the in-memory cache; reloads from the DB only when the cache
+    is stale (every _TTL). A blocked identity must NOT slip through because a reload failed: a failed reload keeps the
+    last good cache (never falls open to an empty list) and retries soon. The cache is also loaded at startup
+    (warm_cache), so a cold instance is never empty -- the hole that let an attacker's own blocked IP back in under
+    flood on a fresh instance (confirmed live 2026-11-01)."""
     if not value:
         return False
     v = value.strip().lower()
@@ -79,28 +82,33 @@ def _listed(db, kind: str, value: str | None) -> bool:
         try:
             with db() as con:
                 _load(con)
+            _LOADED_OK["v"] = True
         except Exception as e:
             log.warning("block list reload failed; serving the last cached list: %s", e)
             with _LOCK:
-                _CACHE["at"] = time.time() - _TTL + 5     # keep the cache; retry in ~5s, don't hammer the pool
+                _CACHE["at"] = time.time() - _TTL + 5     # keep the cache; retry in ~5s, don't stampede the pool
     with _LOCK:
         return v in _CACHE[kind]
 
 
-_SEED_TRIED = {"done": False}
+def warm_cache(db, tries: int = 3) -> None:
+    """Load the block list at instance startup, BEFORE serving traffic, so a cold instance never serves an empty cache
+    (which would fail open). Best effort with a few quick retries; if it still can't, _listed will load on first use."""
+    for i in range(max(1, tries)):
+        try:
+            with db() as con:
+                _load(con)
+            _LOADED_OK["v"] = True
+            return
+        except Exception as e:
+            log.info("block list startup load attempt %s failed: %s", i + 1, e)
+            time.sleep(0.5)
 
 
 def _ensure_loaded(db) -> None:
-    """Best-effort one-time seed of the block-list cache, so a fresh instance isn't briefly empty (fail-open)."""
-    if _SEED_TRIED["done"]:
-        return
-    _SEED_TRIED["done"] = True
-    try:
-        with db() as con:
-            _load(con)
-    except Exception as e:
-        _CACHE["at"] = 0.0        # not loaded yet: let the next _listed try again
-        log.info("block list startup seed skipped: %s", e)
+    """Back-compat: warm the cache once if it has never loaded."""
+    if not _LOADED_OK["v"]:
+        warm_cache(db, tries=1)
 
 
 def is_blocked(db, email: str | None = None) -> bool:
