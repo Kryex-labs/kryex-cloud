@@ -648,11 +648,12 @@ def apply_tool_policy(d: dict, org_policy: str, rule: dict | None = None) -> tup
 # INTERACT (write): acting on the page as the person would -- clicking, typing, pressing keys, hovering.
 # OBSERVE (read): looking at it -- loading, reading, screenshots at any device size, inspecting, waiting, scrolling,
 # going back/forward/reload, and tab management. Device emulation only changes how the page is shown to the agent.
-BROWSER_WRITE_ACTIONS = {"click", "type", "press_key", "hover"}
+BROWSER_WRITE_ACTIONS = {"click", "type", "press_key", "hover", "apply_style", "clear_site_data"}
 BROWSER_READ_ACTIONS = {"navigate", "read_page", "get_console",
                         "network_requests", "screenshot", "list_tabs",
                         "new_tab", "switch_tab", "close_tab",
-                        "scroll", "set_viewport", "responsive_check", "history", "wait_for", "inspect"}
+                        "scroll", "set_viewport", "responsive_check", "history", "wait_for", "inspect",
+                        "list_devices", "annotate"}
 BROWSER_DOMAIN_MODES = ("blocked", "allowlist", "full")
 
 

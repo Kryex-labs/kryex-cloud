@@ -231,8 +231,13 @@ BROWSER_TOOL_DEFS = [
     ("history", "Go back, go forward or reload the current page.", "read"),
     ("wait_for", "Wait until text appears on, or disappears from, the current page.", "read"),
     ("inspect", "Inspect one element's size, position, attributes and computed styles.", "read"),
+    ("list_devices", "List the device catalogue (phones, tablets, desktops with exact sizes).", "read"),
+    ("annotate", "Draw arrows, boxes and labels on a screenshot of the current page (never on the site).", "read"),
+    ("apply_style", "Preview CSS or text changes on the live page (a reload drops them).", "write"),
+    ("clear_site_data", "Clear this browser's cookies and storage for the current site, then reload.", "write"),
 ]
-# Keep in step with migrations/066_browser_tools_v2.sql, which adds these rows to browser connections made before.
+# Keep in step with migrations/066_browser_tools_v2.sql and 067_browser_tools_v3.sql, which add these rows to
+# browser connections made before.
 
 WEB_RESEARCH_CONN_TYPE = "web_research"
 
