@@ -3,9 +3,11 @@
   revoke_access(...)   suspend + sign out every device + revoke every connector
                        sign-in at the provider. Reversible (Reactivate).
   block(...)           revoke_access + ban the sign-in in Supabase (the login
-                       itself is refused) + put the email (and optionally the
-                       last IP) on kryex.blocked_identities, so even a fresh
-                       signup with that email gets nothing from Kryex.
+                       itself is refused) + put the email on
+                       kryex.blocked_identities, so even a fresh signup with
+                       that email gets nothing from Kryex. Optionally the last
+                       IP too, which (like every IP on the list) only withholds
+                       Kryex's free models from that network: app/free_access.py.
   unblock(...)         lift all of that (the account stays suspended until
                        reactivated; data was never touched).
   delete_account(...)  permanent: connector sign-ins revoked at the providers,
@@ -15,9 +17,11 @@
                        Optionally blocks the email first. The audit log is
                        append-only by design, so its history stays.
 
-  is_blocked(email, ip) is what sign-in (/license/exchange) and every governed
-  call (gateway.license_user) consult. The whole block list is small and cached
-  for 60 s, so the check costs nothing on the hot path.
+  is_blocked(email) is what sign-in (/license/exchange) and every governed call
+  (gateway.license_user) consult; ip_listed(ip) is what the free models consult
+  (app/free_access.py): a blocked IP never stops anyone using their own model or
+  key. The whole block list is small and cached for 60 s, so the checks cost
+  nothing on the hot path.
 
 Admins (console or platform) can't be blocked or deleted from here: remove the
 admin role first. That keeps anyone from locking Kryex staff out by accident.
@@ -53,21 +57,29 @@ def invalidate() -> None:
         _CACHE["at"] = 0.0
 
 
-def is_blocked(db, email: str | None = None, ip: str | None = None) -> bool:
-    """True when the email or IP is on the block list. Never raises (fails open
-    only if the database itself is unreachable, which fails the request anyway)."""
+def _listed(db, kind: str, value: str | None) -> bool:
+    """Never raises (fails open only if the database itself is unreachable, which fails the request anyway)."""
+    if not value:
+        return False
     try:
         if time.time() - _CACHE["at"] > _TTL:
             with db() as con:
                 _load(con)
         with _LOCK:
-            if email and email.strip().lower() in _CACHE["emails"]:
-                return True
-            if ip and ip.strip().lower() in _CACHE["ips"]:
-                return True
+            return value.strip().lower() in _CACHE[kind]
     except Exception as e:
         log.warning("block list check skipped: %s", e)
     return False
+
+
+def is_blocked(db, email: str | None = None) -> bool:
+    """True when the email is on the block list: no Kryex at all."""
+    return _listed(db, "emails", email)
+
+
+def ip_listed(db, ip: str | None) -> bool:
+    """True when the IP is on the block list: no free Kryex models from there (own models and keys still work)."""
+    return _listed(db, "ips", ip)
 
 
 # ── Supabase admin calls (replaced in tests) ───────────────────────────────

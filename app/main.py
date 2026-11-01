@@ -415,17 +415,12 @@ def verify_supabase_user(authorization: str = Header(...), request: Request = No
         raise HTTPException(401, "Bearer token required")
     ident = verify_supabase_bearer(authorization[7:])
     user_id, email = ident["user_id"], ident["email"]
-    # Blocked by Kryex Labs (email, or the IP this sign-in comes from): refused
-    # before a profile is even created, so a deleted-and-blocked person signing
-    # up again with the same email gets nothing. See app/user_admin.py.
+    # Blocked by Kryex Labs (the email): refused before a profile is even
+    # created, so a deleted-and-blocked person signing up again with the same
+    # email gets nothing. A blocked IP only withholds Kryex's free models
+    # (app/free_access.py): the person's own model or key still works.
     from . import user_admin
-    ip = ""
-    try:
-        ip = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip() \
-             or (request.client.host if request.client else "")
-    except Exception:
-        pass
-    if user_admin.is_blocked(db, email, ip):
+    if user_admin.is_blocked(db, email):
         raise HTTPException(403, "This account has been blocked. Contact Kryex Labs if you think this is a mistake.")
     with db() as con:
         existing = con.run(
@@ -776,12 +771,10 @@ def license_exchange(body: ExchangeBody | None = None,
                 so = []
             if so and so[0][0] and (not sid or sid == so[0][0]):
                 raise HTTPException(401, "This device was signed out of your Kryex account. Sign in again to continue.")
-        # Kryex's free plan: one account per computer, and a suspended account's computer stays off it (app/device_rule.py).
-        # Checked before this computer is registered to the account; the message is shown to the person as-is.
-        from . import device_rule as _device_rule
-        _dev_msg = _device_rule.check(con, user, device_id, ip, org_id)
-        if _dev_msg:
-            raise HTTPException(403, _dev_msg)
+        # Kryex's free plan decides the free models (never the account) at an account's first sign-in, before this
+        # computer is registered to it (app/free_access.py). The sign-in itself always goes through.
+        from . import free_access as _free_access
+        _free_access.on_first_sign_in(con, user, device_id, ip, org_id)
         is_new_device = _register_device(con, user["user_id"], device_id, b.model_dump(), ip)
         if device_id:
             try:

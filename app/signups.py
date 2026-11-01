@@ -97,7 +97,9 @@ select u.id::text, u.email, u.created_at, u.email_confirmed_at, u.last_sign_in_a
        d.n, d.label, d.platform, d.app_version, d.last_seen, d.last_ip,
        g.calls_7d, g.calls_total, g.last_call,
        t.tools_7d, t.tools_30d, t.last_tool,
-       f.n_feedback
+       f.n_feedback,
+       coalesce(p.settings->'free_models'->>'off', 'false') = 'true',
+       coalesce(p.settings->'free_models'->>'reason', '')
   from auth.users u
   left join kryex.profiles p on p.user_id = u.id
   left join kryex.orgs o on o.id = p.org_id
@@ -136,7 +138,8 @@ def list_signups(con) -> list:
     for (uid, email, created, confirmed, last_signin, deleted, app_meta, user_meta,
          has_profile, pstatus, org_id, org_name,
          n_dev, dlabel, dplat, dver, dlast, dip,
-         calls_7d, calls_total, last_call, tools_7d, tools_30d, last_tool, n_fb) in con.run(_LIST_SQL, lim=_LIST_LIMIT):
+         calls_7d, calls_total, last_call, tools_7d, tools_30d, last_tool, n_fb,
+         free_off, free_reason) in con.run(_LIST_SQL, lim=_LIST_LIMIT):
         last_active = max([t for t in (_ts(last_signin), _ts(dlast), _ts(last_call), _ts(last_tool)) if t] or [0]) or None
         r = {
             "user_id": uid, "email": email or "", "name": _name(user_meta), "avatar_url": _avatar(user_meta),
@@ -156,6 +159,7 @@ def list_signups(con) -> list:
             "last_active_ts": last_active,
             "test": is_test_address(email),
             "blocked": (email or "").lower() in blocked,
+            "free_models_off": bool(free_off), "free_models_reason": free_reason or "",
         }
         r["stage"] = _stage(r)
         r.pop("last_active_ts")
@@ -240,8 +244,10 @@ def _account_state(con, uid: str, email: str) -> dict:
                             select 1 from kryex.admins where (user_id = cast(:u as uuid) or lower(email) = :e) and status = 'active'""",
                          u=uid, e=email.lower()))
     b = banned[0][0] if banned else None
+    from . import free_access as _free_access
     return {"blocked": any(x["kind"] == "email" for x in blocks), "blocks": blocks,
-            "sign_in_banned": bool(b and b.timestamp() > time.time()), "is_admin": admin}
+            "sign_in_banned": bool(b and b.timestamp() > time.time()), "is_admin": admin,
+            "free_models": _free_access.view(_free_access.get(con, uid))}
 
 
 # ── staff email on every new account ─────────────────────────────────────────

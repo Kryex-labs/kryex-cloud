@@ -32,6 +32,7 @@ from . import notify as _notify
 from . import model_health as _model_health
 from . import crypto_vault as _crypto_vault
 from . import effort_caps as _effort
+from . import free_access as _free_access
 
 log = logging.getLogger("kryex.gateway")
 
@@ -42,6 +43,14 @@ _UPSTREAM_TIMEOUT = (5, 300)   # connect, read
 # A profile with no org counts as belonging to the default org (same convention as admin_api's
 # _ORG_SCOPE). Mirrors policy.DEFAULT_ORG; a test asserts the two stay equal.
 _DEFAULT_ORG = "00000000-0000-0000-0000-000000000001"
+
+
+def _client_ip(request) -> str:
+    """The caller's IP as Cloud Run passes it (first X-Forwarded-For hop), "" when unknown."""
+    try:
+        return (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()             or (request.client.host if request.client else "")
+    except Exception:
+        return ""
 
 
 # ── License auth ─────────────────────────────────────────────────────────────
@@ -522,6 +531,10 @@ async def chat_completions(request: Request, user: dict = Depends(license_user))
             })
         (_, _, kind, base_url, upstream_model, api_key, api_version, extra_headers, _inputs,
          provider, model_org) = rows[0]
+        # Kryex's own free models: not for an account whose free models are off, nor from a blocked IP
+        # (app/free_access.py). Org members and the person's own models are never affected.
+        if _is_free_model(model_org):
+            _free_access.gate(con, user_id, _client_ip(request))
         api_key, extra_headers = _open_model_secrets(con, model_key, api_key, extra_headers)
 
         # Which limit governs this model (most specific wins): the admin's per-user override, the

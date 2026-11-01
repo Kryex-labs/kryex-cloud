@@ -256,15 +256,16 @@ def revoked_device_retry(con, org_id: str, hours: int) -> list:
 
 
 def _blocked_groups(con, org_id: str, hours: int, rule: bool) -> list:
-    """auth.token_issued.blocked events grouped by person + device (+ reason): real revocations (no reason) when
-    rule is False, the free plan's device-rule refusals when True."""
+    """Grouped by person + device (+ reason): real revocations (auth.token_issued.blocked, no reason) when rule is
+    False; when True, the free plan withholding Kryex's free models (auth.free_models_withheld) plus the sign-ins the
+    old device rule refused (auth.token_issued.blocked with a reason, before 2026-11-01)."""
     rows = con.run(
         f"""select actor_id, payload->>'device_id', count(*),
                    array_remove(array_agg(distinct payload->>'ip'), null), min(ts), max(ts),
                    coalesce(payload->>'reason', '')
               from kryex.audit_events
              where org_id = cast(:org as uuid)
-               and kind = 'auth.token_issued.blocked'
+               and kind {"in ('auth.token_issued.blocked', 'auth.free_models_withheld')" if rule else "= 'auth.token_issued.blocked'"}
                and ts > now() - make_interval(hours => :hrs)
                and payload->>'reason' is {'not ' if rule else ''}null
              group by actor_id, payload->>'device_id', coalesce(payload->>'reason', '')
@@ -273,20 +274,25 @@ def _blocked_groups(con, org_id: str, hours: int, rule: bool) -> list:
     return [(a, d, int(n), sorted(ips or [])[:5], f, l, r) for a, d, n, ips, f, l, r in rows]
 
 
-_RULE_TEXT = {"second_account": "another free account already uses this computer",
-              "device_suspended": "an account that used this computer is suspended"}
+_RULE_TEXT = {"second_account": "the computer already had a free account",
+              "device_suspended": "an account that used the computer is suspended",
+              "network_blocked": "the network is on the block list",
+              "network_limit": "several new free accounts came from the same network today",
+              "unofficial_client": "it was created from a client that isn't Kryex Code"}
 
 
 def free_device_rule(con, org_id: str, hours: int) -> list:
-    """The free plan's one-account-per-computer rule (app/device_rule.py) refused a sign-in. Not a revoked device
-    and not necessarily abuse (a family computer, an old test account): MEDIUM, one finding per person + device."""
+    """The free plan withheld Kryex's free models from a new account (app/free_access.py; the account itself works
+    with the person's own model or key). Not necessarily abuse (a family computer, an office network): MEDIUM, one
+    finding per person + device + reason."""
     rows = _blocked_groups(con, org_id, hours, rule=True)
     return [
         _finding(
             "free_device_rule", SEVERITY_MEDIUM, None, actor_id,
-            "Free plan: sign-in refused on a shared computer" + (f" ({n}×)" if n > 1 else ""),
-            f"{actor_id} was refused on device {(device_id or '')[:12]}… because {_RULE_TEXT.get(reason, reason)} "
-            f"({n} attempt{'s' if n != 1 else ''}, {', '.join(ips) or 'unknown IP'}, {first_ts} – {last_ts}).",
+            "Free plan: free models withheld from a new account" + (f" ({n}×)" if n > 1 else ""),
+            f"{actor_id} didn't get Kryex's free models (device {(device_id or '')[:12]}…) because "
+            f"{_RULE_TEXT.get(reason, reason)} ({n} time{'s' if n != 1 else ''}, {', '.join(ips) or 'unknown IP'}, "
+            f"{first_ts} – {last_ts}). The account works with its own model or key.",
             {"device_id": device_id, "reason": reason, "count": n, "ips": ips,
              "first_ts": str(first_ts), "last_ts": str(last_ts)},
             key={"device_id": device_id, "reason": reason, "since": str(first_ts)[:10]})

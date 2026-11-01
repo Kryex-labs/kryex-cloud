@@ -157,6 +157,7 @@ class AccountActionBody(BaseModel):
     block_ip: bool = False           # block: also block the last IP they used
     confirm_email: str = ""          # delete: must equal the account's email
     also_block: bool = False         # delete: keep the email from signing up again
+    notify: bool = True              # free-models-off: email the person why (and how to keep working)
 
 
 def _account_target(user_id: str, admin: dict) -> str:
@@ -173,7 +174,9 @@ def _account_target(user_id: str, admin: dict) -> str:
 @router.post("/accounts/{user_id}/{action}")
 def account_action(user_id: str, action: str, body: AccountActionBody | None = None,
                    admin: dict = Depends(platform_admin_auth)):
-    """suspend | reactivate | revoke-access | block | unblock | delete."""
+    """suspend | reactivate | revoke-access | block | unblock | delete | free-models-off | free-models-on.
+    The free-models pair switches only Kryex's free models (app/free_access.py): the account keeps working with the
+    person's own model or key."""
     from . import user_admin
     b = body or AccountActionBody()
     uid = _account_target(user_id, admin)
@@ -191,6 +194,14 @@ def account_action(user_id: str, action: str, body: AccountActionBody | None = N
             return user_admin.unblock(con, uid, actor)
         if action == "delete":
             return user_admin.delete_account(con, uid, actor, b.confirm_email, b.also_block, b.reason)
+        if action in ("free-models-off", "free-models-on"):
+            from . import free_access
+            off = action == "free-models-off"
+            if not con.run("select 1 from kryex.profiles where user_id = cast(:u as uuid)", u=uid):
+                raise HTTPException(409, "This account never signed in to Kryex Code, so there is nothing to switch.")
+            st = free_access.set_off(con, uid, off, actor, reason="staff" if off else "", note=b.reason, manual=True,
+                                     notify=b.notify)
+            return {"ok": True, "free_models": free_access.view(st)}
     raise HTTPException(404, "Unknown action")
 
 

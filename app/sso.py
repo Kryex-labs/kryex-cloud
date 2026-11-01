@@ -399,7 +399,7 @@ def provision_user(con, org_id: str, ident: dict, cfg: dict) -> "tuple[str, dict
         raise ValueError("couldn't create your Kryex session")
 
     from . import user_admin
-    if user_admin.is_blocked(db, session_email, ""):
+    if user_admin.is_blocked(db, session_email):
         raise ValueError("this account has been blocked — contact Kryex Labs if you think this is a mistake")
 
     prow = con.run("select org_id, status from kryex.profiles where user_id = cast(:u as uuid)", u=user_id)
