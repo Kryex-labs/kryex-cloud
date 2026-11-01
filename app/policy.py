@@ -1099,7 +1099,14 @@ def build_manifest(con, user_id: str) -> dict:
             # Own-key usage reporting + the org's web search key (migration 057).
             **own_key_and_search_flags(con, org_id),
             # Org instructions + the org skills that apply to this person (migration 050).
-            **_org_agent_context(con, org_id, user_id)}
+            **_org_agent_context(con, org_id, user_id),
+            # Staff-requested reset of what the app has learned about models (app/client_repair.py).
+            "client_reset": _client_reset_stamp(con, user_id)}
+
+
+def _client_reset_stamp(con, user_id: str) -> str:
+    from . import client_repair as _client_repair
+    return _client_repair.stamp(con, user_id)
 
 
 def own_key_and_search_flags(con, org_id: str) -> dict:

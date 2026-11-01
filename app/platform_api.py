@@ -174,7 +174,7 @@ def _account_target(user_id: str, admin: dict) -> str:
 @router.post("/accounts/{user_id}/{action}")
 def account_action(user_id: str, action: str, body: AccountActionBody | None = None,
                    admin: dict = Depends(platform_admin_auth)):
-    """suspend | reactivate | revoke-access | block | unblock | delete | free-models-off | free-models-on.
+    """suspend | reactivate | revoke-access | block | unblock | delete | free-models-off | free-models-on | reset-learned.
     The free-models pair switches only Kryex's free models (app/free_access.py): the account keeps working with the
     person's own model or key."""
     from . import user_admin
@@ -202,7 +202,22 @@ def account_action(user_id: str, action: str, body: AccountActionBody | None = N
             st = free_access.set_off(con, uid, off, actor, reason="staff" if off else "", note=b.reason, manual=True,
                                      notify=b.notify)
             return {"ok": True, "free_models": free_access.view(st)}
+        if action == "reset-learned":
+            # Clear what this person's Kryex Code has learned about models (app/client_repair.py) on its next sync.
+            from . import client_repair
+            if not con.run("select 1 from kryex.profiles where user_id = cast(:u as uuid)", u=uid):
+                raise HTTPException(409, "This account never signed in to Kryex Code, so there is nothing to reset.")
+            return {"ok": True, "stamp": client_repair.reset_user(con, uid, actor, b.reason)}
     raise HTTPException(404, "Unknown action")
+
+
+@router.post("/reset-learned-all")
+def reset_learned_all(body: AccountActionBody | None = None, admin: dict = Depends(platform_admin_auth)):
+    """Clear what EVERY Kryex Code has learned about models, on its next sync (after fixing a bug that taught apps
+    something wrong). Only learned notes; never keys, sessions or settings."""
+    from . import client_repair
+    with db() as con:
+        return {"ok": True, **client_repair.reset_all(con, admin.get("email") or "platform", (body or AccountActionBody()).reason)}
 
 
 @router.get("/free-guard", dependencies=[Depends(platform_admin_auth)])
