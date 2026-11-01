@@ -42,7 +42,7 @@ CAPS = {"welcome": 1, "new_device": 5, "request_approved": 30, "request_declined
         "account_status": 10, "device_revoked": 10, "admin_request": 60, "feedback": 200,
         "feedback_reply": 30, "connector_incident": 50, "license_tamper": 20, "new_signup": 300, "model_incident": 50,
         "limit_reached": 6, "budget_alert": 4, "device_blocked": 3, "device_rule_block": 100,
-        "artifact_shared": 40, "free_models_off": 3, "staff_message": 5}
+        "artifact_shared": 40, "free_models_off": 3, "free_models_on": 3, "staff_message": 5}
 
 SENT, SKIPPED, FAILED = "sent", "skipped", "failed"
 
@@ -131,7 +131,7 @@ def send_async(kind: str, to: str, data: dict, ref: str = ""):
 
 
 # ── Who, and what to tell them ────────────────────────────────────────────────
-def _welcome_worker(user_id: str, email: str, no_free: str = ""):
+def _welcome_worker(user_id: str, email: str, free_state: dict | None = None):
     """The first-ever sign-in of a new account. profiles.welcome_sent_at was already set by the caller (the claim);
     if the send really fails it is cleared again so the next sign-in tries once more."""
     from . import quota as _quota
@@ -142,8 +142,15 @@ def _welcome_worker(user_id: str, email: str, no_free: str = ""):
     except Exception as e:
         log.warning("welcome: could not read the user's models: %s", e)
         names = []
-    # Created without Kryex's free models (app/free_access.py): the welcome says so instead of listing them.
-    data = {"models": [], "free_models_off": no_free} if no_free else {"models": [{"name": n} for n in names]}
+    # Created without Kryex's free models (app/free_access.py): a welcome to Kryex Code with their own model or key, and
+    # one line on why, instead of a list of models they can't use.
+    fs = free_state or {}
+    if fs.get("off"):
+        from . import free_access as _free_access
+        data = {"models": [], "free_models_off": _free_access.message(fs), "free_models_reason": fs.get("reason") or "staff",
+                "free_models_other": fs.get("other") or ""}
+    else:
+        data = {"models": [{"name": n} for n in names]}
     res = send("welcome", email, data, ref="welcome")
     if res == FAILED:
         try:
@@ -162,13 +169,13 @@ def on_sign_in(con, user_id: str, email: str, device_id: str, meta: dict, ip: st
         claimed = con.run("""update kryex.profiles set welcome_sent_at = now()
                               where user_id = cast(:u as uuid) and welcome_sent_at is null returning user_id""", u=user_id)
         if claimed:
-            no_free = ""
+            free_state = {}
             try:
                 from . import free_access as _free_access
-                no_free = _free_access.message(_free_access.get(con, user_id))   # read here: same transaction as the decision
+                free_state = _free_access.get(con, user_id)      # read here: same transaction as the decision
             except Exception:
                 pass
-            _run(_welcome_worker, user_id, email, no_free)
+            _run(_welcome_worker, user_id, email, free_state)
             return          # their first device is covered by the welcome; no "new device" email on top of it
         if is_new_device and device_id:
             prior = con.run("select count(*) from kryex.devices where user_id = cast(:u as uuid) and device_id <> :d",

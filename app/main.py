@@ -726,7 +726,8 @@ def signup_resend_otp(body: ResendOtpBody, request: Request = None):
 
 
 class ExchangeBody(BaseModel):
-    """All fields optional — an older client posts nothing and still works."""
+    """What Kryex Code sends. A client that doesn't send Kryex Code's device id and app_version is refused
+    (app/free_access.py, "Kryex Code only")."""
     device_id: str = ""
     label: str = ""
     platform: str = ""
@@ -753,6 +754,10 @@ def license_exchange(body: ExchangeBody | None = None,
             org_id = str(r[0][0]) if r and r[0][0] else ""
         except Exception:
             pass
+        # Kryex accounts work in Kryex Code only: a proxy or script that doesn't present itself as Kryex Code gets no
+        # licence at all (app/free_access.py).
+        from . import free_access as _free_access
+        _free_access.refuse_other_client(con, user, device_id, b.app_version, ip, org_id)
         # Signed out of this device (Settings > Account): the ended session can't
         # quietly get a new license -- only signing in again (a new session) can.
         sid = str(user.get("session_id") or "")
@@ -773,7 +778,6 @@ def license_exchange(body: ExchangeBody | None = None,
                 raise HTTPException(401, "This device was signed out of your Kryex account. Sign in again to continue.")
         # Kryex's free plan decides the free models (never the account) at an account's first sign-in, before this
         # computer is registered to it (app/free_access.py). The sign-in itself always goes through.
-        from . import free_access as _free_access
         _free_access.on_first_sign_in(con, user, device_id, ip, org_id)
         is_new_device = _register_device(con, user["user_id"], device_id, b.model_dump(), ip)
         if device_id:

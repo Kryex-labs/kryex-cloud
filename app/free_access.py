@@ -62,6 +62,50 @@ REASON_LABELS = {"second_account": "Computer already had a free account",
                  "staff": "Switched off by Kryex Labs"}
 
 
+# ── Kryex Code only ──────────────────────────────────────────────────────────
+# A Kryex account is used through the Kryex Code app. Every Kryex Code sends app_version "desktop" / "desktop-<version>"
+# (app/src/backend.js) and a device id that is uuid4().hex (kryex_gateway.device_identity, every OS); in the month before
+# this rule every genuine sign-in did, and the only other clients seen were a proxy pooling free accounts. So
+# /license/exchange refuses anything else, and the gateway refuses a licence carrying a device id Kryex Code never makes.
+# This stops a client that SAYS it isn't Kryex Code; one that imitates it perfectly still meets the free-model rules
+# below. KRYEX_CODE_ONLY=0 on the server switches the refusal off (the free-model rules stay).
+CODE_ONLY_MESSAGE = ("Kryex accounts work in the Kryex Code app. Download it from kryexlabs.com and sign in there. "
+                     "Questions? Email " + SUPPORT + ".")
+
+
+def code_only_enabled() -> bool:
+    return os.environ.get("KRYEX_CODE_ONLY", "1").strip() != "0"
+
+
+def is_kryex_code(device_id: str, app_version: str) -> bool:
+    v = (app_version or "").strip().lower()
+    return bool(_KRYEX_CODE_DEVICE.match((device_id or "").strip())) and (v == "desktop" or v.startswith("desktop-"))
+
+
+def kryex_code_device(device_id: str) -> bool:
+    """For a licence's device claim: absent (licences minted before device binding) or Kryex Code's shape."""
+    return not device_id or bool(_KRYEX_CODE_DEVICE.match(device_id))
+
+
+def refuse_other_client(con, user: dict, device_id: str, app_version: str, ip: str, org_id: str) -> None:
+    """/license/exchange: 403 for a client that isn't Kryex Code, audited (once per person + reason every 10 minutes)."""
+    if not code_only_enabled() or is_kryex_code(device_id, app_version):
+        return
+    from . import policy as _policy
+    email = str(user.get("email") or "")
+    try:
+        recent = con.run("""select 1 from kryex.audit_events
+                             where kind = 'auth.token_issued.blocked' and actor_id = :e and payload->>'reason' = 'not_kryex_code'
+                               and ts > now() - interval '10 minutes' limit 1""", e=email)
+        if not recent:
+            _policy.audit_event(con, "user", email, "auth.token_issued.blocked",
+                                {"device_id": (device_id or "")[:64], "ip": ip, "reason": "not_kryex_code",
+                                 "app_version": (app_version or "")[:40]}, org_id=org_id or _policy.DEFAULT_ORG)
+    except Exception:
+        pass
+    raise HTTPException(403, CODE_ONLY_MESSAGE)
+
+
 def get(con, user_id: str) -> dict:
     """The stored decision ({} = never decided: the free models are on)."""
     try:
@@ -106,11 +150,17 @@ def set_off(con, user_id: str, off: bool, actor: str, reason: str = "staff", not
                         "platform.account.free_models_off" if off else "platform.account.free_models_on",
                         {"user_id": user_id, "email": email, "reason": st["reason"], "note": st["note"]},
                         org_id=org or _policy.FREE_ORG)
-    if off and notify and not was.get("off") and email:
+    # The person hears about a real change only: switched off (why, and how to keep working), or back on.
+    if notify and email and bool(was.get("off")) != bool(off):
         try:
             from . import notify as _notify
-            _notify.send_async("free_models_off", email, {"reason": st["reason"], "message": message(st), "support": SUPPORT},
-                               ref=f"free-models-off-{user_id}-{st['reason']}")
+            day = datetime.now(timezone.utc).date().isoformat()
+            if off:
+                _notify.send_async("free_models_off", email, {"reason": st["reason"], "message": message(st), "support": SUPPORT},
+                                   ref=f"free-models-off-{user_id}-{st['reason']}-{day}")
+            else:
+                _notify.send_async("free_models_on", email, {"note": st["note"], "support": SUPPORT},
+                                   ref=f"free-models-on-{user_id}-{day}")
         except Exception as e:
             log.info("free-models email skipped: %s", e)
     return st

@@ -79,6 +79,9 @@ def license_user(authorization: str = Header(...)) -> dict:
     # device row is treated as NOT revoked (a client can register slightly after
     # its first call); only an explicit revoked_at rejects.
     device_id = claims.get("device_id") or ""
+    # A licence carrying a device id Kryex Code never makes came from another client (app/free_access.py).
+    if _free_access.code_only_enabled() and not _free_access.kryex_code_device(device_id):
+        raise HTTPException(403, _free_access.CODE_ONLY_MESSAGE)
     with db() as con:
         if device_id:
             rows = con.run(
@@ -368,6 +371,7 @@ def usage_limits(user: dict = Depends(license_user)):
     more. Read live on every call (the desktop's Usage page polls it), in two queries."""
     with db() as con:
         snap = _quota.limits_snapshot(con, user["sub"])
+        no_free = _free_access.message(_free_access.get(con, user["sub"]))   # "" unless the free models are off
         # Top-ups per limited model ("1 of 2 used today"), when the person's org tops up automatically.
         topups = {}
         if snap is not None:
@@ -398,6 +402,8 @@ def usage_limits(user: dict = Depends(license_user)):
                     "started": m["used"] > 0, **({"topups": topups[m["key"]]} if m["key"] in topups else {})}
                    for m in snap["models"]],
         "pending": snap["pending"],
+        # The account doesn't include Kryex's free models: why, and how to keep working (the Usage page shows it).
+        **({"free_models_off": no_free} if no_free else {}),
     }
 
 
@@ -438,7 +444,12 @@ def request_access(body: dict, user: dict = Depends(license_user)):
                                       where a.model_key = m.key and a.user_id = p.user_id))""",
                 k=model_key, u=uid, dorg=_DEFAULT_ORG):
             raise HTTPException(404, f"Unknown model '{model_key}'")
-        has_access = any(r[0] == model_key for r in _allowed_models(con, uid))
+        allowed = _allowed_models(con, uid)
+        has_access = any(r[0] == model_key for r in allowed)
+        # An account without Kryex's free models (app/free_access.py) can't ask for more of them, or be topped up:
+        # the same 403 free_models_off a call gets, with the reason and how to keep working.
+        if any(r[0] == model_key and _is_free_model(r[10]) for r in allowed):
+            _free_access.gate(con, uid, "")
         if kind is None or (kind == "more_usage" and not has_access):
             # (more of a model they can't use at all is, in fact, a request for access to it)
             kind = "more_usage" if has_access else "access"

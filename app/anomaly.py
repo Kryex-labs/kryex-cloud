@@ -278,7 +278,8 @@ _RULE_TEXT = {"second_account": "the computer already had a free account",
               "device_suspended": "an account that used the computer is suspended",
               "network_blocked": "the network is on the block list",
               "network_limit": "several new free accounts came from the same network today",
-              "unofficial_client": "it was created from a client that isn't Kryex Code"}
+              "unofficial_client": "it was created from a client that isn't Kryex Code",
+              "not_kryex_code": "the client isn't Kryex Code (a proxy or script)"}
 
 
 def free_device_rule(con, org_id: str, hours: int) -> list:
@@ -289,10 +290,13 @@ def free_device_rule(con, org_id: str, hours: int) -> list:
     return [
         _finding(
             "free_device_rule", SEVERITY_MEDIUM, None, actor_id,
-            "Free plan: free models withheld from a new account" + (f" ({n}×)" if n > 1 else ""),
-            f"{actor_id} didn't get Kryex's free models (device {(device_id or '')[:12]}…) because "
-            f"{_RULE_TEXT.get(reason, reason)} ({n} time{'s' if n != 1 else ''}, {', '.join(ips) or 'unknown IP'}, "
-            f"{first_ts} – {last_ts}). The account works with its own model or key.",
+            ("Sign-in refused: not Kryex Code" if reason == "not_kryex_code"
+             else "Free plan: free models withheld from a new account") + (f" ({n}×)" if n > 1 else ""),
+            (f"{actor_id} was refused a licence because {_RULE_TEXT[reason]} ({n} time{'s' if n != 1 else ''}, "
+             f"{', '.join(ips) or 'unknown IP'}, {first_ts} – {last_ts})." if reason == "not_kryex_code" else
+             f"{actor_id} didn't get Kryex's free models (device {(device_id or '')[:12]}…) because "
+             f"{_RULE_TEXT.get(reason, reason)} ({n} time{'s' if n != 1 else ''}, {', '.join(ips) or 'unknown IP'}, "
+             f"{first_ts} – {last_ts}). The account works with its own model or key."),
             {"device_id": device_id, "reason": reason, "count": n, "ips": ips,
              "first_ts": str(first_ts), "last_ts": str(last_ts)},
             key={"device_id": device_id, "reason": reason, "since": str(first_ts)[:10]})
