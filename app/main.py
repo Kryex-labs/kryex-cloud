@@ -1094,6 +1094,8 @@ from . import artifacts as _artifacts  # noqa: E402
 app.include_router(_artifacts.member_router)  # /v1/artifacts: Kryex Code shares an artifact (migration 062)
 app.include_router(_artifacts.public_router)  # /v1/shared/{token}: the artifact viewer page
 app.include_router(_artifacts.router)         # /admin/artifacts: shares + sharing policy
+from . import edge_guard as _edge_guard  # noqa: E402
+app.include_router(_edge_guard.router)        # /v1/edge/guard: kryexlabs.com checks its public API calls here
 
 from . import background as _background  # noqa: E402
 # /internal/tasks/notify + /internal/jobs/<name>: Cloud Tasks / Cloud Scheduler on Cloud Run
