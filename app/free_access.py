@@ -10,8 +10,8 @@ never for staff or the computers in KRYEX_DEVICE_RULE_EXEMPT_DEVICES:
   second_account    that computer already has an earlier free account                  (app/device_rule.py)
   device_suspended  that computer was used by a suspended account                      (app/device_rule.py)
   network_blocked   the sign-in comes from an IP on Kryex's block list
-  network_limit     FREE_PER_IP_DAY other new free accounts already got the free models from the same IP in the
-                    last 24 hours (KRYEX_FREE_PER_IP_DAY, default 3)
+  network_limit     new_free_per_network_day (3) other new free accounts already got the free models from the same IP
+                    in the last 24 hours -- not for a network staff trust (app/free_guard.py settings)
   unofficial_client the client isn't Kryex Code (its device id is always 32 lowercase hex characters, every OS)
 After that the account carries its free models to any computer: someone signing in on a friend's laptop, or with a
 family member's account on their own, is never judged again. Accounts that existed before this rule are never judged.
@@ -33,7 +33,6 @@ from fastapi import HTTPException
 log = logging.getLogger("kryex.free_access")
 
 SUPPORT = os.environ.get("KRYEX_SUPPORT_EMAIL", "support@kryexlabs.com")
-FREE_PER_IP_DAY = int(os.environ.get("KRYEX_FREE_PER_IP_DAY", "3") or 3)
 _KRYEX_CODE_DEVICE = re.compile(r"^[0-9a-f]{32}$")
 _OWN_KEY = "You can keep using Kryex Code with your own model or API key (Settings → Models)."
 
@@ -222,6 +221,17 @@ def _network_count(con, user_id: str, ip: str) -> int:
     return int(r[0][0] or 0) if r else 0
 
 
+def _network_limit_reached(con, user_id: str, ip: str) -> bool:
+    """new_free_per_network_day other new free accounts already got the free models from this IP today -- unless staff
+    trust the network (a college running a workshop, an office): Sign-ups > Free plan safety (app/free_guard.py)."""
+    from . import free_guard as _free_guard
+    cfg = _free_guard.settings(con)
+    if ip.strip().lower() in cfg["trusted_networks"]:
+        return False
+    limit = cfg["new_free_per_network_day"]
+    return limit > 0 and _network_count(con, user_id, ip) >= limit
+
+
 def on_first_sign_in(con, user: dict, device_id: str, ip: str, org_id: str) -> str:
     """Called from /license/exchange BEFORE the computer is registered. Decides the free models for an account signing
     in for the first time (no computer registered to it yet) and returns the reason they were withheld ("" = kept).
@@ -247,7 +257,7 @@ def on_first_sign_in(con, user: dict, device_id: str, ip: str, org_id: str) -> s
             reason = "network_blocked"
         elif device_id and not _KRYEX_CODE_DEVICE.match(device_id):
             reason = "unofficial_client"
-        elif ip and FREE_PER_IP_DAY > 0 and _network_count(con, uid, ip) >= FREE_PER_IP_DAY:
+        elif ip and _network_limit_reached(con, uid, ip):
             reason = "network_limit"
         if not reason:
             return ""

@@ -14,8 +14,16 @@ slow down. People's own models and keys are never touched.
    "opus") pause for every free account until midnight UTC; past everyday_only_usd ($250) only the everyday model still
    runs. 403 {"code": "free_plan_busy", ...} naming what still works (403: waiting won't help, so the app doesn't
    retry). Kryex staff get one email per level per day.
-4. Sign-in pace (per IP): at most signin_per_10min (60) sign-in starts and licence requests from one IP in 10 minutes;
-   past that, 429 with a plain message. An office behind one address stays far below it.
+4. Sign-in pace (per IP): at most signin_per_10min (150) sign-in starts and licence requests from one IP in 10 minutes;
+   past that, 429 with a plain message. A class of 30 signing in together (about 3 requests each) stays below it.
+
+Growth never trips any of this by itself:
+  * the pace and flood limits are per account, so more people means nothing for any one of them;
+  * the circuit breaker's amounts are for base_users (5) regular free accounts and grow with them: with 50 regular
+    accounts active today they are 10x. "Regular" = active today, account at least 3 days old, free models on -- so a
+    burst of brand-new accounts (the farming pattern) doesn't raise the ceiling;
+  * trusted_networks (IPs: a college running a workshop, an office) are exempt from the sign-in pace and from the
+    "new free accounts per network per day" rule (new_free_per_network_day, 3; app/free_access.py).
 
 Settings: orgs.settings->'free_guard' on the free-users org overrides DEFAULTS (Kryex Admin > Sign-ups > Free plan
 safety). Every check fails open: if the counters can't be read, the call goes through.
@@ -30,12 +38,14 @@ from fastapi import HTTPException
 log = logging.getLogger("kryex.free_guard")
 
 DEFAULTS = {"per_minute": 60, "per_hour": 600, "flood_refusals": 30, "pause_hours": 3,
-            "pause_top_usd": 150, "everyday_only_usd": 250, "top_models": ["opus"], "signin_per_10min": 60}
+            "pause_top_usd": 150, "everyday_only_usd": 250, "base_users": 5, "top_models": ["opus"],
+            "signin_per_10min": 150, "new_free_per_network_day": 3, "trusted_networks": []}
 LIMITS = {"per_minute": (10, 10_000), "per_hour": (60, 100_000), "flood_refusals": (5, 10_000), "pause_hours": (1, 72),
-          "pause_top_usd": (0, 100_000), "everyday_only_usd": (0, 100_000), "signin_per_10min": (10, 10_000)}
+          "pause_top_usd": (0, 1_000_000), "everyday_only_usd": (0, 1_000_000), "base_users": (0, 100_000),
+          "signin_per_10min": (10, 100_000), "new_free_per_network_day": (0, 100_000)}
 _TTL = 60.0
 _SETTINGS = {"at": 0.0, "v": None}
-_SPEND = {"at": 0.0, "usd": 0.0}
+_SPEND = {"at": 0.0, "usd": 0.0, "regular": 0}
 
 
 def _now():
@@ -54,7 +64,14 @@ def clean(raw) -> dict:
     tm = raw.get("top_models")
     if isinstance(tm, list):
         out["top_models"] = [str(x).strip().lower()[:60] for x in tm if str(x).strip()][:10]
+    tn = raw.get("trusted_networks")
+    if isinstance(tn, list):
+        out["trusted_networks"] = sorted({str(x).strip().lower()[:64] for x in tn if str(x).strip()})[:200]
     return out
+
+
+def trusted(con, ip: str) -> bool:
+    return bool(ip) and ip.strip().lower() in settings(con)["trusted_networks"]
 
 
 def settings(con) -> dict:
@@ -191,21 +208,39 @@ def spend_today(con) -> float:
                         where p.org_id = cast(:fo as uuid) and g.status = 'ok'
                           and g.ts >= date_trunc('day', now() at time zone 'utc') at time zone 'utc'""", fo=_policy.FREE_ORG)
         usd = float(r[0][0] or 0)
+        # Regular free accounts active today: what the circuit breaker's amounts grow with. Brand-new accounts and
+        # accounts without free models don't count, so a burst of fresh accounts can't raise the ceiling.
+        n = con.run("""select count(distinct g.user_id)
+                         from kryex.gateway_usage g
+                         join kryex.profiles p on p.user_id = g.user_id
+                         join auth.users u on u.id = g.user_id
+                        where p.org_id = cast(:fo as uuid) and g.status = 'ok'
+                          and g.ts >= date_trunc('day', now() at time zone 'utc') at time zone 'utc'
+                          and u.created_at < now() - interval '3 days'
+                          and coalesce(p.settings->'free_models'->>'off', 'false') <> 'true'""", fo=_policy.FREE_ORG)
+        regular = int(n[0][0] or 0)
     except Exception as e:
         log.warning("free spend estimate failed: %s", e)
         return _SPEND["usd"]
-    _SPEND.update(at=time.time(), usd=usd)
+    _SPEND.update(at=time.time(), usd=usd, regular=regular)
     return usd
+
+
+def thresholds(con, cfg: dict) -> tuple:
+    """(pause top models at $, everyday model only at $) for today: the set amounts, grown with regular accounts."""
+    spend_today(con)
+    scale = max(1.0, _SPEND["regular"] / cfg["base_users"]) if cfg["base_users"] else 1.0
+    return round(cfg["pause_top_usd"] * scale, 2), round(cfg["everyday_only_usd"] * scale, 2)
 
 
 def level(con, cfg: dict | None = None) -> int:
     """0 normal, 1 the top models paused, 2 only the everyday model runs."""
     cfg = cfg or settings(con)
     usd = spend_today(con)
-    lvl = 2 if cfg["everyday_only_usd"] and usd >= cfg["everyday_only_usd"] else \
-          1 if cfg["pause_top_usd"] and usd >= cfg["pause_top_usd"] else 0
+    top, everyday = thresholds(con, cfg)
+    lvl = 2 if everyday and usd >= everyday else 1 if top and usd >= top else 0
     if lvl:
-        _tell_staff(lvl, usd, cfg)
+        _tell_staff(lvl, usd, cfg, top, everyday)
     return lvl
 
 
@@ -241,7 +276,7 @@ def _circuit(con, cfg: dict, model_key: str, side_model: str, names: dict) -> No
 _TOLD: set = set()
 
 
-def _tell_staff(lvl: int, usd: float, cfg: dict) -> None:
+def _tell_staff(lvl: int, usd: float, cfg: dict, top: float, everyday: float) -> None:
     day = _now().date().isoformat()
     if (day, lvl) in _TOLD:                  # once per level per day per instance (the email log dedupes across instances)
         return
@@ -251,8 +286,8 @@ def _tell_staff(lvl: int, usd: float, cfg: dict) -> None:
         from .feedback_api import NOTIFY_TO
         for addr in NOTIFY_TO:
             _notify.send_async("free_circuit", addr, {"level": lvl, "spent": round(usd, 2), "day": day,
-                                                      "pause_top_usd": cfg["pause_top_usd"],
-                                                      "everyday_only_usd": cfg["everyday_only_usd"],
+                                                      "pause_top_usd": top, "everyday_only_usd": everyday,
+                                                      "regular_users": _SPEND["regular"],
                                                       "top_models": cfg["top_models"]},
                                ref=f"free-circuit-{day}-{lvl}")
     except Exception as e:
@@ -265,8 +300,8 @@ def status(con) -> dict:
     cfg = settings(con)
     _SPEND["at"] = 0.0
     usd = spend_today(con)
-    lvl = 2 if cfg["everyday_only_usd"] and usd >= cfg["everyday_only_usd"] else \
-          1 if cfg["pause_top_usd"] and usd >= cfg["pause_top_usd"] else 0
+    top, everyday = thresholds(con, cfg)
+    lvl = 2 if everyday and usd >= everyday else 1 if top and usd >= top else 0
     rows = con.run("""select user_id::text, email, settings->'free_models' from kryex.profiles
                        where org_id = cast(:fo as uuid) and settings->'free_models'->>'reason' in ('rate_abuse', 'rate_abuse_repeat')
                          and settings->'free_models'->>'off' = 'true'""", fo=_policy.FREE_ORG)
@@ -275,7 +310,8 @@ def status(con) -> dict:
         st = json.loads(st) if isinstance(st, str) else (st or {})
         if _free_access.active(st):
             paused_now.append({"user_id": uid, "email": email or "", "reason": st.get("reason"), "until": st.get("until") or ""})
-    return {"settings": cfg, "spent_today_usd": round(usd, 2), "level": lvl, "paused": paused_now}
+    return {"settings": cfg, "spent_today_usd": round(usd, 2), "level": lvl, "paused": paused_now,
+            "regular_users_today": _SPEND["regular"], "pause_top_usd_today": top, "everyday_only_usd_today": everyday}
 
 
 # ── sign-in pace (per IP) ────────────────────────────────────────────────────
@@ -289,6 +325,8 @@ def check_signin(con, ip: str) -> None:
         return
     try:
         cfg = settings(con)
+        if ip.strip().lower() in cfg["trusted_networks"]:
+            return
         n = _bump(con, [(f"s:{ip}", _TEN)]).get(f"s:{ip}", 0)
     except Exception as e:
         log.warning("sign-in pace skipped for %s: %s", ip, e)
