@@ -614,6 +614,8 @@ _signup_hits_lock = __import__("threading").Lock()
 _EMAIL_RE = __import__("re").compile(r"^[^@\s]+@[^@\s]+\.[^@\s.]+$")   # one @, a dot in the domain, no spaces
 # Domains nobody may self-sign-up with: Kryex's own corporate domain (staff come in by invite). Comma-separated override.
 _RESERVED_SIGNUP_DOMAINS = {d.strip().lower() for d in os.environ.get("KRYEX_RESERVED_SIGNUP_DOMAINS", "kryexlabs.com").split(",") if d.strip()}
+# Throwaway domains an abuser used to self-confirm junk accounts (2026-11-01: fldubai.com). Signup refused; editable here.
+_BLOCKED_SIGNUP_DOMAINS = {d.strip().lower() for d in os.environ.get("KRYEX_BLOCKED_SIGNUP_DOMAINS", "fldubai.com").split(",") if d.strip()}
 
 
 def _client_ip(request) -> str:
@@ -691,8 +693,11 @@ def signup_request(body: SignupRequestBody, request: Request = None):
         raise HTTPException(code, msg)
     if not email or not _EMAIL_RE.match(email):
         _reject_signup(422, "valid email required")
-    if email.rsplit("@", 1)[1] in _RESERVED_SIGNUP_DOMAINS:
+    domain = email.rsplit("@", 1)[1]
+    if domain in _RESERVED_SIGNUP_DOMAINS:
         _reject_signup(403, "This email domain is managed by Kryex Labs. Ask your administrator for access.")
+    if domain in _BLOCKED_SIGNUP_DOMAINS:
+        _reject_signup(403, "This email domain can't be used to sign up for Kryex. If you think this is a mistake, email support@kryexlabs.com.")
     # One shared per-IP limit across every instance (also covers sign-in starts): a flood here is paced and, sustained,
     # auto-blocks the network. Legit people signing up once are nowhere near it.
     if real_ip:
