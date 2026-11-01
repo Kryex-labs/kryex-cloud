@@ -977,6 +977,36 @@ def mint_session_for_email(email: str) -> dict | None:
     return vr.json()
 
 
+GOOGLE_TOKENINFO_URL = "https://oauth2.googleapis.com/tokeninfo"
+
+
+def _mint_from_google_id_token(id_token: str) -> dict | None:
+    """A Supabase session for the Google account behind `id_token`, WITHOUT Supabase's public sign-up: Google itself
+    confirms the token (issued by Google, for OUR client id, for a verified email), then mint_session_for_email creates
+    or signs in the account through the admin API. Strict on purpose -- a forged or foreign token must get nothing.
+    None on any doubt (never partial)."""
+    cid, _ = _direct_oauth_creds("google")
+    if not cid or not id_token:
+        return None
+    try:
+        r = requests.get(GOOGLE_TOKENINFO_URL, params={"id_token": id_token}, timeout=15)
+    except requests.RequestException:
+        return None
+    if r.status_code != 200:
+        return None
+    try:
+        info = r.json()
+    except ValueError:
+        return None
+    if info.get("aud") != cid:
+        return None
+    if info.get("iss") not in ("https://accounts.google.com", "accounts.google.com"):
+        return None
+    if str(info.get("email_verified", "")).lower() != "true" or not info.get("email"):
+        return None
+    return mint_session_for_email(info["email"])
+
+
 @router.get("/auth/oauth/direct/{provider}/callback")
 def direct_oauth_callback(provider: str, code: str = Query(default=""), state: str = Query(default=""),
                           error: str = Query(default="")):
@@ -1026,6 +1056,11 @@ def direct_oauth_callback(provider: str, code: str = Query(default=""), state: s
                            headers={"apikey": ANON_KEY, "Content-Type": "application/json"},
                            json={"provider": cfg["supabase_provider"], "id_token": id_token}, timeout=15)
         sd = sr.json() if sr.status_code == 200 else {}
+        if not sd.get("access_token") and provider == "google":
+            # Public sign-ups are switched off in Supabase (that is what stops the direct /auth/v1/signup abuse), so
+            # the id_token grant refuses a brand-new Google user. Verify the id_token with Google ourselves and mint
+            # the session through the admin API -- the exact path GitHub sign-in already takes.
+            sd = _mint_from_google_id_token(id_token) or {}
         if not sd.get("access_token"):
             return RedirectResponse(f"{KRYEX_CLOUD_URL}/auth/error?reason=Could+not+create+a+session")
 
