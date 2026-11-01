@@ -223,7 +223,16 @@ BROWSER_TOOL_DEFS = [
     ("new_tab", "Open a new browser tab, optionally navigating it. Window/tab management, not page interaction — same tier as navigate.", "read"),
     ("switch_tab", "Make a different open tab the active one. Window/tab management, not page interaction.", "read"),
     ("close_tab", "Close an open browser tab. Window/tab management, not page interaction.", "read"),
+    ("press_key", "Press a key (Enter, Escape, arrows...) on the current page.", "write"),
+    ("hover", "Move the mouse over an element (hover menus, tooltips).", "write"),
+    ("scroll", "Scroll the current page or a scrollable area.", "read"),
+    ("set_viewport", "Make a tab behave like a phone, tablet or desktop (size, pixel density, touch, user agent).", "read"),
+    ("responsive_check", "Check the current page across device sizes: layout report plus a screenshot per device.", "read"),
+    ("history", "Go back, go forward or reload the current page.", "read"),
+    ("wait_for", "Wait until text appears on, or disappears from, the current page.", "read"),
+    ("inspect", "Inspect one element's size, position, attributes and computed styles.", "read"),
 ]
+# Keep in step with migrations/066_browser_tools_v2.sql, which adds these rows to browser connections made before.
 
 WEB_RESEARCH_CONN_TYPE = "web_research"
 
