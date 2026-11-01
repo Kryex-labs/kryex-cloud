@@ -24,12 +24,33 @@ def _is_ip(s: str) -> bool:
         return False
 
 
+def all_hops(request) -> list:
+    """Every IP literal in X-Forwarded-For (all lines) plus the socket peer -- for a BLOCK decision, where any hop
+    being a fully blocked network is enough (a chain that passes through a blocked machine is that machine's traffic)."""
+    if request is None:
+        return []
+    try:
+        getlist = getattr(request.headers, "getlist", None)
+        lines = getlist("x-forwarded-for") if getlist else [request.headers.get("x-forwarded-for") or ""]
+        hops = [h.strip() for v in lines if v for h in v.split(",") if h.strip() and _is_ip(h.strip())]
+        host = request.client.host if request.client else ""
+        if host and _is_ip(host):
+            hops.append(host)
+        return hops
+    except Exception:
+        return []
+
+
 def client_ip(request) -> str:
     """"" when there is no request or no usable address."""
     if request is None:
         return ""
     try:
-        xff = request.headers.get("x-forwarded-for") or ""
+        # A proxy may append its value as a SECOND X-Forwarded-For header line instead of joining with a comma, and
+        # headers.get() returns only the first line -- which would be the client's own, spoofed one. Take every line.
+        getlist = getattr(request.headers, "getlist", None)
+        lines = getlist("x-forwarded-for") if getlist else [request.headers.get("x-forwarded-for") or ""]
+        xff = ",".join(v for v in lines if v)
         hops = [h.strip() for h in xff.split(",") if h.strip()]
         if hops:
             idx = len(hops) - 1 - _HOPS

@@ -1143,11 +1143,14 @@ async def _network_guard(request, call_next):
     from fastapi.responses import JSONResponse
     from starlette.concurrency import run_in_threadpool
     from . import user_admin as _user_admin, free_guard as _free_guard
-    from .client_ip import client_ip as _real_ip
+    from .client_ip import client_ip as _real_ip, all_hops as _all_hops
     ip = _real_ip(request)
     if ip:
-        blocked = _user_admin.network_blocked(db, ip) if _user_admin.cache_fresh() \
-            else await run_in_threadpool(_user_admin.network_blocked, db, ip)   # a stale reload off the event loop
+        if not _user_admin.cache_fresh():
+            await run_in_threadpool(_user_admin.network_blocked, db, ip)       # a stale reload, off the event loop
+        # Blocked if the real client is a blocked network -- or ANY hop in the chain is: whichever hop a proxy put
+        # where, traffic that passes through a blocked machine is that machine's traffic (pure cache reads).
+        blocked = _user_admin.network_blocked(db, ip) or any(_user_admin.network_blocked(db, h) for h in _all_hops(request))
         if blocked:
             return JSONResponse(status_code=403, content={
                 "detail": "Access from this network has been blocked by Kryex Labs. "
