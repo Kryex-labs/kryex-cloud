@@ -17,6 +17,12 @@ slow down. People's own models and keys are never touched.
 4. Sign-in pace (per IP): at most signin_per_10min (150) sign-in starts and licence requests from one IP in 10 minutes;
    past that, 429 with a plain message. A class of 30 signing in together (about 3 requests each) stays below it.
 
+5. Network guard (per IP, every endpoint): a network getting refused_per_minute (300) refused answers (401/403/404/
+   405) in a minute -- something sweeping the API, not a person -- is blocked entirely for auto_block_hours (1)
+   (user_admin.block_network, kind ip_all), and Kryex staff get one email. A person's app with an expired sign-in
+   gets a handful of refusals, nowhere near it. Trusted networks are never blocked.
+6. Coupons: at most coupon_tries_per_hour (10) redeem attempts per account.
+
 Growth never trips any of this by itself:
   * the pace and flood limits are per account, so more people means nothing for any one of them;
   * the circuit breaker's amounts are for base_users (5) regular free accounts and grow with them: with 50 regular
@@ -39,10 +45,12 @@ log = logging.getLogger("kryex.free_guard")
 
 DEFAULTS = {"per_minute": 60, "per_hour": 600, "flood_refusals": 30, "pause_hours": 3,
             "pause_top_usd": 150, "everyday_only_usd": 250, "base_users": 5, "top_models": ["opus"],
-            "signin_per_10min": 150, "new_free_per_network_day": 3, "trusted_networks": []}
+            "signin_per_10min": 150, "new_free_per_network_day": 3, "trusted_networks": [],
+            "refused_per_minute": 300, "auto_block_hours": 1, "coupon_tries_per_hour": 10}
 LIMITS = {"per_minute": (10, 10_000), "per_hour": (60, 100_000), "flood_refusals": (5, 10_000), "pause_hours": (1, 72),
           "pause_top_usd": (0, 1_000_000), "everyday_only_usd": (0, 1_000_000), "base_users": (0, 100_000),
-          "signin_per_10min": (10, 100_000), "new_free_per_network_day": (0, 100_000)}
+          "signin_per_10min": (10, 100_000), "new_free_per_network_day": (0, 100_000),
+          "refused_per_minute": (50, 100_000), "auto_block_hours": (1, 720), "coupon_tries_per_hour": (3, 1_000)}
 _TTL = 60.0
 _SETTINGS = {"at": 0.0, "v": None}
 _SPEND = {"at": 0.0, "usd": 0.0, "regular": 0}
@@ -339,3 +347,48 @@ def check_signin(con, ip: str) -> None:
     raise HTTPException(429, detail={"code": "signin_rate_limited", "retry_after": retry,
                                      "message": SIGNIN_MESSAGE.format(m=max(1, (retry + 59) // 60))},
                         headers={"Retry-After": str(retry)})
+
+
+# ── network guard (every endpoint) ───────────────────────────────────────────
+def note_refused(db, ip: str) -> None:
+    """main.py's network guard, after a refused answer (401/403/404/405): count it per IP per minute; at
+    refused_per_minute the network is blocked entirely for auto_block_hours and staff are told. Never raises."""
+    if not ip:
+        return
+    try:
+        with db() as con:
+            cfg = settings(con)
+            if ip.strip().lower() in cfg["trusted_networks"]:
+                return
+            n = _bump(con, [(f"x:{ip}", _MIN)]).get(f"x:{ip}", 0)
+            if n != cfg["refused_per_minute"]:
+                return                                  # exactly once, when the line is crossed
+            from . import user_admin as _user_admin, policy as _policy
+            new = _user_admin.block_network(con, ip, f"automatic: {n} refused requests in a minute", "kryex-network-guard",
+                                            hours=cfg["auto_block_hours"])
+            _policy.audit_event(con, "system", "kryex-network-guard", "platform.network.blocked",
+                                {"ip": ip, "refused_in_a_minute": n, "hours": cfg["auto_block_hours"]}, org_id=_policy.DEFAULT_ORG)
+            if new:
+                try:
+                    from . import notify as _notify
+                    from .feedback_api import NOTIFY_TO
+                    for addr in NOTIFY_TO:
+                        _notify.send_async("network_blocked", addr, {"ip": ip, "count": n, "hours": cfg["auto_block_hours"]},
+                                           ref=f"network-blocked-{ip}-{_now().strftime('%Y-%m-%dT%H')}")
+                except Exception as e:
+                    log.info("network-blocked email skipped: %s", e)
+    except Exception as e:
+        log.warning("network guard skipped for %s: %s", ip, e)
+
+
+def check_coupon(con, user_id: str) -> None:
+    """/coupons/redeem: at most coupon_tries_per_hour attempts per account."""
+    try:
+        cfg = settings(con)
+        n = _bump(con, [(f"cp:{user_id}", _HOUR)]).get(f"cp:{user_id}", 0)
+    except Exception as e:
+        log.warning("coupon pace skipped for %s: %s", user_id, e)
+        return
+    if n > cfg["coupon_tries_per_hour"]:
+        raise HTTPException(429, detail={"code": "coupon_rate_limited",
+                                         "message": "Too many coupon attempts on this account. Please try again in an hour."})

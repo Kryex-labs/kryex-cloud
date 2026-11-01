@@ -222,7 +222,7 @@ def free_guard_save(body: dict, admin: dict = Depends(platform_admin_auth)):
 
 
 class BlockBody(BaseModel):
-    kind: str
+    kind: str                         # email | ip (free models only) | ip_all (every request refused)
     value: str
     reason: str = ""
 

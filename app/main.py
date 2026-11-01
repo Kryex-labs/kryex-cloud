@@ -125,7 +125,8 @@ QUOTA_CLASSES = {  # tokens/day at the gateway
     "enterprise": 0,   # enterprise never uses the hosted gateway
 }
 
-app = FastAPI(title="Kryex Cloud", version="0.1.0")
+# No public API docs: /docs, /redoc and /openapi.json handed anyone the full map of the API (2026-11-01).
+app = FastAPI(title="Kryex Cloud", version="0.1.0", docs_url=None, redoc_url=None, openapi_url=None)
 
 # Routers are attached at the bottom of this module (they import from here).
 
@@ -947,6 +948,8 @@ class RedeemBody(BaseModel):
 def redeem(body: RedeemBody, user: dict = Depends(verify_supabase_user)):
     code = body.code.strip().upper()
     with db() as con:
+        from . import free_guard as _free_guard
+        _free_guard.check_coupon(con, user["user_id"])     # guessing codes: 10 tries an hour per account
         # One coupon per account, period — without this, a single person
         # just redeems every code they can get their hands on from the
         # same account instead of "sharing" one, which defeats the entire
@@ -1092,6 +1095,32 @@ async def _vault_error(request, exc):
     # doesn't match): a clear answer, never a stack trace and never plaintext.
     from fastapi.responses import JSONResponse
     return JSONResponse(status_code=500, content={"detail": f"Encryption error: {exc}"})
+
+# Network guard: a fully blocked network (blocked_identities kind ip_all) gets nothing; a network piling up refused
+# answers is blocked for an hour by app/free_guard.py. Registered before CORS, so it runs inside it and blocked
+# answers still carry CORS headers (the admin console can show them).
+@app.middleware("http")
+async def _network_guard(request, call_next):
+    from fastapi.responses import JSONResponse
+    from starlette.concurrency import run_in_threadpool
+    from . import user_admin as _user_admin, free_guard as _free_guard
+    try:
+        ip = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip() \
+             or (request.client.host if request.client else "")
+    except Exception:
+        ip = ""
+    if ip:
+        blocked = _user_admin.network_blocked(db, ip) if _user_admin.cache_fresh() \
+            else await run_in_threadpool(_user_admin.network_blocked, db, ip)
+        if blocked:
+            return JSONResponse(status_code=403, content={
+                "detail": "Access from this network has been blocked by Kryex Labs. "
+                          "If you think this is a mistake, email support@kryexlabs.com."})
+    response = await call_next(request)
+    if ip and response.status_code in (401, 403, 404, 405):
+        await run_in_threadpool(_free_guard.note_refused, db, ip)
+    return response
+
 
 # CORS: the admin panel (Vercel) calls /admin/* from the browser.
 app.add_middleware(

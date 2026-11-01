@@ -20,8 +20,12 @@
   is_blocked(email) is what sign-in (/license/exchange) and every governed call
   (gateway.license_user) consult; ip_listed(ip) is what the free models consult
   (app/free_access.py): a blocked IP never stops anyone using their own model or
-  key. The whole block list is small and cached for 60 s, so the checks cost
-  nothing on the hot path.
+  key. network_blocked(ip) is the stronger kind 'ip_all' (migration 064): every
+  request from that network is refused (main.py's network guard) -- for a network
+  that attacked or flooded Kryex's servers, set by staff or for an hour by
+  app/free_guard.py. Blocks with an expires_at end by themselves. The whole
+  block list is small and cached for 60 s, so the checks cost nothing on the
+  hot path.
 
 Admins (console or platform) can't be blocked or deleted from here: remove the
 admin role first. That keeps anyone from locking Kryex staff out by accident.
@@ -39,16 +43,21 @@ log = logging.getLogger("kryex.user_admin")
 BAN_DURATION = "876000h"            # ~100 years: Supabase's "banned until"
 
 # ── block list cache ───────────────────────────────────────────────────────
-_CACHE = {"at": 0.0, "emails": set(), "ips": set()}
+_CACHE = {"at": 0.0, "emails": set(), "ips": set(), "ips_all": set()}
 _LOCK = threading.Lock()
 _TTL = 60.0
 
 
 def _load(con) -> None:
-    rows = con.run("select kind, lower(value) from kryex.blocked_identities")
+    try:
+        rows = con.run("""select kind, lower(value) from kryex.blocked_identities
+                           where expires_at is null or expires_at > now()""")
+    except Exception:          # before migration 064 (no expires_at)
+        rows = con.run("select kind, lower(value) from kryex.blocked_identities")
     with _LOCK:
         _CACHE["emails"] = {v for k, v in rows if k == "email"}
         _CACHE["ips"] = {v for k, v in rows if k == "ip"}
+        _CACHE["ips_all"] = {v for k, v in rows if k == "ip_all"}
         _CACHE["at"] = time.time()
 
 
@@ -78,8 +87,18 @@ def is_blocked(db, email: str | None = None) -> bool:
 
 
 def ip_listed(db, ip: str | None) -> bool:
-    """True when the IP is on the block list: no free Kryex models from there (own models and keys still work)."""
-    return _listed(db, "ips", ip)
+    """True when the IP is on the block list: no free Kryex models from there (own models and keys still work).
+    A fully blocked network (ip_all) counts too."""
+    return _listed(db, "ips", ip) or _listed(db, "ips_all", ip)
+
+
+def network_blocked(db, ip: str | None) -> bool:
+    """True when every request from this IP is refused (kind 'ip_all', not expired)."""
+    return _listed(db, "ips_all", ip)
+
+
+def cache_fresh() -> bool:
+    return time.time() - _CACHE["at"] <= _TTL
 
 
 # ── Supabase admin calls (replaced in tests) ───────────────────────────────
@@ -231,15 +250,31 @@ def delete_account(con, user_id: str, actor: str, confirm_email: str, also_block
 
 def list_blocks(con) -> list:
     return [{"id": int(r[0]), "kind": r[1], "value": r[2], "reason": r[3], "created_by": r[4],
-             "created_at": r[5].isoformat()} for r in con.run(
-        "select id, kind, value, reason, created_by, created_at from kryex.blocked_identities order by created_at desc")]
+             "created_at": r[5].isoformat(), "expires_at": r[6].isoformat() if r[6] else None} for r in con.run(
+        """select id, kind, value, reason, created_by, created_at, expires_at from kryex.blocked_identities
+            where expires_at is null or expires_at > now() order by created_at desc""")]
 
 
 def add_block(con, kind: str, value: str, reason: str, actor: str) -> None:
-    if kind not in ("email", "ip") or not (value or "").strip():
-        raise HTTPException(422, "kind must be email or ip, with a value")
+    if kind not in ("email", "ip", "ip_all") or not (value or "").strip():
+        raise HTTPException(422, "kind must be email, ip or ip_all, with a value")
     _add_block(con, kind, value, reason, actor)
     invalidate()
+
+
+def block_network(con, ip: str, reason: str, actor: str, hours: float | None = None) -> bool:
+    """Refuse every request from this IP (kind ip_all), for `hours` or until removed. True when newly added."""
+    rows = con.run("""insert into kryex.blocked_identities (kind, value, reason, created_by, expires_at)
+                      values ('ip_all', :v, :r, :by, case when cast(:h as float8) is null then null
+                                                          else now() + make_interval(secs => cast(:h as float8) * 3600) end)
+                      on conflict (kind, lower(value)) do update
+                         set expires_at = case when kryex.blocked_identities.expires_at is null then null
+                                               else excluded.expires_at end,
+                             reason = case when kryex.blocked_identities.expires_at is not null and kryex.blocked_identities.expires_at <= now()
+                                           then excluded.reason else kryex.blocked_identities.reason end
+                      returning (xmax = 0)""", v=ip.strip().lower(), r=reason[:300], by=actor, h=hours)
+    invalidate()
+    return bool(rows and rows[0][0])
 
 
 def remove_block(con, block_id: int) -> bool:
