@@ -278,6 +278,12 @@ def notify_new_signups(con) -> int:
         if is_test_address(email):
             continue
         method = _method(app_meta)
+        # Only announce an account that is really someone: email verified, or signed in through a provider (OAuth is
+        # verified by definition). An unconfirmed email sign-up is not announced -- this is what keeps a sign-up flood
+        # (garbage addresses that never confirm) from flooding the staff inbox. A real person confirms within minutes
+        # and is announced then; the dedupe by ref=signup-{uid} still sends exactly one email per account.
+        if not (bool(confirmed) or method != "email"):
+            continue
         data = {"email": email or "", "name": _name(user_meta), "method": method,
                 "confirmed": bool(confirmed) or method != "email",
                 "created_at": _iso(created), "user_id": uid,

@@ -611,6 +611,9 @@ def _gc_signup_otp() -> None:
 _SIGNUP_LIMITS = {"email": (5, 3600), "ip": (30, 3600)}   # (max requests, window seconds)
 _signup_hits: dict = {}
 _signup_hits_lock = __import__("threading").Lock()
+_EMAIL_RE = __import__("re").compile(r"^[^@\s]+@[^@\s]+\.[^@\s.]+$")   # one @, a dot in the domain, no spaces
+# Domains nobody may self-sign-up with: Kryex's own corporate domain (staff come in by invite). Comma-separated override.
+_RESERVED_SIGNUP_DOMAINS = {d.strip().lower() for d in os.environ.get("KRYEX_RESERVED_SIGNUP_DOMAINS", "kryexlabs.com").split(",") if d.strip()}
 
 
 def _client_ip(request) -> str:
@@ -673,8 +676,28 @@ def signup_request(body: SignupRequestBody, request: Request = None):
     (the same one every admin invite and password reset already uses)
     emails just that code."""
     email = body.email.strip().lower()
-    if not email or "@" not in email:
-        raise HTTPException(422, "valid email required")
+    ip = _client_ip(request)
+    # A malformed address, or one aimed at Kryex's own corporate domain (nobody self-signs-up as deepak@kryexlabs.com --
+    # staff are provisioned by invite), is an attack, not a mistake. Refuse it AND feed it to the network guard so a
+    # flood of them auto-blocks the whole network (app/free_guard.py). Real people never hit this.
+    from . import free_guard as _free_guard
+    real_ip = ip not in ("direct", "unknown", "")      # a genuine client IP (not an internal/script call)
+    def _reject_signup(code, msg):
+        if real_ip:
+            try:
+                _free_guard.note_refused(db, ip)
+            except Exception:
+                pass
+        raise HTTPException(code, msg)
+    if not email or not _EMAIL_RE.match(email):
+        _reject_signup(422, "valid email required")
+    if email.rsplit("@", 1)[1] in _RESERVED_SIGNUP_DOMAINS:
+        _reject_signup(403, "This email domain is managed by Kryex Labs. Ask your administrator for access.")
+    # One shared per-IP limit across every instance (also covers sign-in starts): a flood here is paced and, sustained,
+    # auto-blocks the network. Legit people signing up once are nowhere near it.
+    if real_ip:
+        with db() as con:
+            _free_guard.check_signin(con, ip)
     _signup_rate_check(request, email)
     if body.password and len(body.password) < 8:
         raise HTTPException(422, "password must be at least 8 characters")
