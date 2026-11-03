@@ -34,8 +34,16 @@ from .gateway import license_user
 
 router = APIRouter()
 
-WORK_ROLES = ["Software engineering", "Data & analytics", "DevOps & infrastructure", "Security",
-              "Product management", "Design", "Research", "Leadership", "Student", "Other"]
+WORK_ROLES = ["Software engineering", "Web & mobile development", "Data & analytics", "Data science & machine learning",
+              "DevOps & infrastructure", "Security", "QA & testing", "Product management", "Design", "Research",
+              "Science & academia", "Teaching", "Writing & content", "Marketing & sales", "Finance", "Operations",
+              "Founder", "Leadership", "Student", "Other"]
+# "Other" with the person's own words is stored as "Other: <words>" (the app shows a box for them; the agent is told
+# the words, not "Other").
+OTHER_PREFIX = "Other: "
+OTHER_MAX = 50
+# How Kryex should reply, in every chat on every device (profiles.settings -> 'profile' -> 'reply_style').
+REPLY_STYLES = ("default", "concise", "detailed")
 MAX_AVATAR_BYTES = 1_000_000          # after the app's resize to 256 px this is ~30-80 KB
 _AVATAR_HOSTS = ("googleusercontent.com", "githubusercontent.com", "gravatar.com")
 _CTRL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
@@ -116,12 +124,12 @@ def account(user: dict = Depends(license_user)):
     uid = user["sub"]
     with db() as con:
         r = con.run("""select p.email, p.full_name, p.display_name, p.work_role, p.instructions, p.created_at,
-                              p.org_id, o.name, p.avatar_seeded, p.status
+                              p.org_id, o.name, p.avatar_seeded, p.status, coalesce(p.settings->'profile'->>'reply_style', '')
                          from kryex.profiles p left join kryex.orgs o on o.id = p.org_id
                         where p.user_id = cast(:u as uuid)""", u=uid)
         if not r:
             raise HTTPException(404, "profile not found")
-        email, full_name, display, work, instr, created, org_id, org_name, seeded, status = r[0]
+        email, full_name, display, work, instr, created, org_id, org_name, seeded, status, reply_style = r[0]
         um, am = _meta(con, uid)
         if full_name is None:
             full_name = _clean(um.get("full_name") or um.get("name") or um.get("user_name") or "", 80)
@@ -147,9 +155,11 @@ def account(user: dict = Depends(license_user)):
         "ok": True,
         "profile": {"email": email, "full_name": full_name or "", "display_name": display or "",
                     "work_role": work or "", "instructions": instr or "",
+                    "reply_style": reply_style if reply_style in REPLY_STYLES else "default",
                     "avatar_version": _iso(av[0][0]) if av else None,
                     "sign_in_provider": provider, "member_since": _iso(created)},
         "work_roles": WORK_ROLES,
+        "reply_styles": list(REPLY_STYLES),
         "organization": {"id": str(org_id) if org_id else None, "name": org_name or ""},
         "role": "admin" if is_admin else role_name,
         "team": team[0][0] if team else None,
@@ -166,6 +176,7 @@ class ProfileBody(BaseModel):
     display_name: str | None = None
     work_role: str | None = None
     instructions: str | None = None
+    reply_style: str | None = None
 
 
 @router.patch("/v1/account/profile")
@@ -177,14 +188,28 @@ def update_profile(body: ProfileBody, user: dict = Depends(license_user)):
         sets.append("display_name = :dn"); args["dn"] = _clean(body.display_name, 40)
     if body.work_role is not None:
         w = _clean(body.work_role, 60)
-        if w and w not in WORK_ROLES:
-            raise HTTPException(422, "Pick one of the listed kinds of work.")
+        if w.startswith("Other:"):
+            detail = re.sub(r"\s+", " ", w[len("Other:"):]).strip()
+            if not detail:
+                w = "Other"
+            elif len(detail) > OTHER_MAX:
+                raise HTTPException(422, f"Keep it to {OTHER_MAX} characters.")
+            else:
+                w = OTHER_PREFIX + detail
+        elif w and w not in WORK_ROLES:
+            raise HTTPException(422, "Pick one of the listed kinds of work, or Other and say what you do.")
         sets.append("work_role = :wr"); args["wr"] = w
     if body.instructions is not None:
         if len(body.instructions) > 4000:
             raise HTTPException(422, "Instructions can be up to 4,000 characters.")
         sets.append("instructions = :ins")
         args["ins"] = _CTRL.sub("", body.instructions).strip()
+    if body.reply_style is not None:
+        if body.reply_style not in REPLY_STYLES:
+            raise HTTPException(422, "Reply style must be default, concise or detailed.")
+        sets.append("""settings = jsonb_set(coalesce(settings, '{}'::jsonb), '{profile}',
+                       coalesce(settings->'profile', '{}'::jsonb) || jsonb_build_object('reply_style', cast(:rs as text)), true)""")
+        args["rs"] = body.reply_style
     if not sets:
         return {"ok": True}
     with db() as con:
