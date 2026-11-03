@@ -32,9 +32,12 @@ Why these exist:
     Cursor-style — see auth_login below), which reuses this SAME state ->
     poll -> complete handoff for email+password/OTP, not just OAuth.
 """
+import base64
 import html
 import json
+import logging
 import os
+import re
 import secrets
 from urllib.parse import quote, urlencode
 
@@ -44,6 +47,8 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from pydantic import BaseModel
 
 from .main import SUPABASE_URL, ANON_KEY, db
+
+log = logging.getLogger("kryex.auth")
 
 router = APIRouter()
 
@@ -242,6 +247,69 @@ _CROSS_ICON = """<svg width="24" height="24" viewBox="0 0 24 24" fill="none" str
 WEB_STATE_PREFIX = "w_"   # a sign-in started on www.kryexlabs.com (the shared-artifact viewer), not the desktop app
 
 
+def error_url(state: str, reason: str) -> str:
+    """The error page for a failed sign-in -- the web variant for a sign-in started on a Kryex web page."""
+    web = "&web=1" if str(state or "").startswith(WEB_STATE_PREFIX) else ""
+    return f"{KRYEX_CLOUD_URL}/auth/error?reason={quote(reason)}{web}"
+
+
+ACCOUNT_BLOCKED = ("This account ({email}) is blocked from Kryex, so it can't sign in. If you have another account, sign "
+                   "in with that one. If you think this is a mistake, write to support@kryexlabs.com.")
+ACCOUNT_SUSPENDED = ("This account ({email}) is suspended, so it can't sign in right now. If you have another account, sign "
+                     "in with that one. If you think this is a mistake, write to support@kryexlabs.com.")
+ACCOUNT_REFUSED = ACCOUNT_BLOCKED   # the wording used where we only know "the sign-in service refused this account"
+
+
+def account_refusal(email: str) -> str:
+    """Why an account may not sign in, in words for the person ('' when nothing stops it): blocked (auth.users
+    banned_until in the future) or suspended/deleted (kryex.profiles.status). Explains a refused sign-in instead of a
+    bare 'Could not create a session'. Only called with an email the provider has just vouched for."""
+    email = (email or "").strip().lower()
+    if not email:
+        return ""
+    try:
+        from . import user_admin
+        if user_admin.is_blocked(db, email):                # on the block list: no Kryex at all
+            return ACCOUNT_BLOCKED.format(email=email)
+        with db() as con:
+            r = con.run("""select (u.banned_until is not null and u.banned_until > now()), coalesce(p.status, '')
+                             from auth.users u left join kryex.profiles p on p.user_id = u.id
+                            where lower(u.email) = :e limit 1""", e=email)
+    except Exception as e:                                  # a plain Postgres without banned_until (tests), or a blip
+        log.warning("account_refusal lookup failed: %s", type(e).__name__)
+        return ""
+    if r and r[0][0]:
+        return ACCOUNT_BLOCKED.format(email=email)
+    if r and r[0][1] in ("suspended", "deleted"):
+        return ACCOUNT_SUSPENDED.format(email=email)
+    return ""
+
+
+def _jwt_email(token: str) -> str:
+    """The email claim of an id_token we just received from the provider's token endpoint over TLS (the provider's
+    own answer). Only used to explain a refusal -- never to sign anyone in."""
+    try:
+        part = token.split(".")[1]
+        return str(json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4))).get("email") or "")
+    except Exception:
+        return ""
+
+
+def _fail_signin(state: str, provider: str, step: str, reason: str, detail: str = "") -> RedirectResponse:
+    """A sign-in that can't finish: logged (no secrets), remembered against the pending state so the app or web page
+    polling for it shows the same reason instead of waiting, and the person sees the error page."""
+    log.warning("sign-in failed: provider=%s step=%s web=%s %s", provider, step,
+                str(state or "").startswith(WEB_STATE_PREFIX), detail)
+    if state:
+        try:
+            with db() as con:
+                con.run("update kryex.pending_auth_sessions set tokens = :t where state = :s and tokens is null",
+                        t=json.dumps({"error": reason}), s=state)
+        except Exception:
+            pass
+    return RedirectResponse(error_url(state, reason))
+
+
 def verified_url(state: str) -> str:
     """Where a finished sign-in lands. A website sign-in (state minted with ?client=web) gets a page that closes
     itself instead of one that launches the desktop app through kryex://."""
@@ -281,11 +349,27 @@ def auth_verified(oauth: str = Query(default=""), web: str = Query(default="")):
 
 
 @router.get("/auth/error", response_class=HTMLResponse)
-def auth_error(reason: str = Query(default="Something went wrong")):
+def auth_error(reason: str = Query(default="Something went wrong"), web: str = Query(default="")):
+    refused = " is blocked from Kryex" in reason or " is suspended" in reason
+    title = ("This account is blocked" if " is blocked from Kryex" in reason
+             else "This account is suspended" if " is suspended" in reason else "Couldn't complete sign-in")
+    if web == "1":
+        # Started on a Kryex web page (a shared artifact): no "go back to the app" -- that page shows the reason too.
+        nxt = ("<b>Close this window</b>, then choose sign in again on the Kryex page: Google lets you pick another "
+               "account." if refused else "<b>Close this window</b> to go back to the Kryex page you came from.")
+        return HTMLResponse(_page("Error", f"""
+      <div class="status-icon err">{_CROSS_ICON}</div>
+      <h1>{title}</h1>
+      <p>{html.escape(reason)}</p>
+      <p class="close-note">{nxt}</p>
+      <p style="margin-top:18px;font-size:12.5px;">If this keeps happening, contact
+        <a href="mailto:support@kryexlabs.com" style="color:#ff9d94;">support@kryexlabs.com</a>.</p>
+    """, accent="#ff7b72"))
     body = f"""
       <div class="status-icon err">{_CROSS_ICON}</div>
-      <h1>Couldn't complete sign-in</h1>
+      <h1>{title}</h1>
       <p>{html.escape(reason)}</p>
+      {'<p class="close-note">Go back to Kryex Code and choose Sign in again: Google lets you pick another account.</p>' if refused else ''}
       <a class="primary-link err" href="kryex://open">{_RETURN_ICON}Go back to Kryex Code</a>
       <p class="close-note">Started on a Kryex web page (a shared artifact)? <b>Close this window</b> and choose
         sign in again there.</p>
@@ -358,10 +442,14 @@ def _password_field_html(field_id: str, label: str, placeholder: str = "") -> st
 
 
 @router.get("/auth/login", response_class=HTMLResponse)
-def auth_login(state: str = Query(default=""), mode: str = Query(default="")):
+def auth_login(state: str = Query(default=""), mode: str = Query(default=""), reset: str = Query(default="")):
     with db() as con:
         exists = con.run("select 1 from kryex.pending_auth_sessions where state = :s", s=state) if state else []
-    if not state or not exists:
+    if (not state or not exists) and reset == "1":
+        # A password-reset link opened after the sign-in it came from expired: the reset still works, there is just
+        # no app or page waiting to be signed in, so the person signs in again with the new password.
+        state = ""
+    elif not state or not exists:
         # A stale/missing state (e.g. this tab reopened long after the
         # desktop's poll gave up) is a dead end for the handoff back to the
         # app no matter what happens next — fail loudly here instead of
@@ -582,7 +670,44 @@ def auth_login(state: str = Query(default=""), mode: str = Query(default="")):
           <p class="as-email">Signing in as <strong id="signin-email-label"></strong></p>
           {_password_field_html("f-pass", "Password")}
           <button type="button" class="primary" id="btn-signin">Sign in</button>
+          <div style="text-align:center;margin-top:12px;">
+            <button type="button" class="linklike" id="btn-forgot">Forgot password?</button>
+          </div>
           <div class="msg" id="msg-signin"></div>
+        </div>
+
+        <div id="view-forgot" class="view">
+          <div class="back-row"><button type="button" data-back="view-email">&larr; Back</button></div>
+          <h1>Reset your password</h1>
+          <p class="sub">Enter your account's email. We'll send you a link to choose a new password.</p>
+          <div class="field"><label for="f-forgot-email">Email</label>
+            <input type="email" id="f-forgot-email" autocomplete="email" spellcheck="false"></div>
+          <button type="button" class="primary" id="btn-forgot-send">Send reset link</button>
+          <div class="msg" id="msg-forgot"></div>
+        </div>
+
+        <div id="view-forgot-sent" class="view">
+          <h1>Check your email</h1>
+          <p class="sub">If <strong id="forgot-sent-email"></strong> has a Kryex account, a link to reset its password
+            is on its way. It works once, for one hour.</p>
+          <p class="sub">Nothing arrived after a few minutes? Check spam, or try again.</p>
+          <div style="text-align:center;margin-top:12px;">
+            <button type="button" class="linklike" data-back="view-email">Back to sign in</button>
+          </div>
+        </div>
+
+        <div id="view-reset" class="view">
+          <h1>Choose a new password</h1>
+          <p class="sub">At least 8 characters. Signing in elsewhere with the old password stops working.</p>
+          {_password_field_html("f-new-pass", "New password")}
+          {_password_field_html("f-new-pass2", "Confirm new password")}
+          <button type="button" class="primary" id="btn-reset">Save new password</button>
+          <div class="msg" id="msg-reset"></div>
+        </div>
+
+        <div id="view-reset-done" class="view">
+          <h1>Password updated</h1>
+          <p class="sub" id="reset-done-text">Go back to Kryex and sign in with your new password.</p>
         </div>
 
         <div id="view-otp" class="view">
@@ -627,6 +752,12 @@ def auth_login(state: str = Query(default=""), mode: str = Query(default="")):
   var CLOUD_URL = {json.dumps(KRYEX_CLOUD_URL)};
   var STATE = {json.dumps(state)};
   var VERIFIED_URL = {json.dumps(verified_url(state))};
+  var ERR_WEB = {json.dumps('&web=1' if str(state or '').startswith(WEB_STATE_PREFIX) else '')};
+  var SUSPENDED = 'This account is blocked from Kryex, so it can\u2019t sign in. If you have another account, sign in with that one. If you think this is a mistake, write to support@kryexlabs.com.';
+  function authErr(d, fallback) {{
+    var m = (d && (d.error_description || d.msg || d.message)) || '';
+    return /banned/i.test(m) || (d && d.error_code === 'user_banned') ? SUSPENDED : (m || fallback);
+  }}
   var $ = function(id) {{ return document.getElementById(id); }};
   var mode = 'signin';   // 'signin' | 'signup'
   // ?mode=signup (the desktop's "Create account") opens on the sign-up view.
@@ -635,7 +766,8 @@ def auth_login(state: str = Query(default=""), mode: str = Query(default="")):
   var verifiedTokens = null;   // {{access_token, refresh_token, expires_in}} — held between
                                 // the OTP step and the password step for a NEW account.
 
-  var VIEWS = ['view-email', 'view-signin-pass', 'view-otp', 'view-signup-pass', 'view-wait'];
+  var VIEWS = ['view-email', 'view-signin-pass', 'view-otp', 'view-signup-pass', 'view-wait',
+               'view-forgot', 'view-forgot-sent', 'view-reset', 'view-reset-done'];
   function showView(id) {{
     VIEWS.forEach(function(v) {{ $(v).classList.toggle('active', v === id); }});
   }}
@@ -681,9 +813,9 @@ def auth_login(state: str = Query(default=""), mode: str = Query(default="")):
       }});
       var d = await r.json();
       if (d.ok) {{ window.location = VERIFIED_URL; }}
-      else {{ window.location = CLOUD_URL + '/auth/error?reason=' + encodeURIComponent(d.error || 'Relay failed'); }}
+      else {{ window.location = CLOUD_URL + '/auth/error?reason=' + encodeURIComponent(d.error || 'Relay failed') + ERR_WEB; }}
     }} catch (e) {{
-      window.location = CLOUD_URL + '/auth/error?reason=' + encodeURIComponent(String(e));
+      window.location = CLOUD_URL + '/auth/error?reason=' + encodeURIComponent(String(e)) + ERR_WEB;
     }}
   }}
 
@@ -749,7 +881,7 @@ def auth_login(state: str = Query(default=""), mode: str = Query(default="")):
       }});
       var d = await r.json();
       if (!r.ok || !d.access_token) {{
-        setMsg(msgEl, d.error_description || d.msg || 'Sign-in failed', false);
+        setMsg(msgEl, authErr(d, 'Sign-in failed'), false);
         btn.disabled = false; return;
       }}
       completeSession(d.access_token, d.refresh_token, d.expires_in);
@@ -760,6 +892,74 @@ def auth_login(state: str = Query(default=""), mode: str = Query(default="")):
   }}
   $('btn-signin').addEventListener('click', signIn);
   $('f-pass').addEventListener('keydown', function(e) {{ if (e.key === 'Enter') signIn(); }});
+
+  // Forgot password: one request, the same answer whether or not the account exists (no probing for accounts).
+  $('btn-forgot').addEventListener('click', function() {{
+    $('f-forgot-email').value = pendingEmail || $('f-email').value || '';
+    setMsg($('msg-forgot'), '', false);
+    showView('view-forgot');
+    $('f-forgot-email').focus();
+  }});
+  async function sendReset() {{
+    var email = ($('f-forgot-email').value || '').trim().toLowerCase();
+    var msgEl = $('msg-forgot');
+    if (!/^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$/.test(email)) {{ setMsg(msgEl, 'Enter a valid email address', false); return; }}
+    var btn = $('btn-forgot-send');
+    btn.disabled = true;
+    try {{
+      var r = await fetch(CLOUD_URL + '/auth/password/forgot', {{
+        method: 'POST', headers: {{'Content-Type':'application/json'}},
+        body: JSON.stringify({{ email: email, state: STATE }})
+      }});
+      var d = await r.json().catch(function() {{ return {{}}; }});
+      if (!r.ok) {{ setMsg(msgEl, d.detail || 'Could not send the link. Try again in a minute.', false); btn.disabled = false; return; }}
+      $('forgot-sent-email').textContent = email;
+      showView('view-forgot-sent');
+    }} catch (e) {{
+      setMsg(msgEl, 'Request failed — ' + e.message, false);
+    }}
+    btn.disabled = false;
+  }}
+  $('btn-forgot-send').addEventListener('click', sendReset);
+  $('f-forgot-email').addEventListener('keydown', function(e) {{ if (e.key === 'Enter') sendReset(); }});
+
+  // Opened from the reset email: /auth/login?reset=1#t=<one-time token>. The token stays in the fragment (never sent
+  // in a URL to any server or kept in history) and is wiped from the address bar straight away.
+  var RESET_TOKEN = '';
+  (function() {{
+    var h = new URLSearchParams(window.location.hash.replace(/^#/, ''));
+    RESET_TOKEN = h.get('t') || '';
+    if (RESET_TOKEN) {{
+      try {{ history.replaceState(null, '', window.location.pathname + window.location.search); }} catch (e) {{}}
+      showView('view-reset');
+    }}
+  }})();
+  async function saveNewPassword() {{
+    var a = $('f-new-pass').value || '', b = $('f-new-pass2').value || '';
+    var msgEl = $('msg-reset');
+    if (a.length < 8) {{ setMsg(msgEl, 'Use at least 8 characters', false); return; }}
+    if (a !== b) {{ setMsg(msgEl, "The two passwords don't match", false); return; }}
+    var btn = $('btn-reset');
+    btn.disabled = true;
+    try {{
+      var r = await fetch(CLOUD_URL + '/auth/password/set', {{
+        method: 'POST', headers: {{'Content-Type':'application/json'}},
+        body: JSON.stringify({{ token: RESET_TOKEN, password: a, state: STATE }})
+      }});
+      var d = await r.json().catch(function() {{ return {{}}; }});
+      if (!r.ok) {{ setMsg(msgEl, authErr({{ msg: d.detail }}, 'Could not save the new password.'), false); btn.disabled = false; return; }}
+      if (d.signed_in) {{ window.location = VERIFIED_URL; return; }}
+      $('reset-done-text').textContent = ERR_WEB
+        ? 'Close this window and sign in again on the Kryex page you came from, with your new password.'
+        : 'Go back to Kryex Code and sign in with your new password.';
+      showView('view-reset-done');
+    }} catch (e) {{
+      setMsg(msgEl, 'Request failed — ' + e.message, false);
+      btn.disabled = false;
+    }}
+  }}
+  $('btn-reset').addEventListener('click', saveNewPassword);
+  $('f-new-pass2').addEventListener('keydown', function(e) {{ if (e.key === 'Enter') saveNewPassword(); }});
 
   // Step 2 (sign-up): verify the emailed code. Success hands back a REAL
   // Supabase session already — held here, not completed yet, until the
@@ -777,7 +977,7 @@ def auth_login(state: str = Query(default=""), mode: str = Query(default="")):
       }});
       var d = await r.json();
       if (!r.ok || !d.access_token) {{
-        setMsg(msgEl, d.error_description || d.msg || "That code didn't work — check it and try again.", false);
+        setMsg(msgEl, authErr(d, "That code didn't work — check it and try again."), false);
         btn.disabled = false; return;
       }}
       verifiedTokens = {{ access_token: d.access_token, refresh_token: d.refresh_token, expires_in: d.expires_in }};
@@ -1038,11 +1238,12 @@ def direct_oauth_callback(provider: str, code: str = Query(default=""), state: s
     GitHub), and stores it exactly like oauth_complete does for every
     other path."""
     if error:
-        return RedirectResponse(f"{KRYEX_CLOUD_URL}/auth/error?reason={quote(error)}")
+        why = "You cancelled the sign-in." if error == "access_denied" else f"{provider.title()} returned: {error}"
+        return _fail_signin(state, provider, "provider", why, error[:80])
     if not _direct_oauth_enabled(provider):
-        return RedirectResponse(f"{KRYEX_CLOUD_URL}/auth/error?reason=Provider+not+configured")
+        return _fail_signin(state, provider, "config", "This sign-in method isn't set up. Try another one.")
     if not code or not state:
-        return RedirectResponse(f"{KRYEX_CLOUD_URL}/auth/error?reason=Missing+code+or+state")
+        return RedirectResponse(error_url(state, "The sign-in response was incomplete. Try again."))
 
     cfg = _DIRECT_OAUTH[provider]
     client_id, client_secret = _direct_oauth_creds(provider)
@@ -1052,26 +1253,28 @@ def direct_oauth_callback(provider: str, code: str = Query(default=""), state: s
             "redirect_uri": _direct_oauth_redirect_uri(provider), "grant_type": "authorization_code",
         }, headers={"Accept": "application/json"}, timeout=15)
     except requests.RequestException:
-        return RedirectResponse(f"{KRYEX_CLOUD_URL}/auth/error?reason="
-                                f"{quote(f'Could not reach {provider}')}")
+        return _fail_signin(state, provider, "token", f"Couldn't reach {provider.title()}. Try again.")
     if tr.status_code != 200:
-        return RedirectResponse(f"{KRYEX_CLOUD_URL}/auth/error?reason="
-                                f"{quote(f'{provider.title()} rejected the sign-in')}")
+        return _fail_signin(state, provider, "token", f"{provider.title()} rejected the sign-in. Try again.",
+                            f"status={tr.status_code}")
     token_data = tr.json()
 
     if provider == "github":
         gh_access_token = token_data.get("access_token") or ""
         if not gh_access_token:
             reason = token_data.get("error_description") or "GitHub rejected the sign-in"
-            return RedirectResponse(f"{KRYEX_CLOUD_URL}/auth/error?reason={quote(reason)}")
+            return _fail_signin(state, provider, "token", reason)
         sd = _finish_github_session(gh_access_token)
         if not sd:
-            return RedirectResponse(f"{KRYEX_CLOUD_URL}/auth/error?reason="
-                                    f"Could+not+verify+a+GitHub+email+for+your+account")
+            return _fail_signin(state, provider, "session", "Couldn't verify an email address on your GitHub account.")
     else:
         id_token = token_data.get("id_token") or ""
         if not id_token:
-            return RedirectResponse(f"{KRYEX_CLOUD_URL}/auth/error?reason=No+identity+token+returned")
+            return _fail_signin(state, provider, "token", "No identity came back from the sign-in. Try again.")
+        email = _jwt_email(id_token)
+        refused = account_refusal(email)
+        if refused:
+            return _fail_signin(state, provider, "account", refused, "account refused")
         sr = requests.post(f"{SUPABASE_URL}/auth/v1/token?grant_type=id_token",
                            headers={"apikey": ANON_KEY, "Content-Type": "application/json"},
                            json={"provider": cfg["supabase_provider"], "id_token": id_token}, timeout=15)
@@ -1082,10 +1285,12 @@ def direct_oauth_callback(provider: str, code: str = Query(default=""), state: s
             # the session through the admin API -- the exact path GitHub sign-in already takes.
             sd = _mint_from_google_id_token(id_token) or {}
         if not sd.get("access_token"):
-            return RedirectResponse(f"{KRYEX_CLOUD_URL}/auth/error?reason=Could+not+create+a+session")
+            return _fail_signin(state, provider, "session",
+                                "Kryex couldn't finish signing you in. Try again in a minute.",
+                                f"id_token_grant={sr.status_code}")
 
     if not _store_completed_session(state, sd["access_token"], sd.get("refresh_token", ""), sd.get("expires_in")):
-        return RedirectResponse(f"{KRYEX_CLOUD_URL}/auth/error?reason=Sign-in+session+expired+%E2%80%94+try+again")
+        return RedirectResponse(error_url(state, "This sign-in expired. Start again."))
     from . import console_auth
     back = console_auth.console_redirect_for(state)   # "Continue with Google" on the admin console
     return RedirectResponse(back or verified_url(state))
@@ -1136,6 +1341,8 @@ def oauth_init(body: OAuthInitBody, request: Request = None):
             "response_type": "code",
             "scope": cfg["scope"],
             "state": state,
+            # Several accounts signed in to Google / Microsoft: always ask which one, never silently reuse the last.
+            **({"prompt": "select_account"} if provider in ("google", "microsoft") else {}),
         })
         return {"ok": True, "authorize_url": f"{cfg['authorize_url']}?{qs}", "state": state}
 
@@ -1173,6 +1380,7 @@ def oauth_callback(state: str = Query(default="")):
     (implicit flow) — invisible to this handler. This page's JS reads the
     fragment and posts it to /auth/oauth/complete."""
     safe_state = html.escape(state)
+    err_web = "&web=1" if str(state or "").startswith(WEB_STATE_PREFIX) else ""
     body = f"""
       <h1>Finishing sign-in&hellip;</h1>
       <p>One moment.</p>
@@ -1186,7 +1394,7 @@ def oauth_callback(state: str = Query(default="")):
           var err = hash.get('error_description') || hash.get('error');
           var statusEl = document.getElementById('status');
           if (err || !access_token) {{
-            window.location = '{KRYEX_CLOUD_URL}/auth/error?reason=' + encodeURIComponent(err || 'No session returned');
+            window.location = '{KRYEX_CLOUD_URL}/auth/error?reason=' + encodeURIComponent(/banned/i.test(err || '') ? {json.dumps(ACCOUNT_REFUSED.format(email='this account').replace(' (this account)', ''))} : (err || 'No session returned')) + '{err_web}';
             return;
           }}
           fetch('{KRYEX_CLOUD_URL}/auth/oauth/complete', {{
@@ -1197,9 +1405,9 @@ def oauth_callback(state: str = Query(default="")):
             }})
           }}).then(function(r) {{ return r.json(); }}).then(function(d) {{
             if (d.ok) {{ window.location = {json.dumps(verified_url(state))}; }}
-            else {{ window.location = '{KRYEX_CLOUD_URL}/auth/error?reason=' + encodeURIComponent(d.error || 'Relay failed'); }}
+            else {{ window.location = '{KRYEX_CLOUD_URL}/auth/error?reason=' + encodeURIComponent(d.error || 'Relay failed') + '{err_web}'; }}
           }}).catch(function(e) {{
-            window.location = '{KRYEX_CLOUD_URL}/auth/error?reason=' + encodeURIComponent(String(e));
+            window.location = '{KRYEX_CLOUD_URL}/auth/error?reason=' + encodeURIComponent(String(e)) + '{err_web}';
           }});
         }})();
       </script>
@@ -1233,6 +1441,116 @@ async def oauth_complete(request: Request):
     return {"ok": True}
 
 
+# ── Password reset (forgot password on the hosted sign-in page) ───────────────────────────────────────────────────
+RESET_PER_EMAIL_HOUR = 3
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+class ForgotBody(BaseModel):
+    email: str
+    state: str = ""
+
+
+def _send_reset_email(email: str, state: str) -> None:
+    """Runs in the background: a one-time recovery token from the admin API (no Supabase mailer, no redirect
+    allow-list), linked to Kryex's own sign-in page, sent through Kryex's mail route. Never raises."""
+    from .admin_api import _supabase_admin_headers, _send_invite_email
+    try:
+        r = requests.post(f"{SUPABASE_URL}/auth/v1/admin/generate_link", headers=_supabase_admin_headers(),
+                          json={"type": "recovery", "email": email}, timeout=15)
+        if r.status_code not in (200, 201):
+            log.warning("password reset: generate_link answered %s", r.status_code)
+            return
+        body = r.json()
+        token = body.get("hashed_token") or (body.get("properties") or {}).get("hashed_token") or ""
+        if not token or (body.get("email") or email).strip().lower() != email:
+            log.warning("password reset: no token in the recovery link")
+            return
+        q = urlencode({"reset": "1", **({"state": state} if state else {})})
+        _send_invite_email(email, f"{KRYEX_CLOUD_URL}/auth/login?{q}#t={token}", "", kind="user_password_reset")
+    except Exception as e:
+        log.warning("password reset email failed: %s", type(e).__name__)
+
+
+@router.post("/auth/password/forgot")
+def password_forgot(body: ForgotBody, request: Request = None):
+    """Forgot password. Always the same answer, whether or not the email has an account, so the form can't be used to
+    find out who uses Kryex. A link is sent only to an existing account that may sign in (not blocked / suspended),
+    at most RESET_PER_EMAIL_HOUR an hour; the IP is paced like every sign-in start."""
+    _signin_pace(request)
+    email = (body.email or "").strip().lower()
+    if not _EMAIL_RE.match(email) or len(email) > 254:
+        raise HTTPException(422, "Enter a valid email address")
+    state = body.state if str(body.state or "")[:80] == body.state else ""
+    from . import free_guard as _fg
+    with db() as con:
+        n = _fg._bump(con, [(f"pwreset:{email}", "date_trunc('hour', now())")]).get(f"pwreset:{email}", 0)
+        exists = con.run("select 1 from auth.users where lower(email) = :e and deleted_at is null limit 1", e=email)
+        if state and not con.run("select 1 from kryex.pending_auth_sessions where state = :s", s=state):
+            state = ""
+    if n > RESET_PER_EMAIL_HOUR:
+        raise HTTPException(429, "We've sent a few reset links to this address already. Check your inbox, or try again in an hour.")
+    if exists and not account_refusal(email):
+        from . import notify as _notify
+        _notify._run(_send_reset_email, email, state)
+    else:
+        log.info("password reset requested for an address that gets no link")
+    return {"ok": True}
+
+
+class SetNewPasswordBody(BaseModel):
+    token: str
+    password: str
+    state: str = ""
+
+
+@router.post("/auth/password/set")
+def password_set(body: SetNewPasswordBody, request: Request = None):
+    """The new password, with the one-time token from the reset email. Exchanges the token for a session (the token
+    is the credential; it works once), sets the password, signs out every other session of the account, and -- when
+    the reset started from a sign-in that is still waiting (the app, or a Kryex web page) -- completes that sign-in."""
+    _signin_pace(request)
+    if len(body.password or "") < 8:
+        raise HTTPException(422, "Use at least 8 characters")
+    if len(body.password) > 200:
+        raise HTTPException(422, "That password is too long")
+    if not body.token or len(body.token) > 200:
+        raise HTTPException(400, "This reset link is incomplete. Ask for a new one.")
+    try:
+        vr = requests.post(f"{SUPABASE_URL}/auth/v1/verify", headers={"apikey": ANON_KEY, "Content-Type": "application/json"},
+                           json={"type": "recovery", "token_hash": body.token}, timeout=15)
+    except requests.RequestException:
+        raise HTTPException(502, "Couldn't reach Kryex's sign-in service. Try again.")
+    sess = vr.json() if vr.status_code == 200 else {}
+    if not sess.get("access_token"):
+        msg = str((vr.json() if vr.content else {}).get("msg") or "") if vr.status_code != 200 else ""
+        if "banned" in msg.lower():
+            raise HTTPException(403, ACCOUNT_REFUSED.format(email="this account").replace(" (this account)", ""))
+        raise HTTPException(400, "This reset link has expired or was already used. Ask for a new one.")
+    email = str((sess.get("user") or {}).get("email") or "").lower()
+    refused = account_refusal(email)
+    if refused:
+        raise HTTPException(403, refused)
+    auth_h = {"apikey": ANON_KEY, "Authorization": f"Bearer {sess['access_token']}"}
+    pr = requests.put(f"{SUPABASE_URL}/auth/v1/user", headers=auth_h, json={"password": body.password}, timeout=15)
+    if pr.status_code != 200:
+        why = str((pr.json() if pr.content else {}).get("msg") or "")
+        if "weak" in why.lower() or "short" in why.lower():
+            raise HTTPException(422, "Choose a stronger password: longer, and not one you use elsewhere.")
+        if "different" in why.lower() or "same" in why.lower():
+            raise HTTPException(422, "Choose a password different from your old one.")
+        log.warning("password reset: set password answered %s", pr.status_code)
+        raise HTTPException(400, "Could not save the new password. Ask for a new link and try again.")
+    try:   # every other session of the account ends: whoever had the old password is out
+        requests.post(f"{SUPABASE_URL}/auth/v1/logout?scope=others", headers=auth_h, timeout=10)
+    except requests.RequestException:
+        pass
+    log.info("password reset completed")
+    signed_in = bool(body.state) and _store_completed_session(body.state, sess["access_token"],
+                                                             sess.get("refresh_token", ""), sess.get("expires_in"))
+    return {"ok": True, "signed_in": bool(signed_in)}
+
+
 @router.get("/auth/oauth/poll")
 def oauth_poll(state: str):
     """Single-use: the local extension backend calls this once to collect
@@ -1246,4 +1564,7 @@ def oauth_poll(state: str):
     tokens = row[0][0]
     if isinstance(tokens, str):
         tokens = json.loads(tokens)
+    if tokens.get("error") and not tokens.get("access_token"):
+        # The sign-in failed (see _fail_signin): say why, once, so the caller stops waiting.
+        return {"ok": False, "final": True, "error": tokens["error"]}
     return {"ok": True, **tokens}
