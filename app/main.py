@@ -1092,6 +1092,8 @@ from . import artifacts as _artifacts  # noqa: E402
 app.include_router(_artifacts.member_router)  # /v1/artifacts: Kryex Code shares an artifact (migration 062)
 app.include_router(_artifacts.public_router)  # /v1/shared/{token}: the artifact viewer page
 app.include_router(_artifacts.router)         # /admin/artifacts: shares + sharing policy
+from . import session_shares as _session_shares  # noqa: E402
+app.include_router(_session_shares.router)     # /v1/sessions: Kryex Code shares a session with people (migration 070)
 from . import edge_guard as _edge_guard  # noqa: E402
 app.include_router(_edge_guard.router)        # /v1/edge/guard: kryexlabs.com checks its public API calls here
 
