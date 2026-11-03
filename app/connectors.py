@@ -67,6 +67,13 @@ def _revoke_at_provider(provider: str, client_id: str, client_secret: str, acces
     """Best effort: withdraw the user's authorization at the provider on
     Disconnect, so the next Connect shows the provider's approval screen
     again instead of silently re-using the old consent."""
+    if provider == "google":
+        try:
+            r = requests.post("https://oauth2.googleapis.com/revoke", data={"token": access_token},
+                              headers={"Content-Type": "application/x-www-form-urlencoded"}, timeout=10)
+            return r.status_code in (200, 400)       # 400 = already invalid: nothing left to withdraw
+        except Exception:
+            return False
     if provider != "github":
         return False
     try:
@@ -82,6 +89,7 @@ def _revoke_at_provider(provider: str, client_id: str, client_secret: str, acces
 # missing here (or a failing lookup) just shows no label.
 _ACCOUNT_LABEL = {
     "github": ("https://api.github.com/user", lambda j: j.get("login") or ""),
+    "google": ("https://openidconnect.googleapis.com/v1/userinfo", lambda j: j.get("email") or ""),
 }
 
 
@@ -614,7 +622,7 @@ def list_my_connectors(user: dict = Depends(license_user)):
         upol = {str(r[0]): (bool(r[1]), list(r[2] or [])) for r in con.run(
             """select connector_id, blocked, blocked_tools from kryex.user_connector_policy
                 where user_id = cast(:u as uuid)""", u=uid)}
-        ready = {r[0] for r in con.run("select provider from kryex.oauth_platform_apps")}
+        ready = oauth_broker.platform_app_providers(con)
         org_apps = {str(r[0]): {"install_url": r[1] or ""} for r in con.run(
             "select connector_id, install_url from kryex.org_connector_apps where org_id = cast(:o as uuid)", o=org)}
         out = []
@@ -1364,7 +1372,7 @@ def admin_delete_company_app(connector_id: str, admin: dict = Depends(admin_auth
 def platform_list_connectors(admin: dict = Depends(platform_admin_auth)):
     with db() as con:
         cats = [_catalog_dict(r) for r in con.run(f"select {_CATALOG_COLS} from kryex.connector_catalog order by name")]
-        ready = {r[0] for r in con.run("select provider from kryex.oauth_platform_apps")}
+        ready = oauth_broker.platform_app_providers(con)
         users = {str(r[0]): r[1] for r in con.run(
             "select connector_id, count(*) from kryex.user_connector_tokens group by connector_id")}
         incidents = {}
@@ -1607,7 +1615,7 @@ def platform_test_connector(connector_id: str, admin: dict = Depends(platform_ad
         if not crow:
             raise HTTPException(404, "connector not found")
         cat = _catalog_dict(crow[0])
-        apps = {r[0] for r in con.run("select provider from kryex.oauth_platform_apps")}
+        apps = oauth_broker.platform_app_providers(con)
         token, note = None, ""
         tok = _token_row(con, admin["user_id"], cat["id"]) if admin.get("user_id") else None
         if tok:

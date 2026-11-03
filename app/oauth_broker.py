@@ -111,7 +111,9 @@ OAUTH_PROVIDERS = {
         # access_type=offline + prompt=consent: without both, Google only
         # ever hands back a refresh_token on the FIRST-EVER consent, never
         # again -- these force a real one every time this flow runs.
-        "extra_authorize_params": {"access_type": "offline", "prompt": "consent"},
+        # select_account: several Google accounts in the browser -> the
+        # person picks which one this connector uses.
+        "extra_authorize_params": {"access_type": "offline", "prompt": "select_account consent"},
     },
     "slack": {
         "label": "Slack",
@@ -168,6 +170,26 @@ def list_providers(con) -> list[dict]:
     ]
 
 
+# Providers whose Kryex app for connectors is the same app Kryex sign-in already uses (one registration, one secret,
+# kept in Secret Manager): Google's OAuth client in the "Kryex" Cloud project serves "Continue with Google" and the
+# Gmail / Drive / Calendar / Contacts connectors alike (its two redirect URIs are both registered there).
+_SIGNIN_APP_ENV = {"google": ("GOOGLE_OAUTH_CLIENT_ID", "GOOGLE_OAUTH_CLIENT_SECRET")}
+
+
+def signin_app_creds(provider: str) -> tuple[str, str] | None:
+    names = _SIGNIN_APP_ENV.get(provider)
+    if not names:
+        return None
+    cid, secret = os.environ.get(names[0], ""), os.environ.get(names[1], "")
+    return (cid, secret) if cid and secret else None
+
+
+def platform_app_providers(con) -> set:
+    """Providers Kryex has its own app for: registered on the OAuth Apps page, or the sign-in app (Google)."""
+    have = {r[0] for r in con.run("select provider from kryex.oauth_platform_apps")}
+    return have | {p for p in _SIGNIN_APP_ENV if signin_app_creds(p)}
+
+
 def _kryex_identity_creds(con, provider: str) -> tuple[str, str] | None:
     """Kryex's OWN app registration for this provider -- real credentials a
     PLATFORM admin registers directly with the provider's developer
@@ -183,7 +205,7 @@ def _kryex_identity_creds(con, provider: str) -> tuple[str, str] | None:
         "select client_id, client_secret_enc from kryex.oauth_platform_apps where provider = :p",
         p=provider)
     if not row:
-        return None
+        return signin_app_creds(provider)
     client_id, enc_blob = row[0]
     try:
         secret = crypto_vault.decrypt_secret(con, PLATFORM_ORG_ID, enc_blob)

@@ -477,9 +477,13 @@ def list_platform_oauth_apps():
     configured = {r[0]: {"provider": r[0], "client_id": r[1], "scopes": r[2],
                           "created_by": r[3], "created_at": str(r[4]), "updated_at": str(r[5])}
                   for r in rows}
+    def _signin(key):
+        c = oauth_broker.signin_app_creds(key)
+        return {"provider": key, "client_id": c[0], "source": "signin_app",
+                "note": "Uses the Kryex sign-in app (Secret Manager); nothing to paste here."} if c else None
     return {"apps": [
-        {"id": key, "label": p["label"], "configured": key in configured,
-         **(configured.get(key) or {})}
+        {"id": key, "label": p["label"], "configured": key in configured or bool(_signin(key)),
+         **(configured.get(key) or _signin(key) or {})}
         for key, p in oauth_broker.OAUTH_PROVIDERS.items()
     ]}
 

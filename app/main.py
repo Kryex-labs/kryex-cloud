@@ -1061,6 +1061,8 @@ app.include_router(_platform.router)
 app.include_router(_feedback.user_router)
 app.include_router(_feedback.platform_router)
 app.include_router(_ratings.user_router)
+from . import google_mcp as _google_mcp    # noqa: E402  Gmail / Drive / Calendar / Contacts MCP servers (migration 069)
+app.include_router(_google_mcp.router)
 app.include_router(_ratings.platform_router)
 app.include_router(_auth_pages.router)
 from . import sso as _sso_mod              # noqa: E402

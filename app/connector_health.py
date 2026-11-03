@@ -282,7 +282,8 @@ def run_scheduled_checks(con, force: bool = False) -> int:
     from . import connectors as cx
     cats = [cx._catalog_dict(r) for r in con.run(
         f"select {cx._CATALOG_COLS} from kryex.connector_catalog where status = 'published'")]
-    apps = {r[0] for r in con.run("select provider from kryex.oauth_platform_apps")}
+    from . import oauth_broker as _ob
+    apps = _ob.platform_app_providers(con)
     n = 0
     for c in cats:
         h = c.get("health") or {}
