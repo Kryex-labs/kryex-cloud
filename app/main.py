@@ -1045,6 +1045,7 @@ from . import org_api as _org              # noqa: E402
 from . import platform_api as _platform    # noqa: E402
 from . import auth_pages as _auth_pages    # noqa: E402
 from . import feedback_api as _feedback    # noqa: E402
+from . import ratings_api as _ratings      # noqa: E402  session ratings (migration 068)
 from . import oauth_broker as _oauth_broker  # noqa: E402
 from . import connectors as _connectors      # noqa: E402
 from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
@@ -1059,6 +1060,8 @@ app.include_router(_org.router)
 app.include_router(_platform.router)
 app.include_router(_feedback.user_router)
 app.include_router(_feedback.platform_router)
+app.include_router(_ratings.user_router)
+app.include_router(_ratings.platform_router)
 app.include_router(_auth_pages.router)
 from . import sso as _sso_mod              # noqa: E402
 app.include_router(_sso_mod.router)

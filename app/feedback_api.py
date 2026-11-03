@@ -161,6 +161,10 @@ def submit_feedback(body: dict, user: dict = Depends(license_user)):
         for role, name, ctype, raw in files:
             con.run("""insert into kryex.feedback_files (feedback_id, role, name, content_type, size, data)
                        values (:f, :r, :n, :t, :s, :d)""", f=fid, r=role, n=name, t=ctype, s=len(raw), d=raw)
+        if body.get("rating_id"):
+            # Sent from "tell us more" under a session rating: tie the report to that rating (same person only).
+            from . import ratings_api as _ratings
+            _ratings.link_feedback(con, uid, body.get("rating_id"), fid)
         _tell_staff(con, fid, email, kind, message, len(files))
     _notify._run(_auto_reply, fid, "ack")
     return {"ok": True, "id": fid, "ref": f"KX-{fid}"}
