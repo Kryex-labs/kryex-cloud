@@ -2247,10 +2247,16 @@ def revoke(body: GrantBody, admin: dict = Depends(admin_auth)):
 
 # ── Usage & coupons overview ─────────────────────────────────────────────────
 @router.get("/usage/summary")
-def usage_summary(days: int = 14, admin: dict = Depends(admin_auth)):
+def usage_summary(days: int = 14, partner: str = "", admin: dict = Depends(admin_auth)):
     since = date.today() - timedelta(days=max(1, min(days, 90)))
     with db() as con:
         oid = _caller_org(con, admin)
+        # partner: only that design-partner group's accounts (app/partner_groups.py); an unknown group matches no one.
+        pscope, pargs = "", {}
+        if partner:
+            from . import partner_groups as _pg
+            pscope = " and g.user_id = any(cast(:pids as uuid[]))"
+            pargs = {"pids": _pg.member_ids(con, partner) or ["00000000-0000-0000-0000-000000000000"]}
         # Both halves join through profiles purely to scope by org --
         # gateway_usage itself carries no org_id, the user who generated
         # each row is what places it in a tenant.
@@ -2258,14 +2264,14 @@ def usage_summary(days: int = 14, admin: dict = Depends(admin_auth)):
                                   sum(g.tokens_in+g.tokens_out), count(*)
                              from kryex.gateway_usage g
                              join kryex.profiles p on p.user_id = g.user_id
-                            where g.ts >= :s and {_ORG_SCOPE}
-                            group by 1,2 order by 1,2""", s=since, **_org_args(oid))
+                            where g.ts >= :s and {_ORG_SCOPE}{pscope}
+                            group by 1,2 order by 1,2""", s=since, **_org_args(oid), **pargs)
         recent = con.run(f"""select g.ts::text, p.email, g.model, g.tokens_in,
                                    g.tokens_out, g.duration_ms, g.status
                               from kryex.gateway_usage g
                               join kryex.profiles p on p.user_id = g.user_id
-                             where {_ORG_SCOPE}
-                             order by g.ts desc limit 50""", **_org_args(oid))
+                             where {_ORG_SCOPE}{pscope}
+                             order by g.ts desc limit 50""", **_org_args(oid), **pargs)
     return {"daily": [{"day": r[0], "model": r[1], "tokens": r[2], "requests": r[3]}
                       for r in daily],
             "recent": [{"ts": r[0], "email": r[1], "model": r[2], "tokens_in": r[3],

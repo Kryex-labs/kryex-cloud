@@ -529,3 +529,135 @@ def delete_platform_oauth_app(body: PlatformOAuthAppDeleteBody, admin: dict = De
             raise HTTPException(404, "no app registered for this provider")
         policy.audit_event(con, "admin", admin["email"], "platform.oauth_app.deleted", {"provider": body.provider})
     return {"ok": True}
+
+
+# ── Design-partner groups (app/partner_groups.py, migration 071) ───────────
+# A filter across the console (Users, Access & quotas, Usage, Insights, Sign-ups). Changes nothing about access.
+class PartnerGroupBody(BaseModel):
+    name: str
+    email_domains: list[str] = []
+    ips: list[str] = []
+    auto_tier: str = ""              # "" | pro | enterprise -- a domain account gets this plan once
+    note: str = ""
+
+
+class PartnerMemberBody(BaseModel):
+    email: str
+
+
+def _partner_gid(con, gid: str) -> str:
+    import uuid as _uuid
+    try:
+        _uuid.UUID(gid)
+    except ValueError:
+        raise HTTPException(404, "No such group")
+    if not con.run("select 1 from kryex.partner_groups where id = cast(:g as uuid)", g=gid):
+        raise HTTPException(404, "No such group")
+    return gid
+
+
+def _partner_body(body: PartnerGroupBody) -> dict:
+    from . import partner_groups as pg
+    name = (body.name or "").strip()[:80]
+    if not name:
+        raise HTTPException(422, "Give the group a name")
+    if body.auto_tier not in ("", "pro", "enterprise"):
+        raise HTTPException(422, "auto_tier must be empty, pro or enterprise")
+    return {"name": name, "domains": pg.clean_domains(body.email_domains), "ips": pg.clean_ips(body.ips),
+            "tier": body.auto_tier or None, "note": (body.note or "").strip()[:300]}
+
+
+@router.get("/partner-groups", dependencies=[Depends(platform_admin_auth)])
+def list_partner_groups():
+    from . import partner_groups as pg
+    with db() as con:
+        pg.refresh_if_stale(con)         # someone who signed in a minute ago is already in
+        return pg.payload(con)
+
+
+@router.post("/partner-groups", dependencies=[Depends(platform_admin_auth)])
+def create_partner_group(body: PartnerGroupBody, admin: dict = Depends(platform_admin_auth)):
+    from . import partner_groups as pg
+    b = _partner_body(body)
+    with db() as con:
+        slug = pg.slug_for(b["name"])
+        if con.run("select 1 from kryex.partner_groups where slug = :s", s=slug):
+            raise HTTPException(409, f"A group called {b['name']} already exists")
+        r = con.run("""insert into kryex.partner_groups (slug, name, email_domains, ips, auto_tier, note, created_by)
+                       values (:s, :n, cast(:d as text[]), cast(:i as text[]), :t, :note, :by) returning id::text""",
+                    s=slug, n=b["name"], d=b["domains"], i=b["ips"], t=b["tier"], note=b["note"],
+                    by=admin.get("email") or "platform")
+        policy.audit_event(con, "admin", admin.get("email") or "platform", "platform.partner_group.created",
+                           {"id": r[0][0], "name": b["name"], "email_domains": b["domains"], "auto_tier": b["tier"]})
+        pg.refresh(con)
+        return pg.payload(con)
+
+
+@router.put("/partner-groups/{gid}", dependencies=[Depends(platform_admin_auth)])
+def update_partner_group(gid: str, body: PartnerGroupBody, admin: dict = Depends(platform_admin_auth)):
+    from . import partner_groups as pg
+    b = _partner_body(body)
+    with db() as con:
+        _partner_gid(con, gid)
+        con.run("""update kryex.partner_groups set name = :n, email_domains = cast(:d as text[]), ips = cast(:i as text[]),
+                          auto_tier = :t, note = :note, updated_at = now() where id = cast(:g as uuid)""",
+                g=gid, n=b["name"], d=b["domains"], i=b["ips"], t=b["tier"], note=b["note"])
+        policy.audit_event(con, "admin", admin.get("email") or "platform", "platform.partner_group.updated",
+                           {"id": gid, "name": b["name"], "email_domains": b["domains"], "ips": b["ips"],
+                            "auto_tier": b["tier"]})
+        pg.refresh(con)
+        return pg.payload(con)
+
+
+@router.delete("/partner-groups/{gid}", dependencies=[Depends(platform_admin_auth)])
+def delete_partner_group(gid: str, admin: dict = Depends(platform_admin_auth)):
+    """The grouping goes; plans it gave stay as they are."""
+    from . import partner_groups as pg
+    with db() as con:
+        _partner_gid(con, gid)
+        r = con.run("delete from kryex.partner_groups where id = cast(:g as uuid) returning name", g=gid)
+        policy.audit_event(con, "admin", admin.get("email") or "platform", "platform.partner_group.deleted",
+                           {"id": gid, "name": r[0][0] if r else ""})
+        return pg.payload(con)
+
+
+@router.post("/partner-groups/{gid}/members", dependencies=[Depends(platform_admin_auth)])
+def add_partner_member(gid: str, body: PartnerMemberBody, admin: dict = Depends(platform_admin_auth)):
+    from . import partner_groups as pg
+    email = (body.email or "").strip().lower()
+    with db() as con:
+        _partner_gid(con, gid)
+        u = con.run("select user_id::text from kryex.profiles where lower(email) = :e", e=email)
+        if not u:
+            raise HTTPException(404, "No Kryex account with that email")
+        con.run("""insert into kryex.partner_group_members (group_id, user_id, how, added_by)
+                   values (cast(:g as uuid), cast(:u as uuid), 'manual', :by)
+                   on conflict (group_id, user_id) do update set excluded = false, excluded_by = null""",
+                g=gid, u=u[0][0], by=admin.get("email") or "platform")
+        policy.audit_event(con, "admin", admin.get("email") or "platform", "platform.partner_group.member_added",
+                           {"group_id": gid, "user_id": u[0][0]})
+        return pg.payload(con)
+
+
+@router.post("/partner-groups/{gid}/members/{user_id}/{action}", dependencies=[Depends(platform_admin_auth)])
+def set_partner_member(gid: str, user_id: str, action: str, admin: dict = Depends(platform_admin_auth)):
+    """exclude: out of the group, and never re-added by the refresh. include: back in."""
+    from . import partner_groups as pg
+    if action not in ("exclude", "include"):
+        raise HTTPException(404, "Unknown action")
+    import uuid as _uuid
+    try:
+        _uuid.UUID(user_id)
+    except ValueError:
+        raise HTTPException(404, "No such member")
+    with db() as con:
+        _partner_gid(con, gid)
+        r = con.run("""update kryex.partner_group_members set excluded = :x, excluded_by = :by
+                        where group_id = cast(:g as uuid) and user_id = cast(:u as uuid) returning 1""",
+                    x=action == "exclude", by=(admin.get("email") or "platform") if action == "exclude" else None,
+                    g=gid, u=user_id)
+        if not r:
+            raise HTTPException(404, "No such member")
+        policy.audit_event(con, "admin", admin.get("email") or "platform", f"platform.partner_group.member_{action}d",
+                           {"group_id": gid, "user_id": user_id})
+        return pg.payload(con)

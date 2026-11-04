@@ -345,6 +345,9 @@ def tick():
             n = notify_new_signups(con)
             if n:
                 log.info("sign-up notifications sent: %s", n)
+            # New accounts join their design-partner group within minutes (app/partner_groups.py; never raises).
+            from . import partner_groups as _pg
+            _pg.refresh(con)
             return n
         finally:
             con.run("select pg_advisory_unlock(hashtext('kryex-signup-notify'))")

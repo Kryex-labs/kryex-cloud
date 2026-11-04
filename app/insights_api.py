@@ -160,7 +160,7 @@ def _like(s: str) -> str:
 
 # ── The one query ────────────────────────────────────────────────────────────
 def _query(con, oid: str, d_start: date, d_end: date, model: str, user: str, group: str,
-           staff: bool, source: str = "all") -> dict:
+           staff: bool, source: str = "all", partner_ids: list | None = None) -> dict:
     span = (d_end - d_start).days + 1
     s, e = _ts(d_start), _ts(d_end + timedelta(days=1))
     ps = _ts(d_start - timedelta(days=span))
@@ -184,6 +184,9 @@ def _query(con, oid: str, d_start: date, d_end: date, model: str, user: str, gro
                   " where gm.user_id = p.user_id and gm.group_id = cast(:grp as uuid)"
                   " and gr.org_id = cast(:org as uuid))")
         args["grp"] = group
+    if partner_ids is not None:           # a design-partner group (app/partner_groups.py): its accounts only
+        extra += " and p.user_id = any(cast(:pids as uuid[]))"
+        args["pids"] = partner_ids or ["00000000-0000-0000-0000-000000000000"]
     own_model = model.startswith(OWN_PREFIX)
     use_kryex = source in ("all", "kryex") and not own_model
     use_own = source in ("all", "own") and not (model and not own_model)
@@ -390,7 +393,8 @@ def _sorted(users: list, sort: str, order: str) -> list:
     return sorted(rows, key=_sort_key(sort), reverse=desc)
 
 
-def _build(con, who: dict, frm: str, to: str, model: str, user: str, group: str, org: str, source: str = "all"):
+def _build(con, who: dict, frm: str, to: str, model: str, user: str, group: str, org: str, source: str = "all",
+           partner: str = ""):
     t0 = time.perf_counter()
     d_start, d_end, clamped = _range(frm, to)
     oid = _resolve_org(who, org)
@@ -402,14 +406,22 @@ def _build(con, who: dict, frm: str, to: str, model: str, user: str, group: str,
             raise HTTPException(422, "Pick an organization to filter by group")
         if not _is_uuid(group):
             raise HTTPException(422, "group must be a group id")
-    raw = _query(con, oid, d_start, d_end, model, user, group, bool(who.get("staff")), source)
+    partner = (partner or "").strip()[:80]
+    partner_ids = None
+    if partner:
+        if not who.get("staff"):
+            raise HTTPException(403, "Partner groups are for Kryex Labs staff")
+        from . import partner_groups as _pg
+        partner_ids = _pg.member_ids(con, partner)
+    raw = _query(con, oid, d_start, d_end, model, user, group, bool(who.get("staff")), source, partner_ids)
     span = (d_end - d_start).days + 1
     return raw, oid, d_start, d_end, span, clamped, model, user, group, t0
 
 
 def _payload(con, who, frm, to, model, user, group, activity, sort, order, limit, offset, org,
-             source: str = "all") -> dict:
-    raw, oid, d_start, d_end, span, clamped, model, user, group, t0 = _build(con, who, frm, to, model, user, group, org, source)
+             source: str = "all", partner: str = "") -> dict:
+    raw, oid, d_start, d_end, span, clamped, model, user, group, t0 = _build(con, who, frm, to, model, user, group, org,
+                                                                             source, partner)
     users = _users(raw.get("users") or [])
     for u in users:
         u["source"] = SOURCE_LABELS[source]
@@ -495,7 +507,8 @@ def _payload(con, who, frm, to, model, user, group, activity, sort, order, limit
         "range": {"from": d_start.isoformat(), "to": d_end.isoformat(), "days": span, "tz": "UTC",
                   "clamped": clamped, "max_days": MAX_DAYS},
         "filters": {"model": model, "user": user, "group": group, "activity": activity, "sort": sort,
-                    "order": order, "limit": limit, "offset": offset, "org": oid, "source": source},
+                    "order": order, "limit": limit, "offset": offset, "org": oid, "source": source,
+                    "partner": (partner or "").strip()[:80]},
         "scope": {"org_id": oid, "org_name": _org_name(raw, oid, users), "staff": bool(who.get("staff")),
                   "own_org_id": who.get("org_id") or "", "free_org_id": _policy.FREE_ORG},
         "totals": totals, "series": series, "models": models,
@@ -594,12 +607,12 @@ def _model_options(con, oid: str, used: list) -> list:
 @router.get("/insights")
 def insights(frm: str = Query("", alias="from"), to: str = "", model: str = "", user: str = "",
              group: str = "", activity: str = "all", sort: str = "tokens", order: str = "",
-             limit: int = 50, offset: int = 0, org: str = "", source: str = "all",
+             limit: int = 50, offset: int = 0, org: str = "", source: str = "all", partner: str = "",
              who: dict = Depends(insights_auth)):
     activity, sort, order, limit, offset = _params(activity, sort, order, limit, offset)
     source = _source(source)
     with db() as con:
-        out = _payload(con, who, frm, to, model, user, group, activity, sort, order, limit, offset, org, source)
+        out = _payload(con, who, frm, to, model, user, group, activity, sort, order, limit, offset, org, source, partner)
         out["model_options"] = _model_options(con, out["scope"]["org_id"], out["models"])
         return out
 
@@ -628,13 +641,14 @@ def _cell(v) -> str:
 @router.get("/insights/export")
 def insights_export(frm: str = Query("", alias="from"), to: str = "", model: str = "", user: str = "",
                     group: str = "", activity: str = "all", sort: str = "tokens", order: str = "",
-                    org: str = "", source: str = "all", format: str = "csv", who: dict = Depends(insights_auth)):
+                    org: str = "", source: str = "all", format: str = "csv", partner: str = "",
+                    who: dict = Depends(insights_auth)):
     if (format or "csv").lower() != "csv":
         raise HTTPException(422, "format must be csv")
     activity, sort, order, _, _ = _params(activity, sort, order, 1, 0)
     source = _source(source)
     with db() as con:
-        out = _payload(con, who, frm, to, model, user, group, activity, sort, order, 10 ** 9, 0, org, source)
+        out = _payload(con, who, frm, to, model, user, group, activity, sort, order, 10 ** 9, 0, org, source, partner)
     buf = io.StringIO()
     w = csv.writer(buf, lineterminator="\n")
     w.writerow([label for _, label in CSV_COLUMNS])
