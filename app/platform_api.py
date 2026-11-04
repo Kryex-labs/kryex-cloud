@@ -539,6 +539,8 @@ class PartnerGroupBody(BaseModel):
     ips: list[str] = []
     auto_tier: str = ""              # "" | pro | enterprise -- a domain account gets this plan once
     note: str = ""
+    quota: dict | None = None        # the partner's plan (migration 072); None = leave it as it is
+    free_plan_exempt: bool | None = None
 
 
 class PartnerMemberBody(BaseModel):
@@ -564,7 +566,23 @@ def _partner_body(body: PartnerGroupBody) -> dict:
     if body.auto_tier not in ("", "pro", "enterprise"):
         raise HTTPException(422, "auto_tier must be empty, pro or enterprise")
     return {"name": name, "domains": pg.clean_domains(body.email_domains), "ips": pg.clean_ips(body.ips),
-            "tier": body.auto_tier or None, "note": (body.note or "").strip()[:300]}
+            "tier": body.auto_tier or None, "note": (body.note or "").strip()[:300],
+            "plan": pg.clean_plan(body.quota) if body.quota is not None else None, "exempt": body.free_plan_exempt}
+
+
+def _save_plan(con, gid: str, b: dict) -> None:
+    """The plan and the free-plan exemption, when the request carries them (migration 072)."""
+    import json as _json
+    from . import partner_groups as pg
+    if (b["plan"] is None and b["exempt"] is None) or not pg._plan_ready(con):
+        return
+    if b["plan"] is not None:
+        con.run("update kryex.partner_groups set quota = cast(:q as jsonb), updated_at = now() where id = cast(:g as uuid)",
+                q=_json.dumps(b["plan"]), g=gid)
+    if b["exempt"] is not None:
+        con.run("update kryex.partner_groups set free_plan_exempt = :x, updated_at = now() where id = cast(:g as uuid)",
+                x=bool(b["exempt"]), g=gid)
+    pg._MEMBER_CACHE.clear()
 
 
 @router.get("/partner-groups", dependencies=[Depends(platform_admin_auth)])
@@ -587,8 +605,10 @@ def create_partner_group(body: PartnerGroupBody, admin: dict = Depends(platform_
                        values (:s, :n, cast(:d as text[]), cast(:i as text[]), :t, :note, :by) returning id::text""",
                     s=slug, n=b["name"], d=b["domains"], i=b["ips"], t=b["tier"], note=b["note"],
                     by=admin.get("email") or "platform")
+        _save_plan(con, r[0][0], b)
         policy.audit_event(con, "admin", admin.get("email") or "platform", "platform.partner_group.created",
-                           {"id": r[0][0], "name": b["name"], "email_domains": b["domains"], "auto_tier": b["tier"]})
+                           {"id": r[0][0], "name": b["name"], "email_domains": b["domains"], "auto_tier": b["tier"],
+                            "plan": b["plan"], "free_plan_exempt": b["exempt"]})
         pg.refresh(con)
         return pg.payload(con)
 
@@ -602,9 +622,10 @@ def update_partner_group(gid: str, body: PartnerGroupBody, admin: dict = Depends
         con.run("""update kryex.partner_groups set name = :n, email_domains = cast(:d as text[]), ips = cast(:i as text[]),
                           auto_tier = :t, note = :note, updated_at = now() where id = cast(:g as uuid)""",
                 g=gid, n=b["name"], d=b["domains"], i=b["ips"], t=b["tier"], note=b["note"])
+        _save_plan(con, gid, b)
         policy.audit_event(con, "admin", admin.get("email") or "platform", "platform.partner_group.updated",
                            {"id": gid, "name": b["name"], "email_domains": b["domains"], "ips": b["ips"],
-                            "auto_tier": b["tier"]})
+                            "auto_tier": b["tier"], "plan": b["plan"], "free_plan_exempt": b["exempt"]})
         pg.refresh(con)
         return pg.payload(con)
 
@@ -615,7 +636,9 @@ def delete_partner_group(gid: str, admin: dict = Depends(platform_admin_auth)):
     from . import partner_groups as pg
     with db() as con:
         _partner_gid(con, gid)
+        slug = con.run("select slug from kryex.partner_groups where id = cast(:g as uuid)", g=gid)[0][0]
         r = con.run("delete from kryex.partner_groups where id = cast(:g as uuid) returning name", g=gid)
+        pg.end_plan(con, slug)                     # its per-person limits go; people fall back to the model defaults
         policy.audit_event(con, "admin", admin.get("email") or "platform", "platform.partner_group.deleted",
                            {"id": gid, "name": r[0][0] if r else ""})
         return pg.payload(con)
@@ -660,4 +683,18 @@ def set_partner_member(gid: str, user_id: str, action: str, admin: dict = Depend
             raise HTTPException(404, "No such member")
         policy.audit_event(con, "admin", admin.get("email") or "platform", f"platform.partner_group.member_{action}d",
                            {"group_id": gid, "user_id": user_id})
+        pg._MEMBER_CACHE.clear()
+        pg.refresh(con)                            # their plan limits follow at once (added back, or removed)
         return pg.payload(con)
+
+
+@router.post("/partner-groups/{gid}/apply-plan", dependencies=[Depends(platform_admin_auth)])
+def apply_partner_plan(gid: str, admin: dict = Depends(platform_admin_auth)):
+    """Every work account gets the plan's limits now, replacing limits set by hand, in a fresh window."""
+    from . import partner_groups as pg
+    with db() as con:
+        _partner_gid(con, gid)
+        res = pg.apply_plan_to_all(con, gid, admin.get("email") or "platform")
+        out = pg.payload(con)
+        out["applied"] = res
+        return out

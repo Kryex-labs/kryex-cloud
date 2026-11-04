@@ -14,6 +14,10 @@ org allows it, they get extra tokens right away instead of waiting for an admin:
 
 Kryex's free-users org gets FREE_DEFAULTS when it has set nothing: generous Haiku, small Opus / Sonnet, $60 a day.
 
+A design partner's work accounts (app/partner_groups.py, migration 072) follow their partner's plan instead, for the
+models in it: {"amount", "per_day", "max"} -- never past "max" tokens a day (the limit plus top-ups), and not paused by
+the org's daily budget or token budget. Their other models keep the org's rules. with_partner_plan() merges the two.
+
 A top-up is the same thing an admin's "Give extra until it resets" is (quota.add_bonus): extra on the limit that governs
 the model, ending when that limit next resets. The request is resolved as granted by 'auto', audited, and pushed to the
 person's app. Past the rules (top-ups used up, a budget spent, nothing to add to) the request stays with the admin exactly
@@ -108,12 +112,49 @@ def spent_today_usd(con, org_id: str) -> float:
         return 0.0
 
 
+def with_partner_plan(con, user_id: str, rules: dict) -> dict:
+    """The org's rules with this person's partner plan laid over them (app/partner_groups.py): the plan's models go in
+    "partner_models" and switch top-ups on for those models even when the org has them off. Never raises."""
+    try:
+        from . import partner_groups as _pg
+        plan = _pg.member_plan(con, user_id)
+    except Exception:
+        plan = None
+    if not plan or not plan.get("models"):
+        return rules
+    return {**rules, "partner_models": plan["models"], "partner": plan.get("slug") or ""}
+
+
+def rules_for(con, user_id: str, org_id: str) -> dict:
+    return with_partner_plan(con, user_id, org_settings(con, org_id))
+
+
+def _plan_rule(rules: dict, model_key: str) -> dict | None:
+    return (rules.get("partner_models") or {}).get(model_key)
+
+
+def _on_for(rules: dict, model_key: str) -> bool:
+    return bool(_plan_rule(rules, model_key)) or bool(rules.get("enabled"))
+
+
 def _rule_for(rules: dict, model_key: str, base: int) -> tuple:
     """(amount, per_day) for one top-up of this model."""
+    pm = _plan_rule(rules, model_key)
+    if pm:
+        return int(pm["amount"]), int(pm["per_day"])
     m = (rules.get("models") or {}).get(model_key)
     if m:
         return int(m["amount"]), int(m["per_day"])
     return max(MIN_EXTRA, round(base * rules["extra_percent"] / 100)), int(rules["per_day"])
+
+
+def _capped(rules: dict, model_key: str, limit: int, amount: int) -> int:
+    """A partner plan's daily maximum: the top-up shrinks to what is left under "max" (0 = nothing left)."""
+    pm = _plan_rule(rules, model_key)
+    if not pm or not int(pm.get("max") or 0):
+        return amount
+    room = int(pm["max"]) - int(limit)
+    return amount if room >= amount else (room if room >= MIN_EXTRA else 0)
 
 
 def _used_today(con, user_id: str, model_key: str) -> int:
@@ -126,17 +167,19 @@ def topup_status(con, user_id: str, org_id: str, model_key: str, st: dict | None
     """What the app shows next to a limit: {used, max, amount, left, auto, paused}. None when this org doesn't top up
     automatically or the model has no limit to add to. `paused`: the org's daily budget is spent (asks go to an admin)."""
     try:
-        rules = org_settings(con, org_id)
-        if not rules["enabled"]:
+        rules = rules_for(con, user_id, org_id)
+        if not _on_for(rules, model_key):
             return None
         st = st or _quota.states(con, user_id, [model_key])[model_key]
         if not int(st.get("limit") or 0):
             return None
         amount, per_day = _rule_for(rules, model_key, int(st.get("base_limit") or st.get("limit") or 0))
+        amount = _capped(rules, model_key, int(st.get("limit") or 0), amount)
         used = min(_used_today(con, user_id, model_key), per_day)
-        paused = bool(rules["daily_usd"]) and spent_today_usd(con, org_id) >= rules["daily_usd"]
+        in_plan = bool(_plan_rule(rules, model_key))
+        paused = (not in_plan) and bool(rules["daily_usd"]) and spent_today_usd(con, org_id) >= rules["daily_usd"]
         return {"used": used, "max": per_day, "left": per_day - used, "amount": amount,
-                "auto": not paused and used < per_day, "paused": paused}
+                "auto": not paused and used < per_day and amount > 0, "paused": paused}
     except Exception as e:
         log.info("top-up status for %s on %s skipped: %s", user_id, model_key, e)
         return None
@@ -146,22 +189,29 @@ def topup_statuses(con, user_id: str, org_id: str, model_states: dict, rules: di
     """topup_status for many models at once ({model key: state} -> {model key: status}) in a fixed number of queries,
     however many models there are (the Usage page polls this). Only models with a limit of their own."""
     try:
-        rules = rules or org_settings(con, org_id)
-        keys = [k for k, s in model_states.items() if int(s.get("limit") or 0)]
-        if not rules["enabled"] or not keys:
+        rules = with_partner_plan(con, user_id, rules or org_settings(con, org_id))
+        keys = [k for k, s in model_states.items() if int(s.get("limit") or 0) and _on_for(rules, k)]
+        if not keys:
             return {}
         used = {r[0]: int(r[1]) for r in con.run(
             """select model_key, count(*) from kryex.access_requests
                 where user_id = cast(:u as uuid) and model_key = any(:ks) and resolved_by = 'auto'
                   and resolved_at > now() - interval '24 hours' group by 1""", u=user_id, ks=keys)}
-        paused = bool(rules["daily_usd"]) and spent_today_usd(con, org_id) >= rules["daily_usd"]
+        org_paused = None
         out = {}
         for k in keys:
             s = model_states[k]
             amount, per_day = _rule_for(rules, k, int(s.get("base_limit") or s.get("limit") or 0))
+            amount = _capped(rules, k, int(s.get("limit") or 0), amount)
             n = min(used.get(k, 0), per_day)
+            if _plan_rule(rules, k):
+                paused = False                                   # a partner plan isn't paused by the org's budget
+            else:
+                if org_paused is None:
+                    org_paused = bool(rules["daily_usd"]) and spent_today_usd(con, org_id) >= rules["daily_usd"]
+                paused = org_paused
             out[k] = {"used": n, "max": per_day, "left": per_day - n, "amount": amount,
-                      "auto": not paused and n < per_day, "paused": paused}
+                      "auto": not paused and n < per_day and amount > 0, "paused": paused}
         return out
     except Exception as e:
         log.info("top-up statuses for %s skipped: %s", user_id, e)
@@ -172,19 +222,23 @@ def try_grant(con, user_id: str, org_id: str, model_key: str, request_id: int) -
     """Answer request `request_id` (pending, kind more_usage) automatically if the org's rules allow it.
     Returns {amount, until, message, topups} when granted, else None (the request stays with the admin)."""
     try:
-        rules = org_settings(con, org_id)
-        if not rules["enabled"]:
+        rules = rules_for(con, user_id, org_id)
+        if not _on_for(rules, model_key):
             return None
+        in_plan = bool(_plan_rule(rules, model_key))
         st = _quota.states(con, user_id, [model_key])[model_key]
         limit, used = int(st.get("limit") or 0), int(st.get("used") or 0)
         if not limit or used < limit * ASK_FROM:
             return None                                   # no limit to add to, or plenty left
         base = int(st.get("base_limit") or limit)
         amount, per_day = _rule_for(rules, model_key, base)
+        amount = _capped(rules, model_key, limit, amount)
+        if amount <= 0:
+            return None                                   # the partner plan's most for a day is reached: an admin decides
         n = _used_today(con, user_id, model_key)
         if n >= per_day:
             return None
-        if rules["org_daily_tokens"]:
+        if rules["org_daily_tokens"] and not in_plan:
             spent = con.run("""select coalesce(sum(r.decided_amount), 0) from kryex.access_requests r
                                  join kryex.profiles p on p.user_id = r.user_id
                                 where coalesce(p.org_id, cast(:d as uuid)) = cast(:o as uuid)
@@ -192,7 +246,7 @@ def try_grant(con, user_id: str, org_id: str, model_key: str, request_id: int) -
                             o=org_id, d=_policy.DEFAULT_ORG)[0][0]
             if int(spent or 0) + amount > rules["org_daily_tokens"]:
                 return None
-        if rules["daily_usd"] and spent_today_usd(con, org_id) >= rules["daily_usd"]:
+        if rules["daily_usd"] and not in_plan and spent_today_usd(con, org_id) >= rules["daily_usd"]:
             return None                                   # today's budget is spent: an admin decides
         # The extra and the answered request land together, or not at all.
         tx = _dbtx.begin(con)
@@ -217,7 +271,8 @@ def try_grant(con, user_id: str, org_id: str, model_key: str, request_id: int) -
                             {"request_id": request_id, "user_id": user_id, "model_key": model_key, "amount": amount,
                              "until": until.isoformat() if hasattr(until, "isoformat") else str(until),
                              "limit_before": limit, "used": used, "scope": st.get("scope"),
-                             "topup": n + 1, "topups_per_day": per_day, "rules": rules}, org_id=org_id)
+                             "topup": n + 1, "topups_per_day": per_day, "rules": rules,
+                             "partner": rules.get("partner") if in_plan else ""}, org_id=org_id)
         try:
             _policy.bump_manifest(con, user_id)
             _policy.notify_user_event(user_id, {"type": "model_request", "id": request_id, "status": "granted"})

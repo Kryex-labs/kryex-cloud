@@ -16,6 +16,17 @@ auto_tier ('pro'): a domain account gets that plan once, the first time it is fo
 its plan is lower. Nothing else about its access changes, staff changes afterwards stick, and no email is sent.
 
 Grouping itself changes nothing about anyone's access. Never raises from refresh(): a problem means "try next time".
+
+The partner's plan (migration 072, partner_groups.quota / free_plan_exempt) -- only when staff set one:
+  * every work account (email / manual member) gets the plan's "limit" as its own limit on each model in it, as a
+    per-person override tagged updated_by 'partner:<slug>' (a fresh window when it is first set, so nobody is cut off
+    mid-work). The refresh keeps those rows in line with the plan and removes them when the person leaves the group
+    or the model leaves the plan. A limit staff set by hand (updated_by 'admin') is never touched, except by
+    apply_plan_to_all() -- the "Apply to everyone" button.
+  * app/auto_usage.py answers their "Ask for more" with the plan's top-ups (amount, per_day), never past "max" a day,
+    and not paused by the free plan's budget.
+  * free_plan_exempt: app/free_guard.py leaves their calls alone and app/free_access.py never withholds the free models
+    from a work email at first sign-in. The plan's daily maximums still bound what they use.
 """
 from __future__ import annotations
 
@@ -155,10 +166,15 @@ def refresh(con) -> dict:
     try:
         if not _ready(con):
             return {"skipped": "migration 071 not applied"}
-        for gid, slug, domains, auto_tier in con.run(
-                "select id::text, slug, email_domains, auto_tier from kryex.partner_groups order by created_at"):
+        plans = _plan_ready(con)
+        plan_col = "quota" if plans else "'{}'::jsonb"
+        for gid, slug, domains, auto_tier, plan in con.run(
+                f"""select id::text, slug, email_domains, auto_tier, {plan_col}
+                      from kryex.partner_groups order by created_at"""):
             try:
                 found = _refresh_group(con, gid, list(domains or []), auto_tier)
+                if plans:
+                    found["plan"] = _apply_plan(con, gid, slug, clean_plan(plan))
                 if any(found.values()):
                     out[slug] = found
                     log.info("partner group %s: %s", slug, found)
@@ -195,8 +211,10 @@ def payload(con) -> dict:
     if not _ready(con):
         return {"groups": [], "ready": False}
     groups = []
-    for gid, slug, name, domains, ips, auto_tier, note, created_at in con.run(
-            """select id::text, slug, name, email_domains, ips, auto_tier, note, created_at::text
+    plans = _plan_ready(con)
+    plan_cols = "quota, free_plan_exempt" if plans else "'{}'::jsonb, false"
+    for gid, slug, name, domains, ips, auto_tier, note, created_at, plan, exempt in con.run(
+            f"""select id::text, slug, name, email_domains, ips, auto_tier, note, created_at::text, {plan_cols}
                  from kryex.partner_groups order by created_at"""):
         members = []
         for r in con.run("""
@@ -220,7 +238,8 @@ def payload(con) -> dict:
                             "last_ip": r[12] or ""})
         groups.append({"id": gid, "slug": slug, "name": name, "email_domains": list(domains or []),
                        "ips": list(ips or []), "auto_tier": auto_tier or "", "note": note, "created_at": created_at,
-                       "members": members, "count": sum(1 for m in members if not m["excluded"])})
+                       "members": members, "count": sum(1 for m in members if not m["excluded"]),
+                       "plan": clean_plan(plan), "free_plan_exempt": bool(exempt), "plans": plans})
     return {"groups": groups, "ready": True}
 
 
@@ -237,3 +256,196 @@ def member_ids(con, group: str) -> list:
         r = con.run("""select m.user_id::text from kryex.partner_group_members m join kryex.partner_groups g on g.id = m.group_id
                         where g.slug = :s and not m.excluded""", s=group.strip().lower())
     return [x[0] for x in r]
+
+
+# ── The partner's plan (migration 072) ────────────────────────────────────────
+WORK = ["email", "manual"]
+PLAN_FIELDS = {"limit": (1_000, 10**12), "amount": (1_000, 10**12), "per_day": (0, 20), "max": (0, 10**12)}
+_PLAN_COLS = {"ok": False}
+_MEMBER_CACHE: dict = {}             # user_id -> (expires monotonic, plan dict | None)
+_MEMBER_TTL_S = 60.0
+
+
+def _plan_ready(con) -> bool:
+    """Migration 072 applied (checked, not assumed; remembered once true)."""
+    if _PLAN_COLS["ok"]:
+        return True
+    try:
+        r = con.run("""select 1 from information_schema.columns
+                        where table_schema = 'kryex' and table_name = 'partner_groups' and column_name = 'free_plan_exempt'""")
+        _PLAN_COLS["ok"] = bool(r)
+    except Exception:
+        return False
+    return _PLAN_COLS["ok"]
+
+
+def clean_plan(raw) -> dict:
+    """{"models": {key: {limit, amount, per_day, max}}}, numbers clamped; max is 0 (no daily maximum) or at least limit."""
+    if isinstance(raw, str):
+        try:
+            import json as _json
+            raw = _json.loads(raw)
+        except Exception:
+            raw = {}
+    models = raw.get("models") if isinstance(raw, dict) else None
+    out = {}
+    if isinstance(models, dict):
+        for key, rule in list(models.items())[:50]:
+            if not isinstance(key, str) or not key.strip() or not isinstance(rule, dict):
+                continue
+            r = {}
+            for f, (lo, hi) in PLAN_FIELDS.items():
+                try:
+                    r[f] = max(lo, min(hi, int(rule.get(f) or 0)))
+                except (TypeError, ValueError):
+                    r[f] = lo
+            if r["max"] and r["max"] < r["limit"]:
+                r["max"] = r["limit"]
+            out[key.strip()[:200]] = r
+    return {"models": out}
+
+
+def _bump(con, users) -> None:
+    _MEMBER_CACHE.clear()
+    try:
+        from . import policy as _policy
+        _policy.bump_manifests(con, users)          # their apps re-read their limits now
+    except Exception:
+        pass
+
+
+def _apply_plan(con, gid: str, slug: str, plan: dict) -> int:
+    """Keep the plan's own per-person limits in line with the plan. Returns how many people changed."""
+    tag = f"partner:{slug}"
+    models = plan.get("models") or {}
+    touched = set()
+    for key, rule in models.items():
+        # A work account with no limit of its own on this model gets the plan's, in a fresh window (nobody is cut off).
+        for (uid,) in con.run("""
+                insert into kryex.user_model_quota (user_id, model_key, limit_tokens, reset_hours, window_start,
+                                                    tokens_used, updated_by)
+                select m.user_id, :k, :l, 24, now(), 0, :tag
+                  from kryex.partner_group_members m
+                  join kryex.profiles p on p.user_id = m.user_id
+                 where m.group_id = cast(:g as uuid) and m.how = any(cast(:w as text[])) and not m.excluded
+                   and exists (select 1 from kryex.gateway_models gm where gm.key = :k)
+                on conflict (user_id, model_key) do nothing
+                returning user_id::text""", k=key, l=rule["limit"], tag=tag, g=gid, w=WORK):
+            touched.add(uid)
+        # The plan's own rows follow a changed plan (same window and usage; only the limit moves).
+        for (uid,) in con.run("""
+                update kryex.user_model_quota q set limit_tokens = :l, updated_at = now()
+                  from kryex.partner_group_members m
+                 where m.group_id = cast(:g as uuid) and m.user_id = q.user_id and m.how = any(cast(:w as text[]))
+                   and not m.excluded and q.model_key = :k and q.updated_by = :tag and q.limit_tokens <> :l
+                returning q.user_id::text""", l=rule["limit"], g=gid, w=WORK, k=key, tag=tag):
+            touched.add(uid)
+    # The plan's rows go when the person leaves the group (or stops being a work account) or the model leaves the plan.
+    for (uid,) in con.run("""
+            delete from kryex.user_model_quota q
+             where q.updated_by = :tag
+               and (not (q.model_key = any(cast(:ks as text[])))
+                    or not exists (select 1 from kryex.partner_group_members m
+                                    where m.group_id = cast(:g as uuid) and m.user_id = q.user_id
+                                      and m.how = any(cast(:w as text[])) and not m.excluded))
+            returning q.user_id::text""", tag=tag, ks=list(models) or [""], g=gid, w=WORK):
+        touched.add(uid)
+    if touched:
+        _bump(con, touched)
+    return len(touched)
+
+
+def end_plan(con, slug: str) -> int:
+    """A deleted group: its plan's per-person limits go (people fall back to the model defaults). Plans given stay."""
+    users = {r[0] for r in con.run("delete from kryex.user_model_quota where updated_by = :t returning user_id::text",
+                                   t=f"partner:{slug}")}
+    if users:
+        _bump(con, users)
+    return len(users)
+
+
+def apply_plan_to_all(con, gid: str, actor: str) -> dict:
+    """"Apply to everyone": every work account gets the plan's limit on every model in the plan, replacing a limit
+    staff set by hand, in a fresh window. Returns {limits, people}."""
+    if not _plan_ready(con):
+        return {"limits": 0, "people": 0}
+    r = con.run("select slug, quota from kryex.partner_groups where id = cast(:g as uuid)", g=gid)
+    if not r:
+        return {"limits": 0, "people": 0}
+    slug, plan = r[0][0], clean_plan(r[0][1])
+    n, users = 0, set()
+    for key, rule in plan["models"].items():
+        for (uid,) in con.run("""
+                insert into kryex.user_model_quota (user_id, model_key, limit_tokens, reset_hours, window_start,
+                                                    tokens_used, updated_by)
+                select m.user_id, :k, :l, 24, now(), 0, :tag
+                  from kryex.partner_group_members m
+                  join kryex.profiles p on p.user_id = m.user_id
+                 where m.group_id = cast(:g as uuid) and m.how = any(cast(:w as text[])) and not m.excluded
+                   and exists (select 1 from kryex.gateway_models gm where gm.key = :k)
+                on conflict (user_id, model_key) do update
+                   set limit_tokens = excluded.limit_tokens, reset_hours = 24, window_start = now(), tokens_used = 0,
+                       updated_by = excluded.updated_by, updated_at = now()
+                 where kryex.user_model_quota.updated_by <> excluded.updated_by
+                    or kryex.user_model_quota.limit_tokens <> excluded.limit_tokens
+                returning user_id::text""", k=key, l=rule["limit"], tag=f"partner:{slug}", g=gid, w=WORK):
+            n += 1
+            users.add(uid)
+    if users:
+        _bump(con, users)
+        try:
+            from . import policy as _policy
+            _policy.audit_event(con, "admin", actor, "platform.partner_group.plan_applied",
+                                {"group_id": gid, "limits_set": n, "people": len(users)}, org_id=_policy.FREE_ORG)
+        except Exception:
+            pass
+    return {"limits": n, "people": len(users)}
+
+
+def member_plan(con, user_id: str) -> dict | None:
+    """The partner plan that governs this person: {slug, name, models, free_plan_exempt} for a live work account of a
+    group with a plan (or exempt), else None. Cached a minute per instance; a problem means None (the org's rules)."""
+    if not user_id:
+        return None
+    now = time.monotonic()
+    hit = _MEMBER_CACHE.get(str(user_id))
+    if hit and hit[0] > now:
+        return hit[1]
+    plan = None
+    try:
+        if _plan_ready(con):
+            r = con.run("""select g.slug, g.name, g.quota, g.free_plan_exempt
+                             from kryex.partner_group_members m join kryex.partner_groups g on g.id = m.group_id
+                            where m.user_id = cast(:u as uuid) and m.how = any(cast(:w as text[])) and not m.excluded
+                            order by g.created_at limit 1""", u=str(user_id), w=WORK)
+            if r:
+                p = clean_plan(r[0][2])
+                if p["models"] or r[0][3]:
+                    plan = {"slug": r[0][0], "name": r[0][1], "models": p["models"], "free_plan_exempt": bool(r[0][3])}
+    except Exception as e:
+        log.info("partner plan for %s not read: %s", user_id, e)
+        return None
+    if len(_MEMBER_CACHE) > 5000:
+        _MEMBER_CACHE.clear()
+    _MEMBER_CACHE[str(user_id)] = (now + _MEMBER_TTL_S, plan)
+    return plan
+
+
+def free_plan_exempt(con, user_id: str) -> bool:
+    p = member_plan(con, user_id)
+    return bool(p and p.get("free_plan_exempt"))
+
+
+def exempt_work_email(con, email: str) -> bool:
+    """A work email at the domain of a group whose people skip the free plan's rules (first sign-in: never judged)."""
+    e = (email or "").strip().lower()
+    dom = e.rsplit("@", 1)[-1] if "@" in e else ""
+    if not dom:
+        return False
+    try:
+        if not (_ready(con) and _plan_ready(con)):
+            return False
+        return bool(con.run("""select 1 from kryex.partner_groups
+                                where free_plan_exempt and :d = any(email_domains) limit 1""", d=dom))
+    except Exception:
+        return False

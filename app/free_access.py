@@ -247,6 +247,9 @@ def on_first_sign_in(con, user: dict, device_id: str, ip: str, org_id: str) -> s
             return ""                      # already decided (e.g. by staff before the first sign-in)
         if _device_rule.is_staff(con, uid, email):
             return ""
+        from . import partner_groups as _pg
+        if _pg.exempt_work_email(con, email):
+            return ""                      # a design partner's work email (their Gmail on the same computer is fine)
         if device_id and device_id.strip().lower() in _device_rule.exempt_devices():
             return ""                      # Kryex's own development machines: no free-plan rule applies
         reason, other = "", ""

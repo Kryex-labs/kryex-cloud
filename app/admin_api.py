@@ -2343,13 +2343,24 @@ def user_quota(user_id: str, admin: dict = Depends(admin_auth)):
             "where user_id=:u and day=current_date", u=user_id)
         overrides = con.run(
             """select model_key, limit_tokens, reset_hours, window_start::text,
-                      tokens_used, updated_at::text
+                      tokens_used, updated_at::text, updated_by
                  from kryex.user_model_quota where user_id=:u order by model_key""",
             u=user_id)
         pool = quota_mod.pool_state(con, user_id)
         keys = [r[0] for r in con.run(
             "select key from kryex.gateway_models where org_id = cast(:o as uuid) or org_id is null", o=oid)]
         eff = quota_mod.states(con, user_id, keys)
+        # Top-ups ("2 of 5 used today") and the design-partner plan that governs this person, when there is one.
+        topups, plan = {}, None
+        try:
+            from . import auto_usage as _auto_usage, partner_groups as _pg
+            porg = con.run("select coalesce(org_id, cast(:d as uuid))::text from kryex.profiles where user_id = cast(:u as uuid)",
+                           u=user_id, d=_model_policy.DEFAULT_ORG)
+            topups = _auto_usage.topup_statuses(con, user_id, porg[0][0] if porg else oid,
+                                                {k: v for k, v in eff.items() if v["scope"] != "pool"})
+            plan = _pg.member_plan(con, user_id)
+        except Exception:
+            pass
     return {
         "tier": tier,
         "tier_quota": pool["limit"],
@@ -2357,10 +2368,14 @@ def user_quota(user_id: str, admin: dict = Depends(admin_auth)):
         "pool": {"limit": pool["limit"], "used": pool["used"], "mode": pool["mode"],
                  "hours": pool["hours"], "source": pool["source"], "reset_at": pool["reset_at"].isoformat()},
         "effective": {k: {"scope": v["scope"], "limit": v["limit"], "used": v["used"], "hours": v["hours"],
-                          "reset_at": v["reset_at"].isoformat()} for k, v in eff.items()},
+                          "reset_at": v["reset_at"].isoformat(), "base_limit": v.get("base_limit", v["limit"]),
+                          "bonus": int(v.get("bonus") or 0)} for k, v in eff.items()},
         "overrides": [{"model_key": r[0], "limit_tokens": r[1], "reset_hours": r[2],
-                       "window_start": r[3], "tokens_used": r[4], "updated_at": r[5]}
+                       "window_start": r[3], "tokens_used": r[4], "updated_at": r[5], "updated_by": r[6]}
                       for r in overrides],
+        "topups": topups,
+        "plan": ({"slug": plan["slug"], "name": plan["name"], "models": plan["models"],
+                  "free_plan_exempt": plan["free_plan_exempt"]} if plan else None),
     }
 
 
@@ -2439,6 +2454,35 @@ def reset_quota_override(body: QuotaModelBody, admin: dict = Depends(admin_auth)
     if not n:
         raise HTTPException(404, "No override exists for this user/model")
     return {"ok": True}
+
+
+@router.post("/quota/reset")
+def reset_model_usage(body: QuotaModelBody, admin: dict = Depends(admin_auth)):
+    """Restart this person's usage window on one model now, whatever governs it: their own limit, the model's default,
+    or (for a model without either) their overall shared limit -- which restarts it for every model it covers. The
+    limits themselves don't change. Extra given for the old window ends with it."""
+    with db() as con:
+        oid = _caller_org(con, admin)
+        _assert_user_in_org(con, body.user_id, oid)
+        _assert_model_visible(con, oid, body.model_key, f"Unknown model '{body.model_key}'")
+        scope = quota_mod.states(con, body.user_id, [body.model_key])[body.model_key]["scope"]
+        if scope == "override":
+            con.run("""update kryex.user_model_quota set tokens_used = 0, window_start = now(), updated_at = now()
+                        where user_id = :u and model_key = :m""", u=body.user_id, m=body.model_key)
+            quota_mod.end_bonuses(con, body.user_id, body.model_key)
+        elif scope == "model":
+            con.run("delete from kryex.user_model_window where user_id = :u and model_key = :m",
+                    u=body.user_id, m=body.model_key)
+            quota_mod.end_bonuses(con, body.user_id, body.model_key)
+        else:
+            con.run("delete from kryex.user_pool_usage where user_id = :u", u=body.user_id)
+        _model_policy.audit_event(con, "admin", admin.get("email") or "admin", "quota.usage_reset",
+                                  {"user_id": body.user_id, "model_key": body.model_key, "scope": scope}, org_id=oid)
+        try:
+            _model_policy.bump_manifest(con, body.user_id)
+        except Exception:
+            pass
+    return {"ok": True, "scope": scope}
 
 
 # ── Overall pool: per-user override and the org's defaults ───────────────────

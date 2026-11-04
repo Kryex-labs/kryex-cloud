@@ -376,7 +376,7 @@ def usage_limits(user: dict = Depends(license_user)):
         no_free = _free_access.message(snap.get("free_models") or {}) if free_plan else ""
         busy = {}
         try:
-            if free_plan:
+            if free_plan and not _free_guard.exempt(con, user["sub"]):     # a design partner's work account: never paused
                 cfg = _free_guard.settings(con)
                 lvl = _free_guard.level(con, cfg)
                 if lvl:
@@ -390,8 +390,9 @@ def usage_limits(user: dict = Depends(license_user)):
             try:
                 # The org and its top-up rules come with the snapshot (still one query for an org without top-ups).
                 from . import auto_usage as _auto_usage
-                rules = _auto_usage.clean_settings(snap.get("auto_more_usage"), snap.get("org_id") or "")
-                if rules["enabled"]:
+                rules = _auto_usage.with_partner_plan(
+                    con, user["sub"], _auto_usage.clean_settings(snap.get("auto_more_usage"), snap.get("org_id") or ""))
+                if rules["enabled"] or rules.get("partner_models"):
                     topups = _auto_usage.topup_statuses(
                         con, user["sub"], snap["org_id"],
                         {m["key"]: m for m in snap["models"] if m["limit"] and m["scope"] != "pool"}, rules=rules)

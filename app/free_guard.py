@@ -127,11 +127,23 @@ _MIN, _HOUR = "date_trunc('minute', now())", "date_trunc('hour', now())"
 _TEN = "date_bin('10 minutes', now(), timestamptz '2000-01-01')"
 
 
+def exempt(con, user_id: str) -> bool:
+    """A design partner's work account whose partner skips the free plan's safety rules (app/partner_groups.py,
+    free_plan_exempt). Fails closed to "not exempt": the rules apply as before."""
+    try:
+        from . import partner_groups as _pg
+        return _pg.free_plan_exempt(con, user_id)
+    except Exception:
+        return False
+
+
 def _free_user(con, user_id: str) -> dict | None:
     from . import policy as _policy
     r = con.run("select coalesce(org_id::text, ''), coalesce(email, '') from kryex.profiles where user_id = cast(:u as uuid)",
                 u=user_id)
     if not r or r[0][0] != _policy.FREE_ORG:
+        return None
+    if exempt(con, user_id):
         return None
     return {"user_id": user_id, "email": r[0][1]}
 
