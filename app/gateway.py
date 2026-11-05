@@ -574,6 +574,18 @@ async def chat_completions(request: Request, user: dict = Depends(license_user))
                       "reset_at": st["reset_at"].isoformat()}
         blocked = None
         if st["limit"] and st["used"] >= st["limit"]:
+            # A design partner's plan tops up on its own the moment the limit is reached (app/auto_usage.py), and the
+            # call goes on; anyone else -- or a plan whose top-ups are used up -- gets the 429 below as before.
+            try:
+                from . import auto_usage as _auto_usage
+                if _auto_usage.auto_topup(con, user_id, model_key):
+                    st = _quota.states(con, user_id, [model_key])[model_key]
+                    quota_info = {"used": st["used"], "limit": st["limit"],
+                                  "source": {"override": "override", "model": "model", "pool": "tier"}[st["scope"]],
+                                  "reset_at": st["reset_at"].isoformat()}
+            except Exception as e:
+                log.info("automatic top-up skipped: %s", e)
+        if st["limit"] and st["used"] >= st["limit"]:
             names = {r[0]: r[1] for r in _allowed_models(con, user_id)}
             blocked = _quota.blocked_response(con, user_id, model_key, names, list(names), st)
             _limit_reached_extras(con, user, model_key, model_org, st, blocked, names)

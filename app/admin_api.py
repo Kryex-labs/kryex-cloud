@@ -842,7 +842,8 @@ def users(admin: dict = Depends(admin_auth)):
         # highest live entitlement, as in main.current_tier.
         rows = con.run(f"""
             select p.user_id::text, p.email, p.status, p.created_at::text,
-                   coalesce(u.tin,0), coalesce(u.tout,0), u.last_ts::text,
+                   coalesce(u.tin,0), coalesce(u.tout,0),
+                   greatest(u.last_ts, dv.last_seen, au.last_sign_in_at)::text,
                    coalesce(q.tokens_used,0),
                    p.settings->'kryex_code'->>'local_models_enabled',
                    (select e.tier from kryex.entitlements e
@@ -851,7 +852,8 @@ def users(admin: dict = Depends(admin_auth)):
                      order by case e.tier when 'enterprise' then 3 when 'pro' then 2 else 1 end desc
                      limit 1),
                    coalesce((select array_agg(a.model_key order by a.model_key)
-                               from kryex.user_model_access a where a.user_id = p.user_id), '{{}}')
+                               from kryex.user_model_access a where a.user_id = p.user_id), '{{}}'),
+                   u.last_ts::text
               from kryex.profiles p
               left join (select user_id, sum(tokens_in) tin, sum(tokens_out) tout,
                                 max(ts) last_ts
@@ -859,6 +861,9 @@ def users(admin: dict = Depends(admin_auth)):
                      on u.user_id = p.user_id
               left join kryex.quota_counters q
                      on q.user_id = p.user_id and q.day = current_date
+              left join (select user_id, max(last_seen_at) last_seen from kryex.devices group by user_id) dv
+                     on dv.user_id = p.user_id
+              left join auth.users au on au.id = p.user_id
              where {_ORG_SCOPE}
              order by p.created_at desc""", **_org_args(oid))
         from .main import DEFAULT_TIER as _default_tier
@@ -867,7 +872,10 @@ def users(admin: dict = Depends(admin_auth)):
             out.append({"user_id": r[0], "email": r[1], "status": r[2],
                         "created_at": r[3], "tier": r[9] or _default_tier,
                         "tokens_in": r[4], "tokens_out": r[5],
-                        "last_active": r[6], "tokens_today": r[7],
+                        # Latest of: a Kryex model call, Kryex Code seen on a device, a sign-in -- the same
+                        # "last active" as Sign-ups and Insights (someone working with their own model or key is
+                        # active even with no Kryex model call). last_call is the Kryex model call alone.
+                        "last_active": r[6], "last_call": r[11], "tokens_today": r[7],
                         "granted_models": list(r[10] or []),
                         "local_models_enabled": r[8] != "false"})
     return {"users": out}

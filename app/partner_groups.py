@@ -175,6 +175,7 @@ def refresh(con) -> dict:
                 found = _refresh_group(con, gid, list(domains or []), auto_tier)
                 if plans:
                     found["plan"] = _apply_plan(con, gid, slug, clean_plan(plan))
+                    found["answered"] = _answer_pending(con, gid, clean_plan(plan))
                 if any(found.values()):
                     out[slug] = found
                     log.info("partner group %s: %s", slug, found)
@@ -353,6 +354,27 @@ def _apply_plan(con, gid: str, slug: str, plan: dict) -> int:
     if touched:
         _bump(con, touched)
     return len(touched)
+
+
+def _answer_pending(con, gid: str, plan: dict) -> int:
+    """Asks for more that work accounts left pending on a plan model (before the plan existed, or while it was used
+    up) are answered by the plan now. Returns how many were granted."""
+    keys = list((plan.get("models") or {}).keys())
+    if not keys:
+        return 0
+    from . import auto_usage as _auto_usage, policy as _policy
+    n = 0
+    for uid, key, rid, org in con.run("""
+            select r.user_id::text, r.model_key, r.id, coalesce(p.org_id, cast(:d as uuid))::text
+              from kryex.access_requests r
+              join kryex.partner_group_members m on m.user_id = r.user_id
+              join kryex.profiles p on p.user_id = r.user_id
+             where m.group_id = cast(:g as uuid) and m.how = any(cast(:w as text[])) and not m.excluded
+               and r.status = 'pending' and r.kind = 'more_usage' and r.model_key = any(cast(:ks as text[]))
+             order by r.created_at limit 50""", d=_policy.DEFAULT_ORG, g=gid, w=WORK, ks=keys):
+        if _auto_usage.try_grant(con, uid, org, key, rid):
+            n += 1
+    return n
 
 
 def end_plan(con, slug: str) -> int:

@@ -17,6 +17,8 @@ Kryex's free-users org gets FREE_DEFAULTS when it has set nothing: generous Haik
 A design partner's work accounts (app/partner_groups.py, migration 072) follow their partner's plan instead, for the
 models in it: {"amount", "per_day", "max"} -- never past "max" tokens a day (the limit plus top-ups), and not paused by
 the org's daily budget or token budget. Their other models keep the org's rules. with_partner_plan() merges the two.
+On a plan model an ask is granted however much is left (within per_day and max), and auto_topup() tops up on its own
+the moment the limit is reached (the gateway calls it before answering 429), so nobody waits for a click or an admin.
 
 A top-up is the same thing an admin's "Give extra until it resets" is (quota.add_bonus): extra on the limit that governs
 the model, ending when that limit next resets. The request is resolved as granted by 'auto', audited, and pushed to the
@@ -228,8 +230,8 @@ def try_grant(con, user_id: str, org_id: str, model_key: str, request_id: int) -
         in_plan = bool(_plan_rule(rules, model_key))
         st = _quota.states(con, user_id, [model_key])[model_key]
         limit, used = int(st.get("limit") or 0), int(st.get("used") or 0)
-        if not limit or used < limit * ASK_FROM:
-            return None                                   # no limit to add to, or plenty left
+        if not limit or (not in_plan and used < limit * ASK_FROM):
+            return None                                   # no limit to add to, or plenty left (a partner plan: any ask)
         base = int(st.get("base_limit") or limit)
         amount, per_day = _rule_for(rules, model_key, base)
         amount = _capped(rules, model_key, limit, amount)
@@ -282,6 +284,38 @@ def try_grant(con, user_id: str, org_id: str, model_key: str, request_id: int) -
                 "message": message, "topups": {"used": n + 1, "max": per_day, "left": left}}
     except Exception as e:
         log.warning("auto more-usage for %s on %s skipped: %s", user_id, model_key, e)
+        return None
+
+
+def auto_topup(con, user_id: str, model_key: str) -> dict | None:
+    """A partner plan's work account has reached its limit on a model in the plan: top up now, by the plan's rules
+    (try_grant), as if they had asked. The answered request is recorded like any other top-up. Returns the grant, or
+    None (not on a plan, or the plan's top-ups / daily maximum are used up -- then the request waits for an admin,
+    once, however many calls are refused). Never raises."""
+    try:
+        from . import partner_groups as _pg
+        plan = _pg.member_plan(con, user_id)
+        if not plan or model_key not in (plan.get("models") or {}):
+            return None
+        o = con.run("select coalesce(org_id, cast(:d as uuid))::text from kryex.profiles where user_id = cast(:u as uuid)",
+                    u=user_id, d=_policy.DEFAULT_ORG)
+        org_id = o[0][0] if o else _policy.DEFAULT_ORG
+        r = con.run("""insert into kryex.access_requests (user_id, model_key, kind, note)
+                       values (cast(:u as uuid), :m, 'more_usage', 'Topped up automatically when the limit was reached')
+                       on conflict (user_id, model_key, kind) where status = 'pending' do nothing
+                       returning id""", u=user_id, m=model_key)
+        if r:
+            rid = r[0][0]
+        else:
+            p = con.run("""select id from kryex.access_requests
+                            where user_id = cast(:u as uuid) and model_key = :m and kind = 'more_usage' and status = 'pending'
+                            order by created_at desc limit 1""", u=user_id, m=model_key)
+            if not p:
+                return None
+            rid = p[0][0]
+        return try_grant(con, user_id, org_id, model_key, rid)
+    except Exception as e:
+        log.warning("automatic top-up for %s on %s skipped: %s", user_id, model_key, e)
         return None
 
 
