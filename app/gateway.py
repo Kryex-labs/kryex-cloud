@@ -1478,8 +1478,11 @@ ANTHROPIC_TAIL_TTL = (os.environ.get("KRYEX_ANTHROPIC_TAIL_TTL", "1h") or "").st
 def _with_prompt_cache(up: dict, prefix_ttl: str | None = None, tail_ttl: str | None = None) -> dict:
     """A copy of an Anthropic Messages request with cache breakpoints added. The input is never modified.
     prefix_ttl ("1h") applies to the tools and system breakpoints; tail_ttl ("1h") to the last-message breakpoint, and
-    only when the prefix is also 1h (a longer lifetime may never follow a shorter one). None = default 5 minutes."""
+    only when the prefix is also 1h (a longer lifetime may never follow a shorter one). None = default 5 minutes.
+    tail_ttl "off": no last-message breakpoint at all -- for one-off requests (compression, titles) whose conversation
+    part is never sent again, so writing it to the cache (1.25x-2x) would be paid and never read."""
     out = dict(up)
+    no_tail = tail_ttl == "off"
     long_prefix = bool(prefix_ttl and prefix_ttl != "5m")
     pmark = dict(_CACHE_MARK, ttl=prefix_ttl) if long_prefix else dict(_CACHE_MARK)
     tmark = dict(_CACHE_MARK, ttl=tail_ttl) if (long_prefix and tail_ttl == prefix_ttl) else dict(_CACHE_MARK)
@@ -1496,7 +1499,7 @@ def _with_prompt_cache(up: dict, prefix_ttl: str | None = None, tail_ttl: str | 
         system[-1] = dict(system[-1], cache_control=dict(pmark))
         out["system"] = system
     msgs = out.get("messages")
-    if isinstance(msgs, list) and msgs and isinstance(msgs[-1], dict):
+    if not no_tail and isinstance(msgs, list) and msgs and isinstance(msgs[-1], dict):
         last = dict(msgs[-1])
         content = last.get("content")
         if isinstance(content, str):
@@ -1645,9 +1648,13 @@ def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
 
     # The 1-hour prefix only on Anthropic's own API (Azure/Bedrock deployments keep the default until verified there).
     prefix_ttl = ANTHROPIC_PREFIX_TTL if ("anthropic.com" in url and ANTHROPIC_PREFIX_TTL == "1h") else None
+    # Kryex Code's one-off background calls (compression, titles, suggestions: kryex_call "side") are never continued,
+    # so their conversation part is not cached: a compression request carries the whole conversation, and writing it at
+    # the 1h rate (2x) was paid on every compression and never read. Tools and system keep their breakpoints.
+    tail_ttl = "off" if str(body.get("kryex_call") or "") == "side" else ANTHROPIC_TAIL_TTL
 
     def send(up):
-        payload = _with_prompt_cache(up, prefix_ttl, ANTHROPIC_TAIL_TTL) if ANTHROPIC_PROMPT_CACHE else up
+        payload = _with_prompt_cache(up, prefix_ttl, tail_ttl) if ANTHROPIC_PROMPT_CACHE else up
         r = _post_with_backoff(url, headers, payload, up["stream"])
         if r.status_code == 400 and payload is not up and prefix_ttl and "ttl" in (r.text or "").lower():
             # The longer lifetime is refused: keep caching, default lifetime.
