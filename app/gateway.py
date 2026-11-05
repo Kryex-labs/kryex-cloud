@@ -539,7 +539,8 @@ async def chat_completions(request: Request, user: dict = Depends(license_user))
         # A free user's background work (compression, titles, suggestions, sub-agents -- "kryex_call" from Kryex Code)
         # runs on the everyday model; the conversation itself stays on the model they picked.
         if str(body.get("kryex_call") or "") in ("side", "subagent"):
-            model_key = _free_side_model(con, user_id, model_key, allowed)
+            model_key = _free_side_model(con, user_id, model_key, allowed, kind=str(body.get("kryex_call")),
+                                         images=_body_has_images(body))
             body = dict(body, model=model_key)
         rows = [r for r in allowed if r[0] == model_key]
         if not rows:
@@ -729,16 +730,89 @@ def _user_org(con, user_id: str) -> str:
     return o[0][0] if o else _DEFAULT_ORG
 
 
-def _free_side_model(con, user_id: str, model_key: str, allowed) -> str:
-    """The model a free user's background call runs on: FREE_SIDE_MODEL when they are in the free org, the picked
-    model is one of Kryex's free models and the everyday model is available to them; otherwise the picked model."""
+# When the everyday model can't take a free user's one-off background call (not granted to them, its limit spent,
+# paused by the free plan's circuit breaker), the next of these that can, in order; then the model they picked.
+# Only for "side" calls (compression, titles, suggestions): plain text in, text out, so any capable model does the job.
+# Sub-agents use tools and stay on the everyday model or the picked one.
+FREE_SIDE_FALLBACKS = [k.strip() for k in os.environ.get(
+    "KRYEX_FREE_SIDE_FALLBACKS", "kryex/qwen-qwen3-coder-480b-a35b-instruct,kryex/claude-sonnet-5-5").split(",") if k.strip()]
+
+
+def _side_usable(con, user_id: str, keys: list) -> set:
+    """Which of `keys` this free user's call can run on right now: limit not spent, not paused today. Never raises
+    (on any doubt a key counts as usable -- the normal checks that follow still apply to whatever is chosen)."""
+    ok = set(keys)
+    try:
+        exempt = _free_guard.exempt(con, user_id)
+    except Exception:
+        exempt = False
+    if exempt:
+        # A design partner's work account: never paused, and its plan tops a spent limit up by itself when the call
+        # arrives (cheaper than moving the call to a bigger model) -- so everything counts as usable.
+        return ok
+    try:
+        st = _quota.states(con, user_id, list(keys))
+        ok = {k for k in keys if not (st.get(k, {}).get("limit") and st[k].get("used", 0) >= st[k]["limit"])}
+    except Exception:
+        pass
+    try:
+        cfg = _free_guard.settings(con)
+        lvl = _free_guard.level(con, cfg)
+        if lvl:
+            ok = {k for k in ok if not _free_guard.paused(k, lvl, cfg, FREE_SIDE_MODEL)}
+    except Exception:
+        pass
+    return ok
+
+
+def _reads_images(inputs) -> bool:
+    """A model's `inputs` column says it reads images ("image+pdf"). Empty = not declared: treated as text-only here."""
+    return "image" in str(inputs or "").lower()
+
+
+def _body_has_images(body: dict) -> bool:
+    """True when any message carries an image or file part (only models that take images may answer it)."""
+    try:
+        for m in body.get("messages") or []:
+            c = m.get("content") if isinstance(m, dict) else None
+            if isinstance(c, list) and any(isinstance(p, dict) and p.get("type") not in ("text", None) for p in c):
+                return True
+    except Exception:
+        return True
+    return False
+
+
+def _free_side_model(con, user_id: str, model_key: str, allowed, kind: str = "side", images: bool = False) -> str:
+    """The model a free user's background call runs on. Only in the free org and only when the picked model is one of
+    Kryex's free models (an org's or the person's own models are never re-routed). The everyday model (Haiku) when it
+    can take the call; for one-off "side" calls, otherwise the first FREE_SIDE_FALLBACKS model that can; otherwise the
+    picked model -- exactly what the call asked for, so a background call is never refused because of this."""
     try:
         if not FREE_SIDE_MODEL or model_key == FREE_SIDE_MODEL:
             return model_key
         picked = next((r for r in allowed if r[0] == model_key), None)
-        if not picked or not _is_free_model(picked[10]) or not any(r[0] == FREE_SIDE_MODEL for r in allowed):
+        if not picked or not _is_free_model(picked[10]):
             return model_key
-        return FREE_SIDE_MODEL if _user_org(con, user_id) == _policy.FREE_ORG else model_key
+        if _user_org(con, user_id) != _policy.FREE_ORG:
+            return model_key
+        # A call that carries images may only fall back to a model that reads them. The everyday model itself is
+        # chosen exactly as before (it reads images: image+pdf).
+        free_keys = {r[0] for r in allowed if _is_free_model(r[10])
+                     and (r[0] == FREE_SIDE_MODEL or not images or _reads_images(r[8]))}
+        order = [FREE_SIDE_MODEL] + (FREE_SIDE_FALLBACKS if kind == "side" else [])
+        cands = []
+        for k in order:
+            if k == model_key:
+                break                     # the picked model itself: nothing after it is cheaper to try
+            if k in free_keys and k not in cands:
+                cands.append(k)
+        if not cands:
+            return model_key
+        usable = _side_usable(con, user_id, cands + [model_key])
+        for k in cands:
+            if k in usable:
+                return k
+        return model_key
     except Exception:
         return model_key
 
