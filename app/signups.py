@@ -348,6 +348,14 @@ def tick():
             # New accounts join their design-partner group within minutes (app/partner_groups.py; never raises).
             from . import partner_groups as _pg
             _pg.refresh(con)
+            # Shared conversations / artifact pages that can never open again are deleted (privacy; never raises).
+            try:
+                from . import session_shares as _ss, artifacts as _art
+                gone = _ss.purge_content(con) + _art.purge_content(con)
+                if gone:
+                    log.info("shared content deleted (revoked or expired): %s", gone)
+            except Exception as e:
+                log.warning("shared-content purge skipped: %s", e)
             return n
         finally:
             con.run("select pg_advisory_unlock(hashtext('kryex-signup-notify'))")

@@ -294,8 +294,20 @@ def revoke_share(token: str, user: dict = Depends(license_user)):
         sid, title, revoked = rows[0]
         if revoked is not None:
             return {"ok": True, "revoked": False}
-        con.run("update kryex.session_shares set revoked_at = now(), revoked_by = :b where id = cast(:i as uuid)",
-                b=email or uid, i=str(sid))
+        # The conversation itself is deleted at once (only the record that a share existed is kept): a revoked share can
+        # never open again, so keeping its content would only keep the person's data for no reason.
+        con.run("""update kryex.session_shares set revoked_at = now(), revoked_by = :b, payload = ''::bytea, payload_bytes = 0
+                   where id = cast(:i as uuid)""", b=email or uid, i=str(sid))
         _policy.audit_event(con, "user", email or uid, "session.share_revoked", {"share_id": str(sid), "title": title},
                             org_id=oid)
     return {"ok": True, "revoked": True}
+
+
+def purge_content(con) -> int:
+    """Delete the conversation content of every share that can never open again -- revoked, or past its expiry date
+    (a session share is never extended). The row stays as the record that a share existed (title, recipients, dates).
+    Run by the sign-up job every couple of minutes (app/signups.py tick). Returns how many were emptied."""
+    rows = con.run("""update kryex.session_shares set payload = ''::bytea, payload_bytes = 0
+                       where (revoked_at is not null or expires_at <= now()) and octet_length(payload) > 0
+                   returning id""")
+    return len(rows)

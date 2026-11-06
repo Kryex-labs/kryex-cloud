@@ -342,8 +342,9 @@ def member_unshare(artifact_id: str, user: dict = Depends(license_user)):
         if not r:
             return {"ok": True, "revoked": False}
         oid = _user_org(con, user["sub"])
-        con.run("update kryex.artifact_shares set revoked_at = now(), revoked_by = :b where id = cast(:i as uuid)",
-                b=user.get("email") or user["sub"], i=str(r[0]))
+        # The page itself is deleted at once (a revoked link never opens again; sharing again uploads it afresh).
+        con.run("""update kryex.artifact_shares set revoked_at = now(), revoked_by = :b, html = '', html_chars = 0
+                   where id = cast(:i as uuid)""", b=user.get("email") or user["sub"], i=str(r[0]))
         _policy.audit_event(con, "user", user.get("email") or user["sub"], "artifact.unshared",
                             {"share_id": str(r[0]), "artifact_id": aid, "title": r[4]}, org_id=oid)
     return {"ok": True, "revoked": True}
@@ -513,7 +514,7 @@ def admin_revoke(share_id: str, admin: dict = Depends(admin_auth)):
     with db() as con:
         oid = _caller_org(con, admin)
         who = get_current_admin_email(admin)
-        rows = con.run("""update kryex.artifact_shares set revoked_at = now(), revoked_by = :b
+        rows = con.run("""update kryex.artifact_shares set revoked_at = now(), revoked_by = :b, html = '', html_chars = 0
                           where id = cast(:i as uuid) and org_id = cast(:o as uuid) and revoked_at is null
                           returning title, owner_email""", b=who, i=share_id, o=oid)
         if not rows:
@@ -573,3 +574,13 @@ def admin_put_policy(body: PolicyBody, admin: dict = Depends(admin_auth)):
             raise HTTPException(404, "Organization not found")
         _policy.audit_event(con, "admin", get_current_admin_email(admin), "artifact_policy.updated", pol, org_id=oid)
     return {"ok": True, "policy": pol, "levels": allowed_levels(oid, pol)}
+
+
+def purge_content(con) -> int:
+    """Delete the page of every artifact link that can never open again: revoked, or past its own expiry date. Sharing
+    the artifact again uploads it afresh, so nothing is lost. A link that only an organization's cap has expired is kept
+    (a looser cap could open it again). Run by the sign-up job (app/signups.py tick). Returns how many were emptied."""
+    rows = con.run("""update kryex.artifact_shares set html = '', html_chars = 0
+                       where (revoked_at is not null or (expires_at is not null and expires_at <= now())) and length(html) > 0
+                   returning id""")
+    return len(rows)
