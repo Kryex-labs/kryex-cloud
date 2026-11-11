@@ -391,9 +391,8 @@ def usage_limits(user: dict = Depends(license_user)):
                 # The org and its top-up rules come with the snapshot (still one query for an org without top-ups).
                 from . import auto_usage as _auto_usage
                 rules = _auto_usage.with_partner_plan(
-                    con, user["sub"], _auto_usage.clean_settings(snap.get("auto_more_usage"), snap.get("org_id") or ""),
-                    snap.get("org_id") or "")
-                if rules["enabled"] or rules.get("partner_models") or rules.get("partner_member"):
+                    con, user["sub"], _auto_usage.clean_settings(snap.get("auto_more_usage"), snap.get("org_id") or ""))
+                if rules["enabled"] or rules.get("partner_models"):
                     topups = _auto_usage.topup_statuses(
                         con, user["sub"], snap["org_id"],
                         {m["key"]: m for m in snap["models"] if m["limit"] and m["scope"] != "pool"}, rules=rules)

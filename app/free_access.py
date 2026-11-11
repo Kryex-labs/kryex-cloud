@@ -52,6 +52,15 @@ MESSAGES = {
                           "client. " + _OWN_KEY + " Think this is a mistake? Email " + SUPPORT + "."),
     "staff": ("Kryex Labs switched off Kryex's free models for this account. " + _OWN_KEY +
               " Questions? Email " + SUPPORT + "."),
+    # One computer kept making new accounts to get more free usage: its first account loses them too.
+    "repeat_accounts": ("Kryex's free models are switched off for this account: several new accounts were created on the "
+                        "same computer to get more free usage, and the free models are one account per computer. " +
+                        _OWN_KEY + " Think this is a mistake? Email " + SUPPORT + "."),
+    # A design partner's person on their personal account: their team's models are on the work account.
+    "partner_personal": ("You're on {group}'s Kryex team, and {group}'s Kryex models are on your {group} work account. "
+                         "Please sign in with your @{domain} email to use them. This personal account can keep using "
+                         "Kryex Code with your own model or API key (Settings → Models). Not part of {group}? Email "
+                         + SUPPORT + "."),
     # app/free_guard.py: an account that kept flooding the free models after being told to slow down. {until} is UTC.
     "rate_abuse": ("Kryex's free models are paused on this account until {until}, because it kept sending requests far "
                    "faster than Kryex Code does, even after being asked to slow down. " + _OWN_KEY +
@@ -66,6 +75,8 @@ REASON_LABELS = {"second_account": "Computer already had a free account",
                  "network_limit": "Too many new free accounts on one network",
                  "unofficial_client": "Created from a client that isn't Kryex Code",
                  "staff": "Switched off by Kryex Labs",
+                 "repeat_accounts": "Kept making new accounts on one computer",
+                 "partner_personal": "Design partner's personal account: use the work account",
                  "rate_abuse": "Paused: kept flooding the free models",
                  "rate_abuse_repeat": "Off: flooded the free models again after two pauses"}
 
@@ -150,7 +161,9 @@ def message(st: dict) -> str:
     if not active(st):
         return ""
     msg = MESSAGES.get(st.get("reason") or "staff", MESSAGES["staff"]).format(other=st.get("other") or "your other account",
-                                                                              until=_until_text(st))
+                                                                              until=_until_text(st),
+                                                                              group=st.get("group") or "your company",
+                                                                              domain=st.get("domain") or "work")
     note = str(st.get("note") or "").strip()
     return f"{msg} Note from Kryex Labs: {note}" if note and st.get("reason") == "staff" else msg
 
@@ -162,9 +175,10 @@ def _write(con, user_id: str, st: dict) -> None:
 
 
 def set_off(con, user_id: str, off: bool, actor: str, reason: str = "staff", note: str = "", other: str = "",
-            manual: bool = True, notify: bool = True, until: datetime | None = None) -> dict:
+            manual: bool = True, notify: bool = True, until: datetime | None = None, extra: dict | None = None) -> dict:
     """Switch the free models off or on for one account (staff: manual=True; the automatic rules: manual=False).
-    Audited; the person gets one email when they are switched off (the reason and how to keep working)."""
+    Audited; the person gets one email when they are switched off (the reason and how to keep working).
+    `extra`: more fields the reason's message needs (partner_personal: group, domain)."""
     from . import policy as _policy
     row = con.run("select coalesce(p.email, u.email, ''), coalesce(p.org_id::text, '') from auth.users u "
                   "left join kryex.profiles p on p.user_id = u.id where u.id = cast(:u as uuid)", u=user_id)
@@ -175,6 +189,8 @@ def set_off(con, user_id: str, off: bool, actor: str, reason: str = "staff", not
     st = {"off": bool(off), "reason": (reason if off else ""), "note": (note or "")[:300], "other": other[:120],
           "by": actor, "at": datetime.now(timezone.utc).isoformat(), "manual": bool(manual),
           "until": until.isoformat() if (off and until) else ""}
+    if off and extra:
+        st.update({k: str(v)[:120] for k, v in extra.items() if k in ("group", "domain")})
     _write(con, user_id, st)
     _policy.audit_event(con, "admin" if manual else "system", actor,
                         "platform.account.free_models_off" if off else "platform.account.free_models_on",
@@ -267,10 +283,89 @@ def on_first_sign_in(con, user: dict, device_id: str, ip: str, org_id: str) -> s
         # The person hears it in their welcome email (app/notify.py), sent for this same first sign-in.
         st = set_off(con, uid, True, "kryex-free-plan", reason=reason, other=other, manual=False, notify=False)
         _device_rule.record(con, user, device_id, ip, reason, verdict, message(st))
+        if reason == "second_account":
+            repeat_accounts(con, uid, email, device_id)
         return reason
     except Exception as e:
         log.warning("free-model decision skipped for %s: %s", user.get("user_id"), e)
         return ""
+
+
+def _repeat_after() -> int:
+    try:
+        return max(1, int(os.environ.get("KRYEX_REPEAT_ACCOUNTS_AFTER", "2")))
+    except ValueError:
+        return 2
+
+
+def repeat_accounts(con, new_uid: str, new_email: str, device_id: str) -> list:
+    """A computer that keeps making new accounts to get more free usage: once REPEAT_ACCOUNTS_AFTER (2) accounts made on
+    it were refused the free models as second accounts, the account that still has them there loses them too (reason
+    repeat_accounts, one email). Never touches: staff, a design partner's work account, an account staff switched back
+    on by hand (their decision is final), accounts outside the free-users org, suspended accounts.
+    Returns the emails switched off. Never raises."""
+    try:
+        from . import policy as _policy, device_rule as _device_rule, partner_groups as _pg
+        if not device_id or device_id.strip().lower() in _device_rule.exempt_devices():
+            return []
+        rows = con.run("""select d.user_id::text, coalesce(p.email, ''), p.status, p.org_id::text, p.settings->'free_models'
+                            from kryex.devices d join kryex.profiles p on p.user_id = d.user_id
+                           where d.device_id = :d and d.user_id <> cast(:u as uuid)""", d=device_id, u=new_uid)
+        refused = 1 + sum(1 for r in rows if isinstance(r[4], dict) and r[4].get("reason") == "second_account")
+        if refused < _repeat_after():
+            return []
+        done = []
+        for uid, email, status, org, st in rows:
+            st = st if isinstance(st, dict) else {}
+            if org != _policy.FREE_ORG or status != "active" or active(st):
+                continue
+            if st.get("manual") and st.get("off") is False:
+                continue                                  # staff switched them back on: final
+            if _device_rule.is_staff(con, uid, email) or _pg.exempt_work_email(con, email) or _pg.member_plan(con, uid):
+                continue
+            if con.run("""select 1 from kryex.partner_group_members where user_id = cast(:u as uuid)
+                           and how = any(cast(:w as text[])) and not excluded limit 1""", u=uid, w=_pg.WORK):
+                continue                                  # any design partner's work account
+            set_off(con, uid, True, "kryex-free-plan", reason="repeat_accounts", other=_device_rule.mask(new_email),
+                    manual=False, notify=True)
+            try:
+                _policy.bump_manifest(con, uid)
+            except Exception:
+                pass
+            done.append(email)
+        if done:
+            log.info("repeat accounts on %s: free models off for %s", device_id[:8], done)
+        return done
+    except Exception as e:
+        log.warning("repeat-accounts rule skipped for %s: %s", device_id, e)
+        return []
+
+
+def _partner_personal(con, user_id: str, st: dict) -> dict:
+    """A design partner's person calling Kryex's free models from a PERSONAL account (linked to the group by computer or
+    network): switched off once (reason partner_personal), with one email and the in-app message pointing them to their
+    work account. Staff switching them back on by hand is final. Returns the (new) state."""
+    if active(st) or (st.get("manual") and st.get("off") is False):
+        return st
+    try:
+        from . import partner_groups as _pg, device_rule as _device_rule
+        pp = _pg.personal_member(con, user_id)
+        if not pp:
+            return st
+        email = con.run("select coalesce(email, '') from kryex.profiles where user_id = cast(:u as uuid)", u=user_id)
+        if _device_rule.is_staff(con, user_id, email[0][0] if email else ""):
+            return st
+        new = set_off(con, user_id, True, "kryex-partner-rule", reason="partner_personal", manual=False, notify=True,
+                      extra=pp)
+        try:
+            from . import policy as _policy
+            _policy.bump_manifest(con, user_id)
+        except Exception:
+            pass
+        return new
+    except Exception as e:
+        log.warning("partner personal rule skipped for %s: %s", user_id, e)
+        return st
 
 
 def gate(con, user_id: str, ip: str) -> None:
@@ -288,6 +383,7 @@ def gate(con, user_id: str, ip: str) -> None:
         except Exception:
             st = {}
     st = st if isinstance(st, dict) else {}
+    st = _partner_personal(con, user_id, st)
     # "access": Kryex Code 0.2.34 and older read a 403 mentioning access as an access problem (no compress-and-retry).
     if active(st):
         raise HTTPException(403, detail={"code": "free_models_off", "reason": st.get("reason") or "staff",

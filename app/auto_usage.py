@@ -114,36 +114,21 @@ def spent_today_usd(con, org_id: str) -> float:
         return 0.0
 
 
-def _partner_member(con, user_id: str) -> bool:
-    """In a design partner's group in any way (work email, manual, or linked by computer / network), not excluded."""
-    try:
-        return bool(con.run("""select 1 from kryex.partner_group_members
-                                where user_id = cast(:u as uuid) and not excluded limit 1""", u=str(user_id)))
-    except Exception:
-        return False
-
-
-def with_partner_plan(con, user_id: str, rules: dict, org_id: str = "") -> dict:
+def with_partner_plan(con, user_id: str, rules: dict) -> dict:
     """The org's rules with this person's partner plan laid over them (app/partner_groups.py): the plan's models go in
-    "partner_models" and switch top-ups on for those models even when the org has them off. Never raises.
-
-    Kryex's free org can switch top-ups off for the public (enabled: false) while a design partner's people keep them:
-    a member without a plan of their own (a personal account linked by computer / network) keeps the free org's
-    top-up rules ("partner_member")."""
+    "partner_models" and switch top-ups on for those models even when the org has them off. Never raises."""
     try:
         from . import partner_groups as _pg
         plan = _pg.member_plan(con, user_id)
     except Exception:
         plan = None
-    if plan and plan.get("models"):
-        return {**rules, "partner_models": plan["models"], "partner": plan.get("slug") or ""}
-    if org_id == _policy.FREE_ORG and not rules.get("enabled") and _partner_member(con, user_id):
-        return {**rules, "partner_member": True}
-    return rules
+    if not plan or not plan.get("models"):
+        return rules
+    return {**rules, "partner_models": plan["models"], "partner": plan.get("slug") or ""}
 
 
 def rules_for(con, user_id: str, org_id: str) -> dict:
-    return with_partner_plan(con, user_id, org_settings(con, org_id), org_id)
+    return with_partner_plan(con, user_id, org_settings(con, org_id))
 
 
 def _plan_rule(rules: dict, model_key: str) -> dict | None:
@@ -151,7 +136,7 @@ def _plan_rule(rules: dict, model_key: str) -> dict | None:
 
 
 def _on_for(rules: dict, model_key: str) -> bool:
-    return bool(_plan_rule(rules, model_key)) or bool(rules.get("enabled")) or bool(rules.get("partner_member"))
+    return bool(_plan_rule(rules, model_key)) or bool(rules.get("enabled"))
 
 
 def _rule_for(rules: dict, model_key: str, base: int) -> tuple:
@@ -206,7 +191,7 @@ def topup_statuses(con, user_id: str, org_id: str, model_states: dict, rules: di
     """topup_status for many models at once ({model key: state} -> {model key: status}) in a fixed number of queries,
     however many models there are (the Usage page polls this). Only models with a limit of their own."""
     try:
-        rules = with_partner_plan(con, user_id, rules or org_settings(con, org_id), org_id)
+        rules = with_partner_plan(con, user_id, rules or org_settings(con, org_id))
         keys = [k for k, s in model_states.items() if int(s.get("limit") or 0) and _on_for(rules, k)]
         if not keys:
             return {}

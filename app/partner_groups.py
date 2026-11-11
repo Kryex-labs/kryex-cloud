@@ -308,6 +308,7 @@ def clean_plan(raw) -> dict:
 
 def _bump(con, users) -> None:
     _MEMBER_CACHE.clear()
+    _PERSONAL_CACHE.clear()
     try:
         from . import policy as _policy
         _policy.bump_manifests(con, users)          # their apps re-read their limits now
@@ -451,6 +452,40 @@ def member_plan(con, user_id: str) -> dict | None:
         _MEMBER_CACHE.clear()
     _MEMBER_CACHE[str(user_id)] = (now + _MEMBER_TTL_S, plan)
     return plan
+
+
+_PERSONAL_CACHE: dict = {}           # user_id -> (expires monotonic, {"group", "domain"} | None)
+
+
+def personal_member(con, user_id: str) -> dict | None:
+    """A design partner's person on a PERSONAL account: linked to the group by computer or network (not a work email,
+    not added by hand, not taken out). {"group": name, "domain": first work-email domain} -- only for a group with a
+    work-email domain to point them to -- else None. Cached a minute per instance (shares _bump's clear); a problem
+    means None."""
+    if not user_id:
+        return None
+    now = time.monotonic()
+    hit = _PERSONAL_CACHE.get(str(user_id))
+    if hit and hit[0] > now:
+        return hit[1]
+    out = None
+    try:
+        r = con.run("""select g.name, g.email_domains[1]
+                         from kryex.partner_group_members m join kryex.partner_groups g on g.id = m.group_id
+                        where m.user_id = cast(:u as uuid) and m.how in ('device', 'network') and not m.excluded
+                          and coalesce(array_length(g.email_domains, 1), 0) > 0
+                          and not exists (select 1 from kryex.partner_group_members w
+                                           where w.user_id = m.user_id and w.how = any(cast(:w as text[])) and not w.excluded)
+                        order by g.created_at limit 1""", u=str(user_id), w=WORK)
+        if r and r[0][1]:
+            out = {"group": r[0][0], "domain": str(r[0][1]).strip().lower()}
+    except Exception as e:
+        log.info("partner personal check for %s skipped: %s", user_id, e)
+        return None
+    if len(_PERSONAL_CACHE) > 5000:
+        _PERSONAL_CACHE.clear()
+    _PERSONAL_CACHE[str(user_id)] = (now + _MEMBER_TTL_S, out)
+    return out
 
 
 def free_plan_exempt(con, user_id: str) -> bool:
