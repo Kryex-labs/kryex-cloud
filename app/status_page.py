@@ -207,16 +207,29 @@ class SubscribeBody(BaseModel):
     email: str
 
 
+def _visitor_ip(request: Request) -> str:
+    """The person's address. The website's subscribe form calls this from Vercel, so every request would look like
+    Vercel's: it passes the visitor's address in X-Kryex-Client-IP, trusted only together with the shared website key
+    (X-Kryex-Edge-Key = KRYEX_EDGE_KEY, the same secret the edge guard uses)."""
+    import hmac
+    from .client_ip import client_ip
+    key = os.environ.get("KRYEX_EDGE_KEY", "")
+    sent = request.headers.get("x-kryex-edge-key", "")
+    fwd = (request.headers.get("x-kryex-client-ip", "") or "").strip()[:64]
+    if key and sent and fwd and hmac.compare_digest(sent.encode(), key.encode()):
+        return fwd
+    return client_ip(request)
+
+
 @router.post("/v1/status/subscribe")
 def subscribe(body: SubscribeBody, request: Request):
     """Always answers the same way for a valid address (whether new, waiting or already confirmed), so the
     endpoint can't be used to learn who is subscribed. Confirmation emails: at most one per address per 10 min."""
-    from .client_ip import client_ip
     from . import notify
     email = (body.email or "").strip().lower()
     if not email or len(email) > 254 or not EMAIL_RE.match(email):
         raise HTTPException(400, "Please enter a valid email address.")
-    if not _ip_ok(client_ip(request)):
+    if not _ip_ok(_visitor_ip(request)):
         raise HTTPException(429, "Too many tries. Please wait a few minutes.")
     with _db() as con:
         row = con.run("""select id, confirmed_at, confirm_sent_at, confirm_token, unsub_token

@@ -151,6 +151,13 @@ check("subscribe: already confirmed -> same answer, no email", c.post("/v1/statu
 c.post("/v1/status/subscribe", json={"email": "pending@example.org"})          # 4th counted call from this IP (bad email isn't counted)
 check("subscribe: 5th call still allowed", c.post("/v1/status/subscribe", json={"email": "x@example.org"}).status_code == 200)
 check("subscribe: 6th call from one IP in 10 min -> 429", c.post("/v1/status/subscribe", json={"email": "y@example.org"}).status_code == 429)
+os.environ["KRYEX_EDGE_KEY"] = "edge-secret"
+check("subscribe: website-forwarded visitor IP (right key) has its own allowance",
+      c.post("/v1/status/subscribe", json={"email": "z@example.org"},
+             headers={"X-Kryex-Edge-Key": "edge-secret", "X-Kryex-Client-IP": "198.51.100.9"}).status_code == 200)
+check("subscribe: forwarded IP with a wrong key is ignored (connection IP still limited)",
+      c.post("/v1/status/subscribe", json={"email": "w@example.org"},
+             headers={"X-Kryex-Edge-Key": "guess", "X-Kryex-Client-IP": "198.51.100.10"}).status_code == 429)
 
 # 4. staff: auth, create incident (+notify), update to resolved (+notify), pin, delete
 check("staff: no token -> 401", c.get("/platform/status").status_code == 401)
@@ -199,7 +206,7 @@ mt = c.post("/platform/status/incidents", headers=STAFF, json={
 sp._bust()
 check("maintenance: listed as upcoming", c.get("/v1/status").json()["maintenance"][0]["id"] == mt["id"])
 ov = c.get("/platform/status", headers=STAFF).json()
-check("staff overview: counts", ov["subscribers"] == {"confirmed": 1, "pending": 2} and len(ov["incidents"]) == 2, ov["subscribers"])
+check("staff overview: counts", ov["subscribers"] == {"confirmed": 1, "pending": 3} and len(ov["incidents"]) == 2, ov["subscribers"])
 check("delete: removes", c.delete(f"/platform/status/incidents/{mt['id']}", headers=STAFF).status_code == 200
       and c.get(f"/v1/status/incidents/{mt['id']}").status_code == 404)
 
