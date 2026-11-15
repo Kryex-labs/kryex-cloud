@@ -425,6 +425,34 @@ def _request_net(request) -> str:
         return ""
 
 
+def _install_key(cat: dict) -> str:
+    """The callback path an install page returns to: the install page's site (github.com -> 'github'), '' if none."""
+    from urllib.parse import urlparse
+    host = (urlparse(cat.get("install_url") or "").hostname or "").lower()
+    key = host[4:] if host.startswith("www.") else host
+    key = key.rsplit(".", 1)[0] if "." in key else ""
+    return key if key and oauth_broker.is_callback_key(key) else ""
+
+
+def _client_of(user: dict) -> str:
+    """'web' for a Kryex web cloud machine's licence (app/web_client.py), else 'desktop'."""
+    return "web" if user.get("client") == "web" else "desktop"
+
+
+def _start_net(request, user: dict) -> str:
+    """The network a sign-in was started from, for the "started on a different network" check. A web machine's
+    requests come from the web NAT, but the person started the sign-in in their BROWSER: use the browser's network
+    (the signed presence the licence carries, web_client.py), so their own browser isn't asked "is this you?"."""
+    if _client_of(user) == "web":
+        try:
+            from .free_access import network_prefix
+            ip = user.get("web_ip") or ""
+            return network_prefix(ip) if ip else ""
+        except Exception:
+            return ""
+    return _request_net(request)
+
+
 def _mask_email(email: str) -> str:
     local, _, dom = (email or "").partition("@")
     return (local[:1] + "***@" + dom) if dom else "another account"
@@ -465,15 +493,16 @@ def callback_confirm_page(provider: str, code: str, state: str, request) -> str 
             .replace("__STATE__", esc(state, quote=True)))
 
 
-def _install_link(con, cat: dict, uid: str, org: str, ref: str = "platform", net: str = "") -> str:
+def _install_link(con, cat: dict, uid: str, org: str, ref: str = "platform", net: str = "",
+                  client: str = "desktop") -> str:
     """The provider's install page, carrying a single-use state so the
     redirect back after installing lands on THIS user's connection. `cat`
     is the org's effective entry (a company app has its own install page)."""
     state = _STATE_PREFIX + secrets.token_urlsafe(32)
     con.run("""insert into kryex.connector_oauth_states (state, user_id, org_id, connector_id, code_verifier, purpose, auth_ref,
-                                                         creator_net)
-               values (:s, cast(:u as uuid), cast(:o as uuid), cast(:c as uuid), '', 'install', :r, :n)""",
-            s=state, u=uid, o=org, c=cat["id"], r=ref, n=net)
+                                                         creator_net, client)
+               values (:s, cast(:u as uuid), cast(:o as uuid), cast(:c as uuid), '', 'install', :r, :n, :cl)""",
+            s=state, u=uid, o=org, c=cat["id"], r=ref, n=net, cl=client)
     sep = "&" if "?" in cat["install_url"] else "?"
     return f"{cat['install_url']}{sep}state={state}"
 
@@ -736,7 +765,8 @@ def install_my_connector(slug: str, request: Request, user: dict = Depends(licen
         acc = _access(con, org, uid, cat["id"])
         if not acc["enabled"]:
             raise HTTPException(403, {"code": "connector_disabled", "message": _off_message(cat, acc)})
-        url = _install_link(con, cat, uid, org, "org" if org_app else "platform", net=_request_net(request))
+        url = _install_link(con, cat, uid, org, "org" if org_app else "platform", net=_start_net(request, user),
+                            client=_client_of(user))
     return {"ok": True, "install_url": url}
 
 
@@ -759,9 +789,10 @@ def connect_my_connector(slug: str, request: Request, user: dict = Depends(licen
         verifier, challenge = oauth_broker._new_pkce_pair()
         state = _STATE_PREFIX + secrets.token_urlsafe(32)
         con.run("""insert into kryex.connector_oauth_states (state, user_id, org_id, connector_id, code_verifier, auth_ref,
-                                                             creator_net)
-                   values (:s, cast(:u as uuid), cast(:o as uuid), cast(:c as uuid), :v, :r, :n)""",
-                s=state, u=uid, o=org, c=cat["id"], v=verifier, r=auth["ref"], n=_request_net(request))
+                                                             creator_net, client)
+                   values (:s, cast(:u as uuid), cast(:o as uuid), cast(:c as uuid), :v, :r, :n, :cl)""",
+                s=state, u=uid, o=org, c=cat["id"], v=verifier, r=auth["ref"], n=_start_net(request, user),
+                cl=_client_of(user))
         policy.audit_event(con, "user", user.get("email") or uid, "connector.connect_started",
                            {"connector": slug, "user_id": uid, "app": auth["ref"]}, org_id=org)
     extra = _AUTHORIZE_EXTRA.get(cat["provider"]) if cat["auth_kind"] == "provider" else None
@@ -1014,16 +1045,16 @@ def handle_callback_error(provider: str, state: str, error: str, description: st
     with db() as con:
         row = con.run("""delete from kryex.connector_oauth_states
                           where state = :s and created_at > now() - make_interval(mins => :m)
-                      returning user_id, connector_id""", s=state, m=_STATE_TTL_MIN)
+                      returning user_id, connector_id, client""", s=state, m=_STATE_TTL_MIN)
         if not row:
-            return ("Connection declined", why, False, 200, None)
-        uid, cid = str(row[0][0]), str(row[0][1])
+            return ("Connection declined", why, False, 200, None, "")
+        uid, cid, client = str(row[0][0]), str(row[0][1]), row[0][2] or "desktop"
         crow = con.run("select name, user_help from kryex.connector_catalog where id = cast(:c as uuid)", c=cid)
         name, help_text = (crow[0][0], crow[0][1] or "") if crow else ("The service", "")
         _record_signin_failure(con, uid, cid, f"{name}: {why}")
     msg = f"{name} didn't complete the sign-in: {why}." + (f" {help_text}" if help_text else "") + \
           " Go back to Kryex Code to try again."
-    return ("Sign-in didn't finish", msg, False, 200, None)
+    return ("Sign-in didn't finish", msg, False, 200, None, client)
 def handle_callback(provider: str, code: str, state: str) -> tuple:
     """(title, message, ok, http_status, cta) -- cta is None or
     {"label", "url", "auto"}. Called by oauth_broker's shared callback for
@@ -1033,33 +1064,51 @@ def handle_callback(provider: str, code: str, state: str) -> tuple:
         row = con.run(
             """delete from kryex.connector_oauth_states
                 where state = :s and created_at > now() - make_interval(mins => :m)
-            returning user_id, org_id, connector_id, code_verifier, purpose, auth_ref""",
+            returning user_id, org_id, connector_id, code_verifier, purpose, auth_ref, client""",
             s=state, m=_STATE_TTL_MIN)
         if not row:
-            return ("Link expired", "This sign-in link expired or was already used. Go back to Kryex Code and click Connect again.", False, 400, None)
+            return ("Link expired", "This sign-in link expired or was already used. Go back to Kryex Code and click Connect again.", False, 400, None, "")
         uid, org, cid, verifier, purpose = str(row[0][0]), str(row[0][1]), str(row[0][2]), row[0][3], row[0][4]
         ref = row[0][5] or "platform"
+        client = row[0][6] or "desktop"
         crow = con.run(f"select {_CATALOG_COLS} from kryex.connector_catalog where id = cast(:c as uuid)", c=cid)
         if not crow:
-            return ("Connector removed", "This connector is no longer available.", False, 404, None)
+            return ("Connector removed", "This connector is no longer available.", False, 404, None, client)
         cat = _catalog_dict(crow[0])
-        if _callback_key(cat) != provider:
-            return ("Wrong provider", "This sign-in came back from a different provider than expected.", False, 400, None)
+        # The provider's install page comes back to the address set on the provider's app (the GitHub App's Setup
+        # URL: /connectors/github/callback), which isn't the sign-in's own callback key for a connector that signs in
+        # through its MCP server ('mcp'). The single-use state already ties it to this person and this connector.
+        ok_keys = {_callback_key(cat)} | ({_install_key(cat)} if purpose == "install" else set())
+        if provider not in ok_keys:
+            return ("Wrong provider", "This sign-in came back from a different provider than expected.", False, 400, None, client)
         auth = _auth(con, cat, org, ref=ref)
         if not auth["ok"]:
             _record_signin_failure(con, uid, cid, f"{cat['name']}'s sign-in isn't set up: {auth['error']}")
-            return ("Setup error", f"{cat['name']}'s sign-in isn't set up: {auth['error']}", False, 500, None)
+            return ("Setup error", f"{cat['name']}'s sign-in isn't set up: {auth['error']}", False, 500, None, client)
         cat = _effective(cat, auth["org_app"])
         # The provider's install page (purpose 'install') doesn't use our PKCE challenge.
         token = oauth_broker.exchange_code_cfg(auth["cfg"], auth["client_id"], auth["client_secret"], code,
                                                None if purpose == "install" else verifier)
+        if not token["ok"] and purpose == "install":
+            # Installing needs no new sign-in: the person is signed in already. If the install page's code can't be
+            # exchanged, check the install with the token we hold instead of reporting a failure that didn't happen.
+            tok = _token_row(con, uid, cid)
+            fresh = _fresh_access_token(con, cat, tok) if tok and tok["status"] == "active" else {"ok": False}
+            if fresh["ok"] and _check_install(con, cat, tok, fresh["access_token"]) == "installed":
+                con.run("delete from kryex.connector_signin_failures where user_id = cast(:u as uuid) and connector_id = cast(:c as uuid)",
+                        u=uid, c=cid)
+                email = (con.run("select email from kryex.profiles where user_id = cast(:u as uuid)", u=uid) or [[uid]])[0][0]
+                policy.audit_event(con, "user", email, "connector.installed",
+                                   {"connector": cat["slug"], "user_id": uid, "client": client}, org_id=org)
+                return ("All set", f"{cat['name']} is installed and connected. You can close this tab and return to Kryex Code.",
+                        True, 200, None, client)
         if not token["ok"]:
             if cat["auth_kind"] == "mcp" and ref == "platform" and not cat.get("oauth_client_id") \
                     and token.get("error_code") == "invalid_client":
                 # The server forgot Kryex's registration: register again next time.
                 mcp_oauth.forget_client(con, auth["cfg"].get("issuer") or "")
             _record_signin_failure(con, uid, cid, f"{cat['name']} didn't finish the sign-in: {token['error']}")
-            return ("Couldn't finish connecting", token["error"], False, 502, None)
+            return ("Couldn't finish connecting", token["error"], False, 502, None, client)
         label = _account_label(cat["provider"], token["access_token"]) if cat["auth_kind"] == "provider" else ""
         # Best effort: refresh the catalog's tool list with this real sign-in
         # so the detail page and agent describe what the server exposes now.
@@ -1082,14 +1131,14 @@ def handle_callback(provider: str, code: str, state: str) -> tuple:
         if install_state == "not_installed":
             # Signed in, but the app can't reach any repositories yet --
             # carry the user straight on to the install page.
-            link = _install_link(con, cat, uid, org, ref)
+            link = _install_link(con, cat, uid, org, ref, client=client)
             return ("One more step",
                     f"You're signed in to {cat['name']}{' as ' + label if label else ''}. Now install Kryex Code on your "
                     f"{cat['name']} account and choose which repositories it can work with.",
-                    True, 200, {"label": f"Install on {cat['name']}", "url": link, "auto": True})
+                    True, 200, {"label": f"Install on {cat['name']}", "url": link, "auto": True}, client)
     who = f" as {label}" if label else ""
     done = "installed and connected" if install_state == "installed" else "connected"
-    return ("All set", f"{cat['name']} is {done}{who}. You can close this tab and return to Kryex Code.", True, 200, None)
+    return ("All set", f"{cat['name']} is {done}{who}. You can close this tab and return to Kryex Code.", True, 200, None, client)
 
 
 # ── org admins: /admin/connectors ─────────────────────────────────────────

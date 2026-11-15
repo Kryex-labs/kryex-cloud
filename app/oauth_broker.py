@@ -654,7 +654,25 @@ def ensure_fresh_token(con, org_id: str, connection_id: str) -> dict:
 # ── Public callback (hit by the PROVIDER's redirect, never by Kryex's own
 # admin console directly -- no admin_auth here, the single-use `state` IS
 # the authentication) ───────────────────────────────────────────────────
-def _result_page(title: str, message: str, ok: bool, desktop: bool = False, cta: dict | None = None) -> str:
+# Kryex on the web: a fixed address (never one taken from the request), so the return link can't be pointed elsewhere.
+WEB_APP_URL = os.environ.get("KRYEX_WEB_APP_URL", "https://app.kryexlabs.com").rstrip("/")
+
+
+def _unpack(res) -> tuple:
+    """connectors.handle_callback* -> (title, message, ok, status, cta, client); client '' = unknown."""
+    res = tuple(res)
+    return res[:5] + ((res[5] if len(res) > 5 else "") or "",)
+
+
+def _result_page(title: str, message: str, ok: bool, desktop: bool = False, cta: dict | None = None,
+                 client: str = "") -> str:
+    # A sign-in started on Kryex web came from a browser tab that is still open and updates by itself: send the person
+    # back there (close this tab when the browser allows it), never to the desktop app through kryex://.
+    web = client == "web"
+    if web:
+        desktop = False
+        message = message.replace("return to Kryex Code", "go back to your Kryex tab").replace(
+            "Go back to Kryex Code", "Go back to your Kryex tab")
     color = "#34C57F" if ok else "#ff7b72"
     # On success, auto-close the popup -- the admin console's own polling
     # already detects "active" and moves on, so this tab has nothing left
@@ -678,6 +696,11 @@ def _result_page(title: str, message: str, ok: bool, desktop: bool = False, cta:
     back_link = (
         '<a class="back" href="kryex://connectors">Return to Kryex Code</a>' if desktop else ""
     )
+    if web:
+        back_link = (f'<a class="back" href="{_html.escape(WEB_APP_URL, quote=True)}/code">Back to Kryex</a>'
+                     '<p class="hint">Your Kryex tab has already updated. This tab closes itself when your browser allows it.</p>')
+        close_script = ('<script>setTimeout(function(){ try { window.close(); } catch (e) {} }, 1500);</script>'
+                        if ok else "")
     # A next step (e.g. "Install on GitHub") replaces the return link and,
     # when auto, continues by itself after a moment.
     if cta and cta.get("url"):
@@ -714,8 +737,9 @@ async def oauth_connection_callback_confirm(provider: str, request: Request):
     if not is_callback_key(provider) or not state.startswith("pc_") or not code:
         return HTMLResponse(_result_page("Missing information", "This confirmation isn't valid.", False), status_code=400)
     from . import connectors as _connectors
-    title, message, ok, status_code, cta = await run_in_threadpool(_connectors.handle_callback, provider, code, state)
-    return HTMLResponse(_result_page(title, message, ok, desktop=True, cta=cta), status_code=status_code)
+    title, message, ok, status_code, cta, client = _unpack(
+        await run_in_threadpool(_connectors.handle_callback, provider, code, state))
+    return HTMLResponse(_result_page(title, message, ok, desktop=True, cta=cta, client=client), status_code=status_code)
 
 
 @router.get("/connectors/{provider}/callback", response_class=HTMLResponse)
@@ -729,8 +753,9 @@ def oauth_connection_callback(provider: str, request: Request, code: str = Query
             # A personal sign-in: remember why, so Kryex Code shows it (and
             # the connector's own help) instead of waiting for nothing.
             from . import connectors as _connectors
-            title, message, ok, status_code, cta = _connectors.handle_callback_error(provider, state, error, error_description)
-            return HTMLResponse(_result_page(title, message, ok, desktop=True, cta=cta), status_code=status_code)
+            title, message, ok, status_code, cta, client = _unpack(
+                _connectors.handle_callback_error(provider, state, error, error_description))
+            return HTMLResponse(_result_page(title, message, ok, desktop=True, cta=cta, client=client), status_code=status_code)
         return HTMLResponse(_result_page("Connection declined", error_description or error, False))
     if not state and (installation_id or setup_action):
         # The app was installed (or its repositories changed) straight from
@@ -752,8 +777,8 @@ def oauth_connection_callback(provider: str, request: Request, code: str = Query
         page = _connectors.callback_confirm_page(provider, code, state, request)
         if page:
             return HTMLResponse(page)
-        title, message, ok, status_code, cta = _connectors.handle_callback(provider, code, state)
-        return HTMLResponse(_result_page(title, message, ok, desktop=True, cta=cta), status_code=status_code)
+        title, message, ok, status_code, cta, client = _unpack(_connectors.handle_callback(provider, code, state))
+        return HTMLResponse(_result_page(title, message, ok, desktop=True, cta=cta, client=client), status_code=status_code)
 
     with db() as con:
         consumed = consume_state(con, state)
