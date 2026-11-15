@@ -152,6 +152,9 @@ def _open_model_secrets(con, model_key: str, api_key, extra_headers):
     """Model keys and header values are stored encrypted under the owning org's
     data key (crypto_vault.seal_value); plaintext rows pass through unchanged."""
     hdrs = extra_headers if isinstance(extra_headers, dict) else (json.loads(extra_headers) if extra_headers else {})
+    # Never send a header a cloud metadata service needs (or one the gateway owns), even if one was saved earlier.
+    from . import model_config as _mc
+    hdrs = {k: v for k, v in (hdrs or {}).items() if not _mc.forbidden_header(k)}
     if not (_crypto_vault.is_sealed(api_key) or any(_crypto_vault.is_sealed(v) for v in hdrs.values())):
         return api_key, hdrs
     row = con.run("select org_id::text from kryex.gateway_models where key = :k", k=model_key)
@@ -1275,11 +1278,11 @@ def _proxy_openai(body, base_url, upstream_model, api_key, user_id, model_key, t
     headers.update(extra_headers or {})      # custom headers (APIM, corporate gateways)
     try:
         r = requests.post(url, headers=headers,
-                          json=up_body, stream=stream, timeout=_UPSTREAM_TIMEOUT)
+                          json=up_body, stream=stream, timeout=_UPSTREAM_TIMEOUT, allow_redirects=False)
         if _effort_refused(effort, r):
             _note_effort_refused(effort, r)
             r = requests.post(url, headers=headers,
-                              json=plain_body, stream=stream, timeout=_UPSTREAM_TIMEOUT)
+                              json=plain_body, stream=stream, timeout=_UPSTREAM_TIMEOUT, allow_redirects=False)
     except requests.RequestException as e:
         _upstream_failed(user_id, model_key, t0, breakdown, 0, f"unreachable: {e.__class__.__name__}: {e}")
         raise HTTPException(502, f"Upstream unreachable: {e.__class__.__name__}")
@@ -1645,7 +1648,7 @@ def _post_with_backoff(url, headers, payload, stream):
     """POST to the upstream, retrying 429/529 up to twice with the server's retry-after (capped at 8s). Everything
     else is returned as-is; a request that never got an answer raises like a plain requests.post."""
     for attempt in range(_MAX_UPSTREAM_RETRIES + 1):
-        r = requests.post(url, headers=headers, json=payload, stream=stream, timeout=_UPSTREAM_TIMEOUT)
+        r = requests.post(url, headers=headers, json=payload, stream=stream, timeout=_UPSTREAM_TIMEOUT, allow_redirects=False)
         if r.status_code not in _RETRYABLE_STATUS or attempt == _MAX_UPSTREAM_RETRIES:
             return r
         try:
@@ -2073,17 +2076,19 @@ def _proxy_gemini(body, base_url, upstream_model, api_key, user_id, model_key, t
         if _tc.get("includeThoughts"):
             up = dict(up, generationConfig=dict(_gc, thinkingConfig=_tc))
     if stream:
-        url = f"{base}/v1beta/models/{upstream_model}:streamGenerateContent?alt=sse&key={api_key}"
+        url = f"{base}/v1beta/models/{upstream_model}:streamGenerateContent?alt=sse"
     else:
-        url = f"{base}/v1beta/models/{upstream_model}:generateContent?key={api_key}"
+        url = f"{base}/v1beta/models/{upstream_model}:generateContent"
+    # The key goes in a header, not the URL: a URL ends up in error messages, incident records and staff email.
+    extra_headers = {**(extra_headers or {}), "x-goog-api-key": api_key}
 
     try:
         r = requests.post(url, headers={"Content-Type": "application/json", **(extra_headers or {})}, json=up,
-                          stream=stream, timeout=_UPSTREAM_TIMEOUT)
+                          stream=stream, timeout=_UPSTREAM_TIMEOUT, allow_redirects=False)
         if _effort_refused(effort, r):
             _note_effort_refused(effort, r)
             r = requests.post(url, headers={"Content-Type": "application/json", **(extra_headers or {})},
-                              json=plain_up, stream=stream, timeout=_UPSTREAM_TIMEOUT)
+                              json=plain_up, stream=stream, timeout=_UPSTREAM_TIMEOUT, allow_redirects=False)
     except requests.RequestException as e:
         _upstream_failed(user_id, model_key, t0, breakdown, 0, f"unreachable: {e.__class__.__name__}: {e}")
         raise HTTPException(502, f"Upstream unreachable: {e.__class__.__name__}")

@@ -73,6 +73,15 @@ INPUT_CAPS = ("", "text", "image", "image+pdf")     # '' = unknown, clients keep
 # Headers the gateway sets itself or that would break the request if overridden
 _FORBIDDEN_HEADERS = {"host", "content-length", "transfer-encoding", "connection", "upgrade",
                       "te", "trailer", "proxy-authorization", "proxy-connection", "keep-alive"}
+# Cloud metadata services answer only requests carrying these (Google: Metadata-Flavor, Azure: Metadata, AWS IMDSv2
+# token): a model endpoint must never be able to send them, so a redirect or DNS trick can't read the server's identity.
+_METADATA_HEADERS = {"metadata-flavor", "metadata", "x-google-metadata-request", "x-aws-ec2-metadata-token",
+                     "x-aws-ec2-metadata-token-ttl-seconds"}
+
+
+def forbidden_header(name: str) -> bool:
+    n = str(name or "").strip().lower()
+    return n in _FORBIDDEN_HEADERS or n in _METADATA_HEADERS or n.startswith("x-google-")
 _HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,100}$")
 
 # Tests set this to reach a fake upstream on 127.0.0.1. Never set in production.
@@ -171,8 +180,8 @@ def clean_headers(headers) -> tuple[dict, str]:
             continue
         if not _HEADER_NAME_RE.match(name):
             return {}, f"'{name}' is not a valid header name."
-        if name.lower() in _FORBIDDEN_HEADERS:
-            return {}, f"The '{name}' header is set by the gateway and can't be overridden."
+        if forbidden_header(name):
+            return {}, f"The '{name}' header is set by the gateway or not allowed, and can't be used."
         val = "" if v is None else str(v)
         if len(val) > 2000 or "\r" in val or "\n" in val:
             return {}, f"The value of '{name}' is not valid."
