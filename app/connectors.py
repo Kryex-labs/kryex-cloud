@@ -63,6 +63,18 @@ _AUTH_REJECTED = re.compile(r"HTTP 401|\bunauthori[sz]ed\b|invalid[_ ]token|bad 
 _AUTHORIZE_EXTRA = {"github": {"prompt": "select_account"}}
 
 
+def _authorize_extra(cat: dict, cfg: dict) -> dict | None:
+    """Extra sign-in parameters: by provider for built-in providers, and by the sign-in page's site for the others --
+    GitHub's connector signs in through its MCP server, but its sign-in page is still github.com, and without
+    prompt=select_account GitHub silently reuses whichever account the browser is signed in to (so "use a different
+    GitHub account" couldn't)."""
+    if cat["auth_kind"] == "provider":
+        return _AUTHORIZE_EXTRA.get(cat["provider"])
+    from urllib.parse import urlparse
+    host = (urlparse((cfg or {}).get("authorize_url") or "").hostname or "").lower()
+    return _AUTHORIZE_EXTRA.get("github") if host == "github.com" else None
+
+
 def _revoke_at_provider(provider: str, client_id: str, client_secret: str, access_token: str) -> bool:
     """Best effort: withdraw the user's authorization at the provider on
     Disconnect, so the next Connect shows the provider's approval screen
@@ -795,7 +807,7 @@ def connect_my_connector(slug: str, request: Request, user: dict = Depends(licen
                 cl=_client_of(user))
         policy.audit_event(con, "user", user.get("email") or uid, "connector.connect_started",
                            {"connector": slug, "user_id": uid, "app": auth["ref"]}, org_id=org)
-    extra = _AUTHORIZE_EXTRA.get(cat["provider"]) if cat["auth_kind"] == "provider" else None
+    extra = _authorize_extra(cat, auth["cfg"])
     url = oauth_broker.authorize_url_cfg(auth["cfg"], auth["client_id"], state, challenge, auth["scopes"], extra=extra)
     return {"ok": True, "authorize_url": url}
 
