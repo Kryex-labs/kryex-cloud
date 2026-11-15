@@ -119,7 +119,9 @@ _COLS = "id::text, name, url, auth_kind, header_name, status, tools, tools_fetch
 def _view(r) -> dict:
     tools = r[6] if isinstance(r[6], list) else json.loads(r[6] or "[]")
     return {"id": r[0], "name": r[1], "url": r[2], "has_credential": r[3] == "header", "header_name": r[4],
-            "status": r[5], "tools": [{"name": t.get("name"), "description": t.get("description", "")} for t in tools],
+            # "schema": what the agent needs to call the tool (same field name as personal connectors' tools)
+            "status": r[5], "tools": [{"name": t.get("name"), "description": t.get("description", ""),
+                                       "schema": t.get("inputSchema") or {"type": "object"}} for t in tools],
             "tool_count": len(tools), "tools_fetched_at": r[7].isoformat() if r[7] else None,
             "last_error": r[8], "created_at": r[9].isoformat() if r[9] else None}
 
