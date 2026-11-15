@@ -33,6 +33,8 @@ Why these exist:
     poll -> complete handoff for email+password/OTP, not just OAuth.
 """
 import base64
+import hashlib
+import hmac
 import html
 import json
 import logging
@@ -455,9 +457,14 @@ def _password_field_html(field_id: str, label: str, placeholder: str = "") -> st
 
 
 @router.get("/auth/login", response_class=HTMLResponse)
-def auth_login(state: str = Query(default=""), mode: str = Query(default=""), reset: str = Query(default="")):
+def auth_login(state: str = Query(default=""), mode: str = Query(default=""), reset: str = Query(default=""),
+               request: Request = None):
     with db() as con:
         exists = con.run("select 1 from kryex.pending_auth_sessions where state = :s", s=state) if state else []
+        needs_confirm = bool(exists) and request is not None and not _network_ok(con, state, _request_ip(request))
+    if needs_confirm:
+        q = urlencode({"state": state, **({"mode": mode} if mode else {})})
+        return _confirm_page(state, f"{KRYEX_CLOUD_URL}/auth/login?{q}")
     if (not state or not exists) and reset == "1":
         # A password-reset link opened after the sign-in it came from expired: the reset still works, there is just
         # no app or page waiting to be signed in, so the person signs in again with the new password.
@@ -1269,7 +1276,7 @@ def _mint_from_google_id_token(id_token: str) -> dict | None:
 
 @router.get("/auth/oauth/direct/{provider}/callback")
 def direct_oauth_callback(provider: str, code: str = Query(default=""), state: str = Query(default=""),
-                          error: str = Query(default="")):
+                          error: str = Query(default=""), request: Request = None):
     """Google/Microsoft/GitHub land the browser here with a real
     authorization `code` (server-side code flow, not the implicit/fragment
     flow the Supabase-relay path uses) — this exchanges it for the
@@ -1329,8 +1336,9 @@ def direct_oauth_callback(provider: str, code: str = Query(default=""), state: s
                                 "Kryex couldn't finish signing you in. Try again in a minute.",
                                 f"id_token_grant={sr.status_code}")
 
-    if not _store_completed_session(state, sd["access_token"], sd.get("refresh_token", ""), sd.get("expires_in")):
-        return RedirectResponse(error_url(state, "This sign-in expired. Start again."))
+    if not _store_completed_session(state, sd["access_token"], sd.get("refresh_token", ""), sd.get("expires_in"),
+                                    ip=_request_ip(request)):
+        return RedirectResponse(error_url(state, "This sign-in expired or wasn't confirmed. Start again from Kryex."))
     from . import console_auth
     back = console_auth.console_redirect_for(state)   # "Continue with Google" on the admin console
     return RedirectResponse(back or verified_url(state))
@@ -1400,7 +1408,7 @@ def oauth_init(body: OAuthInitBody, request: Request = None):
 
 
 @router.post("/auth/session/init")
-def session_init(request: Request = None, client: str = Query(default="")):
+def session_init(request: Request = None, client: str = Query(default=""), bind: str = Query(default="")):
     """Mints a fresh pending-session `state` with no provider attached yet —
     the desktop calls this ONCE before opening /auth/login, then polls
     /auth/oauth/poll (already fully provider-agnostic: it just waits for
@@ -1409,9 +1417,84 @@ def session_init(request: Request = None, client: str = Query(default="")):
     _signin_pace(request)
     _gc_oauth_store()
     state = (WEB_STATE_PREFIX if client == "web" else "") + secrets.token_urlsafe(24)
+    # Tied to whoever started it (migration 076): their network, and -- for apps that ask (bind=1) -- a secret only
+    # they get back, needed to collect the session.
+    poll_key = secrets.token_urlsafe(32) if bind == "1" else ""
     with db() as con:
-        con.run("insert into kryex.pending_auth_sessions(state) values (:s)", s=state)
-    return {"ok": True, "state": state}
+        con.run("""insert into kryex.pending_auth_sessions(state, creator_net, poll_key_hash)
+                   values (:s, :n, :h)""", s=state, n=_net(_request_ip(request)),
+                h=hashlib.sha256(poll_key.encode()).hexdigest() if poll_key else "")
+    return {"ok": True, "state": state, **({"poll_key": poll_key} if poll_key else {})}
+
+
+# ── a sign-in is tied to whoever started it ─────────────────────────────────────────────────────────────────────────
+def _request_ip(request) -> str:
+    if request is None:
+        return ""
+    from .client_ip import client_ip as _real_ip
+    ip = _real_ip(request) or ""
+    return "" if ip in ("direct", "unknown") else ip
+
+
+def _net(ip: str) -> str:
+    from .free_access import network_prefix
+    return network_prefix(ip) if ip else ""
+
+
+def _is_console_state(con, state: str) -> bool:
+    return bool(con.run("select 1 from kryex.admin_login_tickets where ticket = :t and kind = 'console_oauth'", t=state))
+
+
+def _network_ok(con, state: str, ip: str) -> bool:
+    """A browser on `ip` may finish this sign-in: it started on that network, or someone on that network confirmed it.
+    States from before migration 076, and the console's own, carry no network: not judged here."""
+    r = con.run("select creator_net, confirmed_net from kryex.pending_auth_sessions where state = :s", s=state)
+    if not r or not r[0][0]:
+        return True
+    net = _net(ip)
+    return bool(net) and net in (r[0][0], r[0][1])
+
+
+@router.post("/auth/session/confirm")
+def session_confirm(body: dict, request: Request = None):
+    """The person in this browser says "yes, I started this sign-in" (shown when the browser is on another network
+    than the app that started it). Records this browser's network for that sign-in."""
+    _signin_pace(request)
+    state = str((body or {}).get("state") or "")[:80]
+    net = _net(_request_ip(request))
+    with db() as con:
+        if not state or not net or _is_console_state(con, state):
+            raise HTTPException(400, "This sign-in can't be confirmed.")
+        r = con.run("""update kryex.pending_auth_sessions set confirmed_net = :n
+                        where state = :s and tokens is null returning state""", n=net, s=state)
+    if not r:
+        raise HTTPException(404, "This sign-in expired. Start again from Kryex.")
+    return {"ok": True}
+
+
+def _confirm_page(state: str, then_url: str) -> HTMLResponse:
+    js_confirm_url = json.dumps(KRYEX_CLOUD_URL + "/auth/session/confirm")
+    js_state = json.dumps(state)
+    js_then = json.dumps(then_url)
+    body = (
+        "<h1>Is this you?</h1>"
+        "<p>This sign-in to Kryex was started on another network than this browser.</p>"
+        "<p><strong>Only continue if you just clicked Sign in in Kryex Code on this computer.</strong> "
+        "If someone sent you this link, close this page: they could get access to your account.</p>"
+        '<button type="button" class="primary" id="kx-confirm" style="margin-top:16px">Yes, I started this sign-in</button>'
+        '<div class="msg" id="kx-msg"></div>'
+        "<script>"
+        "document.getElementById('kx-confirm').addEventListener('click', async function() {"
+        "  var btn = this; btn.disabled = true;"
+        "  var r = await fetch(" + js_confirm_url + ", {method: 'POST', headers: {'Content-Type': 'application/json'},"
+        "    body: JSON.stringify({state: " + js_state + "})});"
+        "  if (r.ok) { window.location = " + js_then + "; return; }"
+        "  var d = await r.json().catch(function() { return {}; });"
+        "  document.getElementById('kx-msg').textContent = d.detail || 'This sign-in expired. Start again from Kryex.';"
+        "  btn.disabled = false;"
+        "});"
+        "</script>")
+    return HTMLResponse(_page("Confirm sign-in", body))
 
 
 @router.get("/auth/oauth/callback", response_class=HTMLResponse)
@@ -1455,7 +1538,8 @@ def oauth_callback(state: str = Query(default="")):
     return HTMLResponse(_page("Signing in", body))
 
 
-def _store_completed_session(state: str, access_token: str, refresh_token: str, expires_in) -> bool:
+def _store_completed_session(state: str, access_token: str, refresh_token: str, expires_in,
+                             ip: "str | None" = None, from_browser: bool = False) -> bool:
     """Shared by /auth/oauth/complete (posted from the browser's own JS —
     email sign-in, the OTP flow, and the Supabase-relay GitHub path all go
     through here) and direct_oauth_callback below (Google/Microsoft, once
@@ -1464,8 +1548,14 @@ def _store_completed_session(state: str, access_token: str, refresh_token: str, 
     tokens = {"access_token": access_token, "refresh_token": refresh_token,
              "expires_in": int(expires_in or 3600)}
     with db() as con:
+        if from_browser and _is_console_state(con, state):
+            # The admin console's sign-ins are completed only by the server's own provider callbacks: a session posted
+            # from a browser must never be recorded as a "Google" / "SSO" console sign-in (it skipped two-step).
+            return False
+        if ip is not None and not _network_ok(con, state, ip):
+            return False
         row = con.run("update kryex.pending_auth_sessions set tokens = :t "
-                      "where state = :s returning state", t=json.dumps(tokens), s=state)
+                      "where state = :s and tokens is null returning state", t=json.dumps(tokens), s=state)
     return bool(row)
 
 
@@ -1474,8 +1564,12 @@ async def oauth_complete(request: Request):
     _gc_oauth_store()
     body = await request.json()
     state = body.get("state", "")
+    ip = _request_ip(request)
+    with db() as con:
+        if not _network_ok(con, state, ip):
+            return {"ok": False, "error": "Confirm this sign-in first: open the sign-in page from Kryex again."}
     ok = _store_completed_session(state, body.get("access_token", ""),
-                                  body.get("refresh_token", ""), body.get("expires_in"))
+                                  body.get("refresh_token", ""), body.get("expires_in"), ip=ip, from_browser=True)
     if not ok:
         return {"ok": False, "error": "Sign-in session expired — try again"}
     return {"ok": True}
@@ -1521,7 +1615,9 @@ def password_forgot(body: ForgotBody, request: Request = None):
     email = (body.email or "").strip().lower()
     if not _EMAIL_RE.match(email) or len(email) > 254:
         raise HTTPException(422, "Enter a valid email address")
-    state = body.state if str(body.state or "")[:80] == body.state else ""
+    # The reset link is never attached to a waiting sign-in any more: anyone can start one, so a genuine reset email
+    # could otherwise hand the victim's new session to whoever started it (2026-11-15 audit). Reset, then sign in.
+    state = ""
     from . import free_guard as _fg
     with db() as con:
         n = _fg._bump(con, [(f"pwreset:{email}", "date_trunc('hour', now())")]).get(f"pwreset:{email}", 0)
@@ -1587,18 +1683,24 @@ def password_set(body: SetNewPasswordBody, request: Request = None):
         pass
     log.info("password reset completed")
     signed_in = bool(body.state) and _store_completed_session(body.state, sess["access_token"],
-                                                             sess.get("refresh_token", ""), sess.get("expires_in"))
+                                                             sess.get("refresh_token", ""), sess.get("expires_in"),
+                                                             ip=_request_ip(request), from_browser=True)
     return {"ok": True, "signed_in": bool(signed_in)}
 
 
 @router.get("/auth/oauth/poll")
-def oauth_poll(state: str):
+def oauth_poll(state: str, poll_key: str = Query(default="")):
     """Single-use: the local extension backend calls this once to collect
-    the session, then it's gone — nothing sensitive lingers server-side."""
+    the session, then it's gone — nothing sensitive lingers server-side.
+    A sign-in started with a collect key (newer apps) is handed only to whoever has that key; the admin console's own
+    sign-ins are never handed out here (they go through /admin/session/exchange)."""
     with db() as con:
-        row = con.run("select tokens from kryex.pending_auth_sessions "
+        row = con.run("select tokens, poll_key_hash from kryex.pending_auth_sessions "
                       "where state = :s and tokens is not null", s=state)
-        if not row:
+        if not row or _is_console_state(con, state):
+            return {"ok": False, "error": "Not ready yet"}
+        want = row[0][1] or ""
+        if want and not hmac.compare_digest(want, hashlib.sha256((poll_key or "").encode()).hexdigest()):
             return {"ok": False, "error": "Not ready yet"}
         con.run("delete from kryex.pending_auth_sessions where state = :s", s=state)
     tokens = row[0][0]

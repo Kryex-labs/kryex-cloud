@@ -231,8 +231,13 @@ def _pkce_pair() -> "tuple[str, str]":
 
 
 @router.get("/auth/sso/start")
-def sso_start(state: str = Query(default=""), email: str = Query(default="")):
+def sso_start(state: str = Query(default=""), email: str = Query(default=""), request: Request = None):
     """Send the browser to the organization's identity provider."""
+    from .auth_pages import _network_ok, _request_ip, _confirm_page, KRYEX_CLOUD_URL as _CLOUD
+    if state and request is not None:
+        with db() as con:
+            if not _network_ok(con, state, _request_ip(request)):
+                return _confirm_page(state, f"{_CLOUD}/auth/sso/start?{urlencode({'state': state, 'email': email})}")
     email = (email or "").strip().lower()
     with db() as con:
         con.run("delete from kryex.sso_login_attempts where created_at < now() - make_interval(secs => :s)",
@@ -498,7 +503,7 @@ def _save_profile_fields(con, user_id: str, ident: dict) -> None:
 
 @router.get("/auth/sso/callback")
 def sso_callback(code: str = Query(default=""), state: str = Query(default=""),
-                 error: str = Query(default=""), error_description: str = Query(default="")):
+                 error: str = Query(default=""), error_description: str = Query(default=""), request: Request = None):
     if error:
         return _err(f"Your organization's sign-in was cancelled or refused: {error_description or error}")
     if not code or not state:
@@ -546,9 +551,10 @@ def sso_callback(code: str = Query(default=""), state: str = Query(default=""),
                             "groups_removed": len(changes["removed"]),
                             "groups_created": changes["created"][:20],
                             "groups_overage": ident["groups_overage"]}, org_id=org_id)
+    from .auth_pages import _request_ip
     if not _store_completed_session(desktop_state, sess["access_token"], sess.get("refresh_token", ""),
-                                    sess.get("expires_in")):
-        return _err("Sign-in session expired — try again.")
+                                    sess.get("expires_in"), ip=_request_ip(request)):
+        return _err("Sign-in session expired or wasn't confirmed — start again from Kryex.")
     from . import console_auth
     back = console_auth.console_redirect_for(desktop_state)   # started on the admin console's login page
     from .auth_pages import verified_url
