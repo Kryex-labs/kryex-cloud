@@ -891,7 +891,8 @@ async def google_mcp(product: str, request: Request):
     if not isinstance(args, dict):
         return JSONResponse(_rpc(id_, error={"code": -32602, "message": "arguments must be an object"}))
     try:
-        result = fn(token, args)
+        from starlette.concurrency import run_in_threadpool
+        result = await run_in_threadpool(fn, token, args)      # Google's API answers in seconds: never on the event loop
         text = json.dumps(result, ensure_ascii=False, default=str)
         return JSONResponse(_rpc(id_, {"content": [{"type": "text", "text": text}], "isError": False}))
     except GoogleAuthError as e:

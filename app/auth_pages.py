@@ -1565,10 +1565,14 @@ def _store_completed_session(state: str, access_token: str, refresh_token: str, 
 
 @router.post("/auth/oauth/complete")
 async def oauth_complete(request: Request):
-    _gc_oauth_store()
     body = await request.json()
+    from starlette.concurrency import run_in_threadpool
+    return await run_in_threadpool(_oauth_complete, body, _request_ip(request))   # database work off the event loop
+
+
+def _oauth_complete(body: dict, ip: str) -> dict:
+    _gc_oauth_store()
     state = body.get("state", "")
-    ip = _request_ip(request)
     with db() as con:
         if not _network_ok(con, state, ip):
             return {"ok": False, "error": "Confirm this sign-in first: open the sign-in page from Kryex again."}
