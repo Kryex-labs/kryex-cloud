@@ -116,6 +116,7 @@ r = c.get("/v1/status").json()
 st = {x["id"]: x for x in r["components"]}
 check("probe: accounts fails twice -> major outage", st["accounts"]["state"] == "major_outage", st["accounts"]["state"])
 check("probe: website operational, uptime 100", st["website"]["state"] == "operational" and st["website"]["uptime"] == 100.0, st["website"])
+check("probe: last check time is public (checked_at)", bool(st["website"]["checked_at"]))
 check("probe: today's bar for accounts is red", st["accounts"]["days"][-1]["level"] == "major_outage")
 check("overall: major outage headline", r["overall"]["label"] == "Major outage")
 with db() as con:

@@ -143,6 +143,7 @@ def build(con) -> dict:
                          "level": level, "incidents": [{"id": i["id"], "title": i["title"]} for i in incs][:4]})
             d += timedelta(days=1)
         out.append({"id": cid, "name": name, "description": desc, "state": state, "label": LABEL[state],
+                    "checked_at": _iso(checked),
                     "uptime": round(100.0 * (total_n - total_f) / total_n, 2) if total_n else None, "days": days})
 
     overall = _worst(*[c["state"] for c in out]) if out else "operational"
