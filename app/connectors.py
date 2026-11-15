@@ -1092,6 +1092,11 @@ def handle_callback(provider: str, code: str, state: str) -> tuple:
         if not token["ok"] and purpose == "install":
             # Installing needs no new sign-in: the person is signed in already. If the install page's code can't be
             # exchanged, check the install with the token we hold instead of reporting a failure that didn't happen.
+            # Nothing from this path is stored as a token; the failed exchange is logged for staff either way.
+            import logging as _logging
+            _logging.getLogger("kryex.connectors").warning(
+                "install callback: code exchange failed for %s (user %s, %s): %s", cat["slug"], uid, client,
+                str(token.get("error") or "")[:300])
             tok = _token_row(con, uid, cid)
             fresh = _fresh_access_token(con, cat, tok) if tok and tok["status"] == "active" else {"ok": False}
             if fresh["ok"] and _check_install(con, cat, tok, fresh["access_token"]) == "installed":
