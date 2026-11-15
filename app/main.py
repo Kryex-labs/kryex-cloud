@@ -807,7 +807,8 @@ def license_exchange(body: ExchangeBody | None = None,
         # licence at all (app/free_access.py).
         from . import free_access as _free_access, free_guard as _free_guard
         _free_guard.check_signin(con, ip)         # one network flooding sign-ins: 429 for a few minutes
-        _free_access.refuse_other_client(con, user, device_id, b.app_version, ip, org_id)
+        # A verified web machine is recorded as "web", never with its credential.
+        b.app_version = _free_access.refuse_other_client(con, user, device_id, b.app_version, ip, org_id)
         # Signed out of this device (Settings > Account): the ended session can't
         # quietly get a new license -- only signing in again (a new session) can.
         sid = str(user.get("session_id") or "")

@@ -24,6 +24,9 @@ gets 403 {"code": "free_models_off", "message": ...}.
 
 Stored on kryex.profiles.settings->'free_models': {"off", "reason", "note", "other", "by", "at", "manual"}.
 """
+import base64
+import hashlib
+import hmac
 import json
 import logging
 import os
@@ -127,10 +130,32 @@ def kryex_code_device(device_id: str) -> bool:
     return not device_id or bool(_KRYEX_CODE_DEVICE.match(device_id))
 
 
-def refuse_other_client(con, user: dict, device_id: str, app_version: str, ip: str, org_id: str) -> None:
-    """/license/exchange: 403 for a client that isn't Kryex Code, audited (once per person + reason every 10 minutes)."""
+def is_kryex_web(user: dict, device_id: str, app_version: str) -> bool:
+    """Kryex Code on the web (kryex-web, app.kryexlabs.com): each person's cloud machine runs the same Kryex Code
+    backend and identifies itself with app_version "web." + base64url(HMAC-SHA256(KRYEX_WEB_CLIENT_KEY,
+    "<user id>:<device id>"))[:43], minted by the kryex-web broker for that person and that machine's device id.
+    Recomputed here for the SIGNED-IN person, so it is worthless for any other account or device. Off (False)
+    when KRYEX_WEB_CLIENT_KEY isn't set on the server."""
+    key = os.environ.get("KRYEX_WEB_CLIENT_KEY", "")
+    v = (app_version or "").strip()
+    did = (device_id or "").strip()
+    if not key or not v.startswith("web.") or not _KRYEX_CODE_DEVICE.match(did):
+        return False
+    uid = str(user.get("user_id") or user.get("sub") or "")
+    if not uid:
+        return False
+    mac = hmac.new(key.encode(), f"{uid}:{did}".encode(), hashlib.sha256).digest()
+    want = "web." + base64.urlsafe_b64encode(mac).decode().rstrip("=")[:43]
+    return hmac.compare_digest(v, want)
+
+
+def refuse_other_client(con, user: dict, device_id: str, app_version: str, ip: str, org_id: str) -> str:
+    """/license/exchange: 403 for a client that isn't Kryex Code, audited (once per person + reason every 10 minutes).
+    Returns the app version to record for the device ("web" for a verified web machine, never its credential)."""
+    if is_kryex_web(user, device_id, app_version):
+        return "web"
     if not code_only_enabled() or is_kryex_code(device_id, app_version):
-        return
+        return app_version
     from . import policy as _policy
     email = str(user.get("email") or "")
     try:
