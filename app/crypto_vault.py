@@ -31,7 +31,7 @@ from __future__ import annotations
 
 import base64
 import json
-import os
+import os
 from . import deploy_env as _deploy_env
 import threading
 import time
@@ -220,6 +220,76 @@ def rotate_org_key(con, org_id: str) -> None:
            where org_id = :o""",
         w=new_wrapped, o=org_id,
     )
+
+
+# ── Per-person data key (migration 073) ───────────────────────────────────────
+# The individual edition (docs/EDITIONS.md): a person's own secrets are encrypted with a key of their own, not the
+# shared key of the free-users org. Same envelope as the org tier: the master key wraps it, with AAD "user:<id>", so
+# a wrapped person key copied onto another person can't unwrap, and a secret sealed for one person never opens for
+# another. Deleting the row (or the account: on delete cascade) makes that person's secrets unreadable for good.
+def _user_scope(user_id: str) -> str:
+    return f"user:{uuid.UUID(str(user_id))}"          # canonical form; a malformed id raises before any SQL
+
+
+def get_or_create_user_key(con, user_id: str) -> bytes:
+    """The person's unwrapped 32-byte data key, created and wrapped on first use. Cached like org keys (only a key
+    read from a committed row). Never log or persist the return value."""
+    scope = _user_scope(user_id)
+    with _KEY_CACHE_LOCK:
+        hit = _KEY_CACHE.get(scope)
+        if hit and hit[1] > time.time() - _KEY_CACHE_TTL:
+            return hit[0]
+    uid = scope.split(":", 1)[1]
+    provider = _provider()
+    row = con.run("select wrapped_key, created_at < now() from kryex.user_data_keys where user_id = cast(:u as uuid)",
+                  u=uid)
+    if row:
+        key, committed = provider.unwrap(scope, bytes(row[0][0])), bool(row[0][1])
+    else:
+        con.run("""insert into kryex.user_data_keys (user_id, wrapped_key) values (cast(:u as uuid), :w)
+                   on conflict (user_id) do nothing""", u=uid, w=provider.wrap(scope, os.urandom(32)))
+        row = con.run("select wrapped_key from kryex.user_data_keys where user_id = cast(:u as uuid)", u=uid)
+        key, committed = provider.unwrap(scope, bytes(row[0][0])), False
+    if committed:
+        with _KEY_CACHE_LOCK:
+            _KEY_CACHE[scope] = (key, time.time())
+    return key
+
+
+def encrypt_user_secret(con, user_id: str, plaintext: dict) -> tuple[bytes, str]:
+    """A person's own secret under their own data key. Returns (enc_blob, wrap_key_id "user:<id>:v1")."""
+    scope = _user_scope(user_id)
+    aead = AESGCM(get_or_create_user_key(con, user_id))
+    nonce = os.urandom(_NONCE_LEN)
+    pt = json.dumps(plaintext, separators=(",", ":")).encode("utf-8")
+    return nonce + aead.encrypt(nonce, pt, scope.encode("utf-8")), f"{scope}:v1"
+
+
+def decrypt_user_secret(con, user_id: str, enc_blob: bytes) -> dict:
+    """Inverse of encrypt_user_secret. VaultError on any failure (another person's blob, tampering, a destroyed key)."""
+    scope = _user_scope(user_id)
+    if not con.run("select 1 from kryex.user_data_keys where user_id = cast(:u as uuid)", u=scope.split(":", 1)[1]):
+        raise VaultError("this person has no data key (never created, or destroyed)")
+    aead = AESGCM(get_or_create_user_key(con, user_id))
+    blob = bytes(enc_blob)
+    try:
+        pt = aead.decrypt(blob[:_NONCE_LEN], blob[_NONCE_LEN:], scope.encode("utf-8"))
+    except Exception as e:
+        raise VaultError(f"secret could not be decrypted: {e}")
+    try:
+        return json.loads(pt.decode("utf-8"))
+    except Exception as e:
+        raise VaultError(f"decrypted secret is not valid JSON: {e}")
+
+
+def destroy_user_key(con, user_id: str) -> bool:
+    """Crypto-shredding: delete the person's data key, so every secret sealed with it is unreadable from now on.
+    Returns whether a key existed."""
+    scope = _user_scope(user_id)
+    with _KEY_CACHE_LOCK:
+        _KEY_CACHE.pop(scope, None)
+    return bool(con.run("delete from kryex.user_data_keys where user_id = cast(:u as uuid) returning user_id",
+                        u=scope.split(":", 1)[1]))
 
 
 # ── Per-credential encryption ─────────────────────────────────────────────────

@@ -1073,6 +1073,8 @@ _console_auth.register_mfa_routes(_console_auth.router, "/platform", _platform.p
 app.include_router(_console_auth.router)
 app.include_router(_oauth_broker.router)
 app.include_router(_connectors.router)
+from . import personal_mcp as _personal_mcp  # noqa: E402
+app.include_router(_personal_mcp.router)   # personal MCP servers, individual edition (migration 073)
 from . import connection_signin as _connection_signin  # noqa: E402
 app.include_router(_connection_signin.router)
 from . import inbox_api as _inbox  # noqa: E402
