@@ -149,25 +149,27 @@ def _headers(con, uid: str, row) -> dict:
     return {row[4]: secret.get("value", "")}
 
 
-def _discover(con, uid: str, row) -> dict:
-    """List the server's tools and remember them (or the error). Returns the server's view."""
+def _discover(uid: str, sid: str) -> dict:
+    """List the server's tools and remember them (or the error). Returns the server's view.
+    The network calls run with NO database connection held (the pool is small, and the server is the user's choice:
+    a slow one must not tie up connections everyone needs) -- read, let go, call, then a short write."""
     from . import mcp_client
-    url = row[2]
-    init = mcp_client.initialize(url, _headers(con, uid, row), timeout=15)
-    if init.get("ok"):
-        out = mcp_client.list_tools(url, _headers(con, uid, row), init.get("session_id"), timeout=20)
-    else:
-        out = init
-    if out.get("ok"):
-        tools = [{"name": str(t.get("name") or "")[:200], "description": str(t.get("description") or "")[:2000],
-                  "inputSchema": t.get("inputSchema") if isinstance(t.get("inputSchema"), dict) else {"type": "object"}}
-                 for t in (out.get("tools") or [])[:MAX_TOOLS] if t.get("name")]
-        con.run("""update kryex.personal_mcp_servers set tools = cast(:t as jsonb), tools_fetched_at = now(),
-                          last_error = '', updated_at = now() where id = cast(:i as uuid)""", t=json.dumps(tools), i=row[0])
-    else:
-        con.run("update kryex.personal_mcp_servers set last_error = :e, updated_at = now() where id = cast(:i as uuid)",
-                e=str(out.get("error") or "could not reach the server")[:500], i=row[0])
-    return _view(_row(con, uid, row[0]))
+    with db() as con:
+        row = _row(con, uid, sid)
+        url, headers = row[2], _headers(con, uid, row)
+    init = mcp_client.initialize(url, headers, timeout=15)
+    out = mcp_client.list_tools(url, headers, init.get("session_id"), timeout=20) if init.get("ok") else init
+    with db() as con:
+        if out.get("ok"):
+            tools = [{"name": str(t.get("name") or "")[:200], "description": str(t.get("description") or "")[:2000],
+                      "inputSchema": t.get("inputSchema") if isinstance(t.get("inputSchema"), dict) else {"type": "object"}}
+                     for t in (out.get("tools") or [])[:MAX_TOOLS] if t.get("name")]
+            con.run("""update kryex.personal_mcp_servers set tools = cast(:t as jsonb), tools_fetched_at = now(),
+                              last_error = '', updated_at = now() where id = cast(:i as uuid)""", t=json.dumps(tools), i=row[0])
+        else:
+            con.run("update kryex.personal_mcp_servers set last_error = :e, updated_at = now() where id = cast(:i as uuid)",
+                    e=str(out.get("error") or "could not reach the server")[:500], i=row[0])
+        return _view(_row(con, uid, row[0]))
 
 
 def _audit(con, email: str, org: str, kind: str, payload: dict) -> None:
@@ -211,7 +213,7 @@ def add_server(body: ServerBody, user: dict = Depends(license_user)):
                       u=uid, n=name, url=url, k="header" if hname else "none", h=hname, b=blob, w=key_id)[0][0]
         _audit(con, email, org, "personal_mcp.added", {"server_id": sid, "name": name, "host": _host(url),
                                                        "has_credential": bool(hname)})
-        return _discover(con, uid, _row(con, uid, sid))
+    return _discover(uid, sid)                          # network: no connection held
 
 
 @router.patch("/v1/me/mcp-servers/{sid}")
@@ -248,8 +250,9 @@ def update_server(sid: str, body: ServerBody, user: dict = Depends(license_user)
             _audit(con, email, org, "personal_mcp.changed", {"server_id": row[0], "fields": sorted(
                 k for k, v in body.model_dump().items() if v is not None and k != "header_value")})
         row = _row(con, uid, sid)
-        return _discover(con, uid, row) if (body.url is not None or body.header_name is not None
-                                            or body.header_value is not None) else _view(row)
+        if not (body.url is not None or body.header_name is not None or body.header_value is not None):
+            return _view(row)
+    return _discover(uid, row[0])                       # network: no connection held
 
 
 @router.post("/v1/me/mcp-servers/{sid}/refresh")
@@ -257,7 +260,8 @@ def refresh_server(sid: str, user: dict = Depends(license_user)):
     with db() as con:
         uid, _, org = _me(con, user)
         _require_self_serve(con, org)
-        return _discover(con, uid, _row(con, uid, sid))
+        sid = _row(con, uid, sid)[0]
+    return _discover(uid, sid)                          # network: no connection held
 
 
 @router.delete("/v1/me/mcp-servers/{sid}")
@@ -287,14 +291,16 @@ def call_server_tool(sid: str, body: CallBody, user: dict = Depends(license_user
         if n > CALLS_PER_MINUTE:
             raise HTTPException(429, {"code": "rate_limited", "message": "Too many MCP calls this minute. Please wait a moment."})
         headers = _headers(con, uid, row)
-        started = time.monotonic()
-        init = mcp_client.initialize(row[2], headers, timeout=15)
-        out = (mcp_client.call_tool(row[2], headers, init.get("session_id"), body.tool, body.arguments or {}, timeout=60)
-               if init.get("ok") else init)
-        ms = int((time.monotonic() - started) * 1000)
+    # The call itself runs with NO database connection held (a slow server must not tie up the small pool).
+    started = time.monotonic()
+    init = mcp_client.initialize(row[2], headers, timeout=15)
+    out = (mcp_client.call_tool(row[2], headers, init.get("session_id"), body.tool, body.arguments or {}, timeout=60)
+           if init.get("ok") else init)
+    ms = int((time.monotonic() - started) * 1000)
+    with db() as con:
         _audit(con, email, org, "personal_mcp.call", {"server_id": row[0], "server": row[1], "tool": body.tool,
                                                       "ok": bool(out.get("ok")), "is_error": bool(out.get("is_error")),
                                                       "ms": ms})
-        if not out.get("ok"):
-            return {"ok": False, "error": str(out.get("error") or "the MCP server could not be reached")[:1000]}
-        return {"ok": True, "content": out.get("content") or [], "is_error": bool(out.get("is_error"))}
+    if not out.get("ok"):
+        return {"ok": False, "error": str(out.get("error") or "the MCP server could not be reached")[:1000]}
+    return {"ok": True, "content": out.get("content") or [], "is_error": bool(out.get("is_error"))}
