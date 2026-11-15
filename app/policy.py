@@ -809,7 +809,8 @@ def ssrf_check(url: str) -> dict:
             ip = ipaddress.ip_address(ip_str)
         except ValueError:
             return {"allowed": False, "reason": f"unparseable resolved address ({ip_str})"}
-        if (str(ip) == _SSRF_METADATA_IP or ip.is_private or ip.is_loopback
+        # not is_global also covers carrier-grade NAT (100.64.0.0/10), documentation and benchmarking ranges
+        if (str(ip) == _SSRF_METADATA_IP or not ip.is_global or ip.is_private or ip.is_loopback
                 or ip.is_link_local or ip.is_reserved or ip.is_multicast):
             return {"allowed": False,
                     "reason": f"'{hostname}' resolves to a blocked address ({ip_str})"}

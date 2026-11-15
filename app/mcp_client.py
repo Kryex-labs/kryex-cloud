@@ -128,6 +128,70 @@ _HTTP = requests.Session()
 _HTTP.cookies.set_policy(http.cookiejar.DefaultCookiePolicy(allowed_domains=[]))
 
 
+# ── connect to the address that was checked (DNS-rebinding safe) ──────────────
+# ssrf_check resolves the name; a plain requests.post resolves it AGAIN to connect, and a hostile DNS server can answer
+# "public" the first time and "169.254.169.254" the second. So: resolve once, require every address to be public, then
+# connect to exactly that address -- TLS still sends the real name (SNI) and checks the certificate against it.
+from requests.adapters import HTTPAdapter as _HTTPAdapter
+
+
+class _PinnedAdapter(_HTTPAdapter):
+    def __init__(self, host: str, ip: str, tls: bool, **kw):
+        self._host, self._ip, self._tls = host, ip, tls
+        super().__init__(**kw)
+
+    def init_poolmanager(self, connections, maxsize, block=False, **pool_kwargs):
+        if self._tls:
+            pool_kwargs["server_hostname"] = self._host     # SNI
+            pool_kwargs["assert_hostname"] = self._host     # certificate checked against the real name
+        super().init_poolmanager(connections, maxsize, block=block, **pool_kwargs)
+
+    def send(self, request, **kwargs):
+        from urllib.parse import urlsplit, urlunsplit
+        p = urlsplit(request.url)
+        port = f":{p.port}" if p.port else ""
+        request.url = urlunsplit((p.scheme, (f"[{self._ip}]" if ":" in self._ip else self._ip) + port, p.path, p.query, p.fragment))
+        request.headers["Host"] = f"{p.hostname}{port}"
+        return super().send(request, **kwargs)
+
+
+def _resolve_checked(url: str) -> tuple[str, str]:
+    """(host, ip to connect to) for `url`, or raises ValueError with the reason. Every address the name resolves to
+    must be public unless a test / self-hosted flag allows private networks."""
+    import ipaddress, socket
+    from urllib.parse import urlsplit
+    host = urlsplit(url).hostname or ""
+    if not host:
+        raise ValueError("no host in URL")
+    try:
+        infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
+    except Exception as e:
+        raise ValueError(f"DNS resolution failed: {e}")
+    ips = []
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0].split("%", 1)[0])
+        if not (ALLOW_PRIVATE_ENDPOINTS or ALLOW_PRIVATE_MCP_NETWORK) and (
+                not ip.is_global or ip.is_multicast or str(ip) == policy._SSRF_METADATA_IP):
+            raise ValueError(f"'{host}' resolves to a blocked address ({ip})")
+        ips.append(str(ip))
+    if not ips:
+        raise ValueError("DNS resolution returned no addresses")
+    return host, ips[0]
+
+
+def _post_pinned(url: str, headers: dict, body: dict, timeout: int):
+    host, ip = _resolve_checked(url)
+    s = requests.Session()
+    s.cookies.set_policy(http.cookiejar.DefaultCookiePolicy(allowed_domains=[]))
+    from urllib.parse import urlsplit
+    p = urlsplit(url)
+    s.mount(f"{p.scheme}://", _PinnedAdapter(host, ip, tls=(p.scheme == "https")))
+    try:
+        return s.post(url, headers=headers, json=body, timeout=timeout, allow_redirects=False)
+    finally:
+        s.close()
+
+
 def _rpc(endpoint: str, headers: dict, body: dict, session_id: str | None,
          timeout: int, allow_insecure: bool = False) -> dict:
     """One JSON-RPC round-trip. Returns {"ok": True, "result": ...,
@@ -153,7 +217,10 @@ def _rpc(endpoint: str, headers: dict, body: dict, session_id: str | None,
     url = endpoint
     try:
         for _hop in range(4):
-            resp = _HTTP.post(url, headers=req_headers, json=body, timeout=timeout, allow_redirects=False)
+            try:
+                resp = _post_pinned(url, req_headers, body, timeout)
+            except ValueError as ve:
+                return {"ok": False, "error": f"blocked endpoint: {ve}"}
             if resp.status_code not in (301, 302, 303, 307, 308):
                 break
             from urllib.parse import urljoin, urlparse
@@ -169,7 +236,7 @@ def _rpc(endpoint: str, headers: dict, body: dict, session_id: str | None,
             url = target
         else:
             return {"ok": False, "error": "too many redirects"}
-    except requests.exceptions.RequestException as e:
+    except Exception as e:                      # never raises: a network or TLS problem is "unreachable"
         return {"ok": False, "error": f"unreachable: {e}"}
 
     new_session_id = resp.headers.get("Mcp-Session-Id") or session_id
