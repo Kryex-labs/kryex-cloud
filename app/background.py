@@ -163,12 +163,13 @@ def _run_notify(raw: bytes):
 
 
 def _jobs():
-    from . import audit_seal, connector_health, crypto_vault, provider_costs, signups
+    from . import audit_seal, connector_health, crypto_vault, provider_costs, signups, status_page
     return {"connector-health": connector_health.tick,
             "signup-notify": signups.tick,
             "seal-existing": crypto_vault.tick,
             "audit-seal": audit_seal.tick,
-            "provider-costs": provider_costs.tick}
+            "provider-costs": provider_costs.tick,
+            "status-probe": status_page.tick}
 
 
 @router.post("/internal/jobs/{name}", include_in_schema=False)
