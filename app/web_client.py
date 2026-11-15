@@ -40,6 +40,9 @@ router = APIRouter()
 BROWSER_WINDOW_S = 30 * 60        # free models: the person's browser seen this recently
 EXCHANGE_WINDOW_S = 24 * 3600     # a licence (or its renewal): the person's browser seen today
 PRESENCE_SKEW_S = 120             # a signed presence report is accepted for this long
+# The network guard's own words (main._network_guard), for a person whose BROWSER network is fully blocked.
+NETWORK_BLOCKED = ("Access from this network has been blocked by Kryex Labs. "
+                   "If you think this is a mistake, email support@kryexlabs.com.")
 
 
 def _egress_networks() -> list:
@@ -152,6 +155,10 @@ def exchange_ip(con, user: dict, device_id: str, app_version: str, ip: str) -> s
     bip, age = presence(con, str(user.get("user_id") or ""), device_id)
     if not bip or age > EXCHANGE_WINDOW_S:
         raise HTTPException(403, "Open app.kryexlabs.com in your browser to sign in to your Kryex cloud machine.")
+    from . import user_admin as _user_admin
+    from .main import db
+    if _user_admin.network_blocked(db, bip):
+        raise HTTPException(403, NETWORK_BLOCKED)
     return bip
 
 

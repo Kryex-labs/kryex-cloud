@@ -145,6 +145,9 @@ def license_user(request: Request, authorization: str = Header(...)) -> dict:
     if web:
         claims["web_ip"] = (rows[0][4] or "") if len(rows[0]) > 4 else ""
         claims["web_seen_s"] = float(rows[0][5]) if len(rows[0]) > 5 and rows[0][5] is not None else None
+        # A fully blocked network follows the person: the network guard only ever sees the (exempt) NAT here.
+        if claims["web_ip"] and user_admin.network_blocked(db, claims["web_ip"]):
+            raise HTTPException(403, _web_client.NETWORK_BLOCKED)
     return claims   # sub, email, tier, quota_class, jti, device_id?, org_id?, local_models_enabled
 
 
