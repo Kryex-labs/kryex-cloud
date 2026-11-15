@@ -1106,7 +1106,14 @@ def build_manifest(con, user_id: str) -> dict:
             # Org instructions + the org skills that apply to this person (migration 050).
             **_org_agent_context(con, org_id, user_id),
             # Staff-requested reset of what the app has learned about models (app/client_repair.py).
-            "client_reset": _client_reset_stamp(con, user_id)}
+            "client_reset": _client_reset_stamp(con, user_id),
+            # Individual (self-serve) or enterprise (governed): app/editions.py, docs/EDITIONS.md.
+            "edition": _edition_block(con, org_id)}
+
+
+def _edition_block(con, org_id: str) -> dict:
+    from . import editions as _editions
+    return _editions.manifest_block(con, org_id)
 
 
 def _client_reset_stamp(con, user_id: str) -> str:
