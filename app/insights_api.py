@@ -35,6 +35,7 @@ only money shown is what a provider itself reported for an own-key call
 (cost_usd) -- never an estimate. With source=kryex the own-key table is not
 touched at all, so that view costs exactly what it did before.
 """
+import hmac
 import csv
 import io
 import re
@@ -77,7 +78,7 @@ def insights_auth(x_admin_token: str = Header(None), authorization: str = Header
     the platform break-glass token). Everyone else goes through admin_auth
     unchanged, so an org admin's identity and org come from exactly the code
     every other /admin endpoint trusts."""
-    if x_platform_token and _plat.PLATFORM_ADMIN_TOKEN and x_platform_token == _plat.PLATFORM_ADMIN_TOKEN:
+    if x_platform_token and _plat.PLATFORM_ADMIN_TOKEN and hmac.compare_digest(x_platform_token.encode(), _plat.PLATFORM_ADMIN_TOKEN.encode()):
         return {"email": "platform", "user_id": None, "org_id": "", "staff": True}
     if authorization and authorization.startswith("Bearer ") and not x_admin_token:
         token = authorization[7:]

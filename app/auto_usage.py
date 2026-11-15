@@ -4,7 +4,7 @@ Someone who spends their limit asks for more from Kryex Code (the limit sheet, t
 org allows it, they get extra tokens right away instead of waiting for an admin:
 
     orgs.settings -> 'auto_more_usage' = {
-        "enabled":          true | false,   # default: on for Kryex's own free users (FREE_ORG), off for every other org
+        "enabled":          true | false,   # default: off for every org, Kryex's free-users org included
         "extra_percent":    50,             # a top-up = this share of their current limit (10-200) ...
         "per_day":          1,              # ... at most this many per person per model per 24 hours (1-10)
         "models":           {"<model key>": {"amount": tokens, "per_day": n}},   # per-model top-ups (override the two above)
@@ -75,7 +75,9 @@ def clean_settings(raw, org_id: str = "") -> dict:
     which also gets FREE_DEFAULTS for anything it hasn't set."""
     raw = raw if isinstance(raw, dict) else {}
     free = org_id == _policy.FREE_ORG
-    out = {"enabled": bool(raw["enabled"]) if isinstance(raw.get("enabled"), bool) else free}
+    # Off unless someone switched it on -- the free plan included (free top-ups went off 2026-11-07; a reset setting must
+    # never quietly hand out free extra usage again).
+    out = {"enabled": bool(raw["enabled"]) if isinstance(raw.get("enabled"), bool) else False}
     for k, d in DEFAULTS.items():
         lo, hi = LIMITS[k]
         d = FREE_DEFAULTS.get(k, d) if free else d

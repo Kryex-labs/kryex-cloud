@@ -158,6 +158,8 @@ def share_session(body: ShareBody, user: dict = Depends(license_user)):
         n = _fg._bump(con, [(f"sshare:{uid}", "date_trunc('hour', now())")]).get(f"sshare:{uid}", 0)
         if n > SHARES_PER_HOUR:
             raise HTTPException(429, f"You've shared {SHARES_PER_HOUR} sessions in the last hour. Try again later.")
+        _fg.share_storage(con, uid, len(raw))
+        _fg.share_emails(con, uid, len([e for e in recipients if e != owner_email]))
 
         token = secrets.token_urlsafe(18)
         rows = con.run("""insert into kryex.session_shares (token, org_id, owner_id, owner_email, title, model_label,

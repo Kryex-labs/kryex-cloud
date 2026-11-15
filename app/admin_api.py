@@ -26,6 +26,7 @@ exactly what this file used before and is why it's gone now).
 Upstream api_key material is NEVER returned — masked to last 4 chars.
 """
 import json
+import hmac
 import os
 from datetime import date, datetime, timedelta
 
@@ -234,6 +235,8 @@ def _verify_admin_bearer(token: str, org_hint: str = "") -> dict:
         by_org_ids = {str(r[0]) for r in rows}
         from . import tenancy
         invite = tenancy.pending_invite(con, ident["email"])
+        if invite and not ident.get("email_confirmed", True):
+            invite = None                  # only an account that proved it owns the invited address (2026-11-15 audit)
         if invite and invite["role"] == "admin" and invite["org_id"] not in by_org_ids:
             tenancy.join_org_as_admin(
                 con, ident["user_id"], ident["email"],
@@ -277,7 +280,7 @@ def _verify_admin_bearer(token: str, org_hint: str = "") -> dict:
 
 def admin_auth(x_admin_token: str = Header(None), authorization: str = Header(None),
                x_admin_org: str = Header(None)) -> dict:
-    if x_admin_token and ADMIN_TOKEN and x_admin_token == ADMIN_TOKEN:
+    if x_admin_token and ADMIN_TOKEN and hmac.compare_digest(x_admin_token.encode(), ADMIN_TOKEN.encode()):
         identity = {"email": "admin", "user_id": None, "org_id": None, "source": "token"}
     elif authorization and authorization.startswith("Bearer "):
         identity = _verify_admin_bearer(authorization[7:], org_hint=x_admin_org or "")

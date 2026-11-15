@@ -49,7 +49,7 @@ import time
 import html as _html
 
 import requests
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Query, Request
 from fastapi.responses import HTMLResponse
 
 from . import crypto_vault
@@ -703,8 +703,23 @@ background:{color}22;color:{color};font-size:24px}}
 <h1>{_html.escape(title)}</h1><p>{_html.escape(message)}</p>{back_link}</div>{close_script}</body></html>"""
 
 
+@router.post("/connectors/{provider}/callback/confirm", response_class=HTMLResponse)
+async def oauth_connection_callback_confirm(provider: str, request: Request):
+    """The person confirmed "it's my Kryex account" on the page above: finish the personal connector's sign-in.
+    The form is read by hand (no python-multipart on the server)."""
+    from urllib.parse import parse_qs
+    from starlette.concurrency import run_in_threadpool
+    form = parse_qs((await request.body())[:8192].decode("utf-8", "replace"))
+    code, state = (form.get("code") or [""])[0], (form.get("state") or [""])[0]
+    if not is_callback_key(provider) or not state.startswith("pc_") or not code:
+        return HTMLResponse(_result_page("Missing information", "This confirmation isn't valid.", False), status_code=400)
+    from . import connectors as _connectors
+    title, message, ok, status_code, cta = await run_in_threadpool(_connectors.handle_callback, provider, code, state)
+    return HTMLResponse(_result_page(title, message, ok, desktop=True, cta=cta), status_code=status_code)
+
+
 @router.get("/connectors/{provider}/callback", response_class=HTMLResponse)
-def oauth_connection_callback(provider: str, code: str = Query(default=""), state: str = Query(default=""),
+def oauth_connection_callback(provider: str, request: Request, code: str = Query(default=""), state: str = Query(default=""),
                                error: str = Query(default=""), error_description: str = Query(default=""),
                                installation_id: str = Query(default=""), setup_action: str = Query(default="")):
     if not is_callback_key(provider):
@@ -733,6 +748,10 @@ def oauth_connection_callback(provider: str, code: str = Query(default=""), stat
     # per connection, below) is unchanged.
     if state.startswith("pc_"):
         from . import connectors as _connectors
+        # Started on another network: "Connect <X> to the Kryex account j***@...?" first (migration 077).
+        page = _connectors.callback_confirm_page(provider, code, state, request)
+        if page:
+            return HTMLResponse(page)
         title, message, ok, status_code, cta = _connectors.handle_callback(provider, code, state)
         return HTMLResponse(_result_page(title, message, ok, desktop=True, cta=cta), status_code=status_code)
 

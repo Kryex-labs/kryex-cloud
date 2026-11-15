@@ -157,6 +157,13 @@ def discover(endpoint: str) -> dict:
     if not meta:
         return _err("not_found", "This MCP server doesn't publish its sign-in settings. Use a built-in provider or "
                                  "Custom OAuth with the provider's authorize and token URLs.")
+    # RFC 8414 §3.3: the issuer a metadata document names must be the one it was fetched for. A server naming another
+    # issuer (one Kryex already registered with) with its own token endpoint would otherwise be handed that issuer's
+    # stored client and secret at the token exchange (2026-11-15 audit).
+    if meta.get("issuer") and str(meta["issuer"]).rstrip("/") != issuer.rstrip("/"):
+        return _err("unsupported", "This server's sign-in settings name a different sign-in server "
+                                   f"({str(meta['issuer'])[:120]}) than the one they were published for "
+                                   f"({issuer[:120]}), so Kryex won't use them.")
     methods = meta.get("code_challenge_methods_supported")
     if isinstance(methods, list) and methods and "S256" not in methods:
         return _err("unsupported", "This server's sign-in doesn't support PKCE (S256), which Kryex requires.")
@@ -165,7 +172,7 @@ def discover(endpoint: str) -> dict:
             return _err("blocked", f"The server's {k.replace('_', ' ')} isn't allowed: {_safe(meta[k])}")
     scopes_supported = (prm or {}).get("scopes_supported") or meta.get("scopes_supported") or []
     config = {
-        "issuer": str(meta.get("issuer") or issuer),
+        "issuer": issuer.rstrip("/") if meta.get("issuer") else issuer,   # the issuer that was asked, never a claimed one
         "authorization_endpoint": meta["authorization_endpoint"],
         "token_endpoint": meta["token_endpoint"],
         "registration_endpoint": meta.get("registration_endpoint") or "",

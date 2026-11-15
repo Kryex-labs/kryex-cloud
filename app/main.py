@@ -12,6 +12,7 @@ it verifies the caller's Supabase access token against GoTrue, then issues
 Kryex's own RS256 license with tier/quota claims. Licensing is the product;
 identity is plumbing.
 """
+import hmac
 import logging
 import os
 import threading
@@ -372,7 +373,10 @@ def _verify_supabase_bearer_remote(token: str) -> dict:
         sid = str(_json.loads(_b64.urlsafe_b64decode(part + "=" * (-len(part) % 4))).get("session_id") or "")
     except Exception:
         pass
-    return {"user_id": u["id"], "email": u.get("email") or "", "session_id": sid}
+    # Whether the email is proven (a code / link was answered, or the sign-in provider vouched for it): an org
+    # invite is only ever handed to an account that proved it owns the invited address (2026-11-15 audit).
+    confirmed = bool(u.get("email_confirmed_at") or u.get("confirmed_at"))
+    return {"user_id": u["id"], "email": u.get("email") or "", "session_id": sid, "email_confirmed": confirmed}
 
 
 def _org_name_for_signup(email: str) -> str:
@@ -430,6 +434,11 @@ def verify_supabase_user(authorization: str = Header(...), request: Request = No
             from . import tenancy
             from . import policy as _policy
             invite = tenancy.pending_invite(con, email)
+            if invite and not ident.get("email_confirmed", True):
+                # An organization is waiting for this address, but this account hasn't proved it owns it: no profile
+                # yet (joining the free plan now would lose the invite for good).
+                raise HTTPException(403, "Confirm your email address first (open the code or link we sent you), then "
+                                         "sign in again to join your organization.")
             if not invite:
                 tenancy.join_org(con, user_id, email, _policy.FREE_ORG)
             elif invite["role"] == "admin":
@@ -548,9 +557,10 @@ def _register_device(con, user_id: str, device_id: str, meta: dict, ip: str) -> 
 # ── Endpoints ────────────────────────────────────────────────────────────────
 @app.get("/health")
 def health():
+    # Proves the database answers without publishing how many accounts Kryex has (2026-11-15 audit).
     with db() as con:
-        n = con.run("select count(*) from kryex.profiles")[0][0]
-    return {"ok": True, "service": "kryex-cloud", "profiles": n}
+        con.run("select 1")
+    return {"ok": True, "service": "kryex-cloud"}
 
 
 @app.get("/license/public-key")
@@ -737,7 +747,10 @@ def signup_request(body: SignupRequestBody, request: Request = None):
         json={"type": "signup", "email": email, "password": password},
         timeout=10)
     if r.status_code not in (200, 201):
-        raise HTTPException(502, f"Could not create account for {email}: {r.text[:200]}")
+        # The provider's own words stay in the log: echoed back they told anyone which emails already have accounts.
+        logging.getLogger("kryex.signup").warning("signup: generate_link refused (%s): %s", r.status_code, r.text[:300])
+        raise HTTPException(502, "We couldn't create the account right now. If you already have one, sign in instead "
+                                 "(or use Forgot password); otherwise try again in a minute.")
     resp = r.json()
     if (resp.get("email") or "").strip().lower() != email:
         raise HTTPException(502, "Supabase's response did not match the requested email")

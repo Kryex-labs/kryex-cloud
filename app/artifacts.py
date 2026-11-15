@@ -279,6 +279,12 @@ def member_share(body: ShareBody, user: dict = Depends(license_user)):
             expires = None if d == 0 else _now() + _dt.timedelta(days=d)
         listed = bool(prev[12]) if (body.listed is None and prev) else bool(body.listed)
 
+        # Per-account limits on invite emails and stored bytes (app/free_guard.py): before anything is saved.
+        from . import free_guard as _fg
+        _fg.share_storage(con, uid, len(html), except_artifact=aid)
+        _fg.share_emails(con, uid, len([e for e in emails if e not in set((prev[3] or []) if prev else [])
+                                        and e != (owner_email or "").lower()]))
+
         if prev:
             old_emails = set(prev[3] or [])
             con.run("""update kryex.artifact_shares set title = :t, html = :h, html_chars = :n, version = :v, access = :a,

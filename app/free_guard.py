@@ -48,8 +48,10 @@ DEFAULTS = {"per_minute": 60, "per_hour": 600, "flood_refusals": 30, "pause_hour
             "signin_per_10min": 150, "new_free_per_network_day": 3, "new_free_per_domain_day": 3, "trusted_networks": [], "block_hosting_signups": 1, "block_hosting_calls": 1,
             "hosting_extra_networks": [], "new_domain_days": 90, "trusted_email_domains": [],
             "refused_per_minute": 300, "auto_block_hours": 1, "coupon_tries_per_hour": 10,
-            "free_accounts_per_network_hour": 10, "voice_per_minute": 60, "voice_per_hour": 1500}
+            "free_accounts_per_network_hour": 10, "voice_per_minute": 60, "voice_per_hour": 1500,
+            "share_emails_per_hour": 40, "share_emails_per_day": 150, "share_storage_mb": 300}
 LIMITS = {"free_accounts_per_network_hour": (0, 100_000), "voice_per_minute": (5, 10_000), "voice_per_hour": (30, 100_000),
+          "share_emails_per_hour": (5, 100_000), "share_emails_per_day": (10, 1_000_000), "share_storage_mb": (10, 1_000_000),
           "per_minute": (10, 10_000), "per_hour": (60, 100_000), "flood_refusals": (5, 10_000), "pause_hours": (1, 72),
           "pause_top_usd": (0, 1_000_000), "everyday_only_usd": (0, 1_000_000), "base_users": (0, 100_000),
           "signin_per_10min": (10, 100_000), "new_free_per_network_day": (0, 100_000), "new_free_per_domain_day": (0, 100_000), "block_hosting_signups": (0, 1), "block_hosting_calls": (0, 1), "new_domain_days": (0, 3650),
@@ -244,6 +246,45 @@ def voice_check(con, user_id: str, ip: str) -> None:
         raise HTTPException(429, detail={"code": "quota_exceeded", "retry_after": retry,
                                          "message": f"Voice dictation is busy for this account. Please wait {retry} seconds."},
                             headers={"Retry-After": str(retry)})
+
+
+def share_emails(con, user_id: str, n: int) -> None:
+    """Before a share emails `n` people (artifact or session shares). Each invite is an email from Kryex's domain, so
+    sharing is not a way to send mail in bulk: share_emails_per_hour (40) / share_emails_per_day (150) per account.
+    Raises 429 (nothing sent, nothing saved); otherwise counts the n emails."""
+    if n <= 0:
+        return
+    cfg = settings(con)
+    h, d = f"semail-h:{user_id}", f"semail-d:{user_id}"
+    r = con.run("""select coalesce(sum(n) filter (where key = :h and bucket = date_trunc('hour', now())), 0),
+                          coalesce(sum(n) filter (where key = :d and bucket = date_trunc('day', now())), 0)
+                     from kryex.rate_counters where key in (:h, :d)""", h=h, d=d)
+    used_h, used_d = int(r[0][0] or 0), int(r[0][1] or 0)
+    if used_h + n > cfg["share_emails_per_hour"] or used_d + n > cfg["share_emails_per_day"]:
+        per_day = used_d + n > cfg["share_emails_per_day"]
+        raise HTTPException(429, f"You've invited {used_d if per_day else used_h} people by email "
+                                 f"{'today' if per_day else 'in the last hour'} — the most sharing allows is "
+                                 f"{cfg['share_emails_per_day'] if per_day else cfg['share_emails_per_hour']}. "
+                                 f"Try again {'tomorrow' if per_day else 'later'}, or send the link yourself.")
+    con.run("""insert into kryex.rate_counters (key, bucket, n) values (:h, date_trunc('hour', now()), :n),
+                                                                  (:d, date_trunc('day', now()), :n)
+               on conflict (key, bucket) do update set n = kryex.rate_counters.n + excluded.n""", h=h, d=d, n=n)
+
+
+def share_storage(con, user_id: str, adding: int, except_artifact: str = "") -> None:
+    """Before a share stores `adding` bytes: one account's live shares (artifacts + sessions, not revoked or expired)
+    stay within share_storage_mb (300). `except_artifact`: the artifact whose share this replaces. Raises 413."""
+    cap = settings(con)["share_storage_mb"] * 1024 * 1024
+    r = con.run("""select coalesce((select sum(html_chars) from kryex.artifact_shares
+                                     where owner_id = cast(:u as uuid) and revoked_at is null
+                                       and (expires_at is null or expires_at > now()) and local_artifact_id <> :a), 0)
+                        + coalesce((select sum(payload_bytes) from kryex.session_shares
+                                     where owner_id = cast(:u as uuid) and revoked_at is null and expires_at > now()), 0)""",
+                u=user_id, a=except_artifact or "")
+    used = int(r[0][0] or 0)
+    if used + adding > cap:
+        raise HTTPException(413, f"Your shared artifacts and sessions take {used / 1048576:.0f} MB; sharing allows "
+                                 f"{cap // 1048576} MB per account. Stop sharing some (Settings → Shared) and try again.")
 
 
 def _pause(con, who: dict, ip: str, cfg: dict) -> None:

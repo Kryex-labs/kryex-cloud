@@ -9,6 +9,7 @@ keys. Mounted under /platform/*, gated by its own dependency
 must NOT be able to reach this just because they have a valid admin
 session; platform access is a strictly smaller, separate set of people.
 """
+import hmac
 import os
 
 import requests
@@ -33,7 +34,7 @@ def platform_admin_auth(x_platform_token: str = Header(None),
     kryex.admins. A valid console-admin session for some org is NOT
     sufficient here; this table is deliberately small (today: just the
     founder, bootstrapped via scripts/bootstrap_platform_admin.py)."""
-    if x_platform_token and PLATFORM_ADMIN_TOKEN and x_platform_token == PLATFORM_ADMIN_TOKEN:
+    if x_platform_token and PLATFORM_ADMIN_TOKEN and hmac.compare_digest(x_platform_token.encode(), PLATFORM_ADMIN_TOKEN.encode()):
         return {"email": "platform", "user_id": None, "source": "token"}
     if authorization and authorization.startswith("Bearer "):
         ident = verify_supabase_bearer(authorization[7:])

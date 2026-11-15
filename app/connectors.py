@@ -37,7 +37,7 @@ import secrets
 import time
 
 import requests
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 
@@ -414,14 +414,66 @@ def _check_install(con, cat: dict, tok: dict, access_token: str) -> str:
     return state
 
 
-def _install_link(con, cat: dict, uid: str, org: str, ref: str = "platform") -> str:
+def _request_net(request) -> str:
+    """The network (/24, /64) a request came from: '' when unknown."""
+    try:
+        from .client_ip import client_ip as _cip
+        from .free_access import network_prefix
+        ip = _cip(request) if request is not None else ""
+        return network_prefix(ip) if ip and ip not in ("direct", "unknown") else ""
+    except Exception:
+        return ""
+
+
+def _mask_email(email: str) -> str:
+    local, _, dom = (email or "").partition("@")
+    return (local[:1] + "***@" + dom) if dom else "another account"
+
+
+_CONFIRM_PAGE = """<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Confirm connection - Kryex</title><style>
+body{font-family:-apple-system,Segoe UI,Roboto,sans-serif;background:#0d1117;color:#e6edf3;display:flex;align-items:center;
+justify-content:center;min-height:100vh;margin:0;padding:16px}.card{max-width:440px;background:#161b22;border:1px solid #30363d;
+border-radius:12px;padding:28px}h1{font-size:20px;margin:0 0 12px}p{color:#9da7b3;line-height:1.5}b{color:#e6edf3}
+button{border:0;border-radius:8px;padding:10px 16px;font-size:14px;cursor:pointer;margin:4px 8px 0 0}
+.go{background:#2f81f7;color:#fff}.no{background:#30363d;color:#e6edf3}</style></head><body><div class="card">
+<h1>Connect __NAME__ to this Kryex account?</h1>
+<p>This connection was started on a different network than this browser. Continuing gives the Kryex account
+<b>__WHO__</b> access to your __NAME__ account.</p>
+<p>Only continue if <b>__WHO__</b> is <b>your</b> Kryex account and you just clicked Connect in Kryex Code.
+If someone sent you this link, close this page.</p>
+<form method="post" action="/connectors/__PROVIDER__/callback/confirm">
+<input type="hidden" name="code" value="__CODE__"><input type="hidden" name="state" value="__STATE__">
+<button class="go" type="submit">Yes, it's my account - connect</button>
+<button class="no" type="button" onclick="window.close()">Cancel</button></form></div></body></html>"""
+
+
+def callback_confirm_page(provider: str, code: str, state: str, request) -> str | None:
+    """A personal connector's sign-in coming back to a browser on another network than the one that started it: the
+    page to show first ("Connect <X> to the Kryex account j***@...?"), or None to go on. Nothing is consumed here."""
+    net = _request_net(request)
+    with db() as con:
+        r = con.run("""select s.creator_net, coalesce(p.email, ''), coalesce(c.name, '') from kryex.connector_oauth_states s
+                         left join kryex.profiles p on p.user_id = s.user_id
+                         left join kryex.connector_catalog c on c.id = s.connector_id
+                        where s.state = :s""", s=state)
+    if not r or not r[0][0] or (net and net == r[0][0]):
+        return None
+    from html import escape as esc
+    return (_CONFIRM_PAGE.replace("__NAME__", esc(r[0][2] or "this app")).replace("__WHO__", esc(_mask_email(r[0][1])))
+            .replace("__PROVIDER__", esc(provider, quote=True)).replace("__CODE__", esc(code, quote=True))
+            .replace("__STATE__", esc(state, quote=True)))
+
+
+def _install_link(con, cat: dict, uid: str, org: str, ref: str = "platform", net: str = "") -> str:
     """The provider's install page, carrying a single-use state so the
     redirect back after installing lands on THIS user's connection. `cat`
     is the org's effective entry (a company app has its own install page)."""
     state = _STATE_PREFIX + secrets.token_urlsafe(32)
-    con.run("""insert into kryex.connector_oauth_states (state, user_id, org_id, connector_id, code_verifier, purpose, auth_ref)
-               values (:s, cast(:u as uuid), cast(:o as uuid), cast(:c as uuid), '', 'install', :r)""",
-            s=state, u=uid, o=org, c=cat["id"], r=ref)
+    con.run("""insert into kryex.connector_oauth_states (state, user_id, org_id, connector_id, code_verifier, purpose, auth_ref,
+                                                         creator_net)
+               values (:s, cast(:u as uuid), cast(:o as uuid), cast(:c as uuid), '', 'install', :r, :n)""",
+            s=state, u=uid, o=org, c=cat["id"], r=ref, n=net)
     sep = "&" if "?" in cat["install_url"] else "?"
     return f"{cat['install_url']}{sep}state={state}"
 
@@ -670,7 +722,7 @@ def my_connector_status(slug: str, user: dict = Depends(license_user)):
 
 
 @router.post("/v1/connectors/{slug}/install")
-def install_my_connector(slug: str, user: dict = Depends(license_user)):
+def install_my_connector(slug: str, request: Request, user: dict = Depends(license_user)):
     """Link to the provider's install page (GitHub: install the Kryex app on
     an account and choose repositories), tied to this user's connection."""
     uid = user["sub"]
@@ -684,12 +736,12 @@ def install_my_connector(slug: str, user: dict = Depends(license_user)):
         acc = _access(con, org, uid, cat["id"])
         if not acc["enabled"]:
             raise HTTPException(403, {"code": "connector_disabled", "message": _off_message(cat, acc)})
-        url = _install_link(con, cat, uid, org, "org" if org_app else "platform")
+        url = _install_link(con, cat, uid, org, "org" if org_app else "platform", net=_request_net(request))
     return {"ok": True, "install_url": url}
 
 
 @router.post("/v1/connectors/{slug}/connect")
-def connect_my_connector(slug: str, user: dict = Depends(license_user)):
+def connect_my_connector(slug: str, request: Request, user: dict = Depends(license_user)):
     uid = user["sub"]
     with db() as con:
         cat = _published(con, slug)
@@ -706,9 +758,10 @@ def connect_my_connector(slug: str, user: dict = Depends(license_user)):
                 u=uid, c=cat["id"])
         verifier, challenge = oauth_broker._new_pkce_pair()
         state = _STATE_PREFIX + secrets.token_urlsafe(32)
-        con.run("""insert into kryex.connector_oauth_states (state, user_id, org_id, connector_id, code_verifier, auth_ref)
-                   values (:s, cast(:u as uuid), cast(:o as uuid), cast(:c as uuid), :v, :r)""",
-                s=state, u=uid, o=org, c=cat["id"], v=verifier, r=auth["ref"])
+        con.run("""insert into kryex.connector_oauth_states (state, user_id, org_id, connector_id, code_verifier, auth_ref,
+                                                             creator_net)
+                   values (:s, cast(:u as uuid), cast(:o as uuid), cast(:c as uuid), :v, :r, :n)""",
+                s=state, u=uid, o=org, c=cat["id"], v=verifier, r=auth["ref"], n=_request_net(request))
         policy.audit_event(con, "user", user.get("email") or uid, "connector.connect_started",
                            {"connector": slug, "user_id": uid, "app": auth["ref"]}, org_id=org)
     extra = _AUTHORIZE_EXTRA.get(cat["provider"]) if cat["auth_kind"] == "provider" else None
