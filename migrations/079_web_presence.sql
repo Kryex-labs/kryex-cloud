@@ -4,9 +4,10 @@
 -- reports it, signed, while the browser is connected: POST /web/presence.
 --   ip       the browser's real address, as the broker saw it
 --   seen_at  last report; free models on a web machine need it within 30 minutes, a licence within 24 hours
--- One row per (person, machine). Safe to re-run.
+-- One row per (person, machine); gone with the account. Safe to re-run.
 create table if not exists kryex.web_presence (
-    user_id    uuid not null references kryex.profiles(user_id) on delete cascade,
+    -- auth.users, not kryex.profiles: the broker reports the browser BEFORE the first licence exchange creates the profile
+    user_id    uuid not null references auth.users(id) on delete cascade,
     device_id  text not null,
     ip         text not null,
     seen_at    timestamptz not null default now(),

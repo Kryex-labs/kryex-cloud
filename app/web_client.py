@@ -118,7 +118,7 @@ def web_presence(body: PresenceBody):
     from .main import db
     with db() as con:
         con.run("""insert into kryex.web_presence (user_id, device_id, ip, seen_at)
-                   select p.user_id, :d, :ip, now() from kryex.profiles p where p.user_id = cast(:u as uuid)
+                   select u.id, :d, :ip, now() from auth.users u where u.id = cast(:u as uuid)
                    on conflict (user_id, device_id) do update set ip = excluded.ip, seen_at = excluded.seen_at""",
                 u=uid, d=did, ip=ip)
     return {"ok": True}
