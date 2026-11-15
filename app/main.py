@@ -1152,6 +1152,8 @@ from . import edge_guard as _edge_guard  # noqa: E402
 app.include_router(_edge_guard.router)        # /v1/edge/guard: kryexlabs.com checks its public API calls here
 from . import web_client as _web_client  # noqa: E402
 app.include_router(_web_client.router)        # /web/presence: kryex-web reports the person's browser (migration 079)
+from . import web_github as _web_github  # noqa: E402
+app.include_router(_web_github.router)        # /web/github/repos, /web/git/github/...: GitHub for web machines (no token on the machine)
 
 from . import background as _background  # noqa: E402
 # /internal/tasks/notify + /internal/jobs/<name>: Cloud Tasks / Cloud Scheduler on Cloud Run
