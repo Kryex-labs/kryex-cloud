@@ -1378,7 +1378,11 @@ def oauth_init(body: OAuthInitBody, request: Request = None):
                            s=body.state) if body.state else []
         state = body.state if existing else secrets.token_urlsafe(24)
         if not existing:
-            con.run("insert into kryex.pending_auth_sessions(state) values (:s)", s=state)
+            # A sign-in minted here is tied to whoever started it, like /auth/session/init's (migration 076): before,
+            # this path made unbound states, so someone could start one, send a victim the provider's link and
+            # collect the victim's session by polling.
+            con.run("insert into kryex.pending_auth_sessions(state, creator_net) values (:s, :n)",
+                    s=state, n=_net(_request_ip(request)))
 
     if _direct_oauth_enabled(provider):
         cfg = _DIRECT_OAUTH[provider]

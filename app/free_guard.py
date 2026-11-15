@@ -47,8 +47,10 @@ DEFAULTS = {"per_minute": 60, "per_hour": 600, "flood_refusals": 30, "pause_hour
             "pause_top_usd": 150, "everyday_only_usd": 250, "base_users": 5, "top_models": ["opus"],
             "signin_per_10min": 150, "new_free_per_network_day": 3, "new_free_per_domain_day": 3, "trusted_networks": [], "block_hosting_signups": 1, "block_hosting_calls": 1,
             "hosting_extra_networks": [], "new_domain_days": 90, "trusted_email_domains": [],
-            "refused_per_minute": 300, "auto_block_hours": 1, "coupon_tries_per_hour": 10}
-LIMITS = {"per_minute": (10, 10_000), "per_hour": (60, 100_000), "flood_refusals": (5, 10_000), "pause_hours": (1, 72),
+            "refused_per_minute": 300, "auto_block_hours": 1, "coupon_tries_per_hour": 10,
+            "free_accounts_per_network_hour": 10, "voice_per_minute": 60, "voice_per_hour": 1500}
+LIMITS = {"free_accounts_per_network_hour": (0, 100_000), "voice_per_minute": (5, 10_000), "voice_per_hour": (30, 100_000),
+          "per_minute": (10, 10_000), "per_hour": (60, 100_000), "flood_refusals": (5, 10_000), "pause_hours": (1, 72),
           "pause_top_usd": (0, 1_000_000), "everyday_only_usd": (0, 1_000_000), "base_users": (0, 100_000),
           "signin_per_10min": (10, 100_000), "new_free_per_network_day": (0, 100_000), "new_free_per_domain_day": (0, 100_000), "block_hosting_signups": (0, 1), "block_hosting_calls": (0, 1), "new_domain_days": (0, 3650),
           "refused_per_minute": (50, 100_000), "auto_block_hours": (1, 720), "coupon_tries_per_hour": (3, 1_000)}
@@ -163,6 +165,7 @@ def check_call(con, user_id: str, model_key: str, ip: str, side_model: str, name
             return
         cfg = settings(con)
         _circuit(con, cfg, model_key, side_model, names)
+        _network_accounts(con, cfg, user_id, ip)
         n = _bump(con, [(f"m:{user_id}", _MIN), (f"h:{user_id}", _HOUR)])
     except HTTPException:
         raise
@@ -195,6 +198,52 @@ def check_call(con, user_id: str, model_key: str, ip: str, side_model: str, name
         log.warning("flood check skipped for %s: %s", user_id, e)
     raise HTTPException(429, detail={"code": "rate_limited", "retry_after": retry, "message": msg},
                         headers={"Retry-After": str(retry)})
+
+
+def _network_accounts(con, cfg: dict, user_id: str, ip: str) -> None:
+    """Many different free accounts using the free models from one network (/24, /64) in the same hour: what a proxy
+    pooling farmed accounts looks like, and what the sign-up rules can't see once the accounts exist (made before a rule,
+    or one at a time). The first free_accounts_per_network_hour (10) accounts of the hour carry on; one more gets a
+    429 until the hour turns. Staff-trusted networks (an office, a university) are never counted."""
+    lim = cfg.get("free_accounts_per_network_hour") or 0
+    if not lim or not ip or trusted(con, ip):
+        return
+    from . import free_access as _free_access
+    if _free_access.in_networks(ip, cfg.get("trusted_networks") or []):
+        return
+    net = _free_access.network_prefix(ip)
+    if not net:
+        return
+    me = f"na:{net}:{user_id}"
+    r = con.run("""select count(*) filter (where key = :me), count(*) from kryex.rate_counters
+                    where key like :p and bucket = date_trunc('hour', now())""", me=me, p=f"na:{net}:%")
+    mine, total = int(r[0][0] or 0), int(r[0][1] or 0)
+    if not mine and total >= lim:
+        now = _now()
+        retry = int(((now.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)) - now).total_seconds()) + 1
+        log.warning("free guard: %s accounts already on network %s this hour; refused %s", total, net, user_id)
+        raise HTTPException(429, detail={"code": "rate_limited", "retry_after": retry, "reason": "network_accounts",
+                                         "message": (f"Too many different accounts are using Kryex's free models from this "
+                                                     f"network right now. Please wait {retry} seconds (about "
+                                                     f"{max(1, retry // 60)} minutes), or keep going right away with your "
+                                                     f"own model or API key (Settings → Models). Working from an office "
+                                                     f"or campus? Email support@kryexlabs.com and we'll trust your network.")},
+                            headers={"Retry-After": str(retry)})
+    _bump(con, [(me, _HOUR)])
+
+
+def voice_check(con, user_id: str, ip: str) -> None:
+    """Before a voice-dictation chunk (Kryex pays for transcription): an account whose free models are off, or a blocked
+    or hosting network, gets nothing; everyone is paced (voice_per_minute / voice_per_hour). Raises 403/429."""
+    from . import free_access as _free_access
+    _free_access.gate(con, user_id, ip)
+    cfg = settings(con)
+    n = _bump(con, [(f"vm:{user_id}", _MIN), (f"vh:{user_id}", _HOUR)])
+    if n.get(f"vm:{user_id}", 0) > cfg["voice_per_minute"] or n.get(f"vh:{user_id}", 0) > cfg["voice_per_hour"]:
+        retry = 61 - _now().second if n.get(f"vh:{user_id}", 0) <= cfg["voice_per_hour"] else 3600
+        raise HTTPException(429, detail={"code": "quota_exceeded", "retry_after": retry,
+                                         "message": f"Voice dictation is busy for this account. Please wait {retry} seconds."},
+                            headers={"Retry-After": str(retry)})
 
 
 def _pause(con, who: dict, ip: str, cfg: dict) -> None:

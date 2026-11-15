@@ -52,9 +52,15 @@ import os
 import re
 
 import requests
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Body, Depends, HTTPException, Request
 
-from .gateway import license_user
+from .gateway import license_user, _client_ip
+from .main import db
+from . import free_guard as _free_guard
+
+# One dictation chunk is a few seconds of compressed audio (tens of KB). Groq takes up to 25 MB; nobody dictates that in
+# one chunk, and a body that size is someone using Kryex's transcription as a free service.
+_MAX_AUDIO_B64 = 6_000_000            # characters of base64 (~4.5 MB of audio)
 
 router = APIRouter()
 
@@ -155,7 +161,8 @@ def _groq_error_code(status: int, body: dict) -> str:
 
 
 @router.post("/v1/voice/transcribe")
-async def voice_transcribe(request: Request, user: dict = Depends(license_user)):
+def voice_transcribe(request: Request, body: dict = Body(...), user: dict = Depends(license_user)):
+    # A plain (sync) route: FastAPI runs it on a worker thread, so the call to Groq never stalls the server.
     api_key = os.environ.get("POOL_GROQ_KEY", "")
     if not api_key:
         # Config gap on OUR side — tell the truth rather than a generic 500,
@@ -165,11 +172,19 @@ async def voice_transcribe(request: Request, user: dict = Depends(license_user))
             "message": "Voice dictation isn't configured on this server yet.",
         })
 
-    body = await request.json()
+    if not isinstance(body, dict):
+        raise HTTPException(400, "The request body must be a JSON object.")
     audio_b64 = str(body.get("audio_b64") or "")
     mime = str(body.get("mime") or "audio/webm")
     if not audio_b64:
         raise HTTPException(400, "audio_b64 is required")
+    if len(audio_b64) > _MAX_AUDIO_B64:
+        raise HTTPException(413, detail={"code": "audio_too_large",
+                                         "message": "That recording is too long for one dictation chunk."})
+    # Kryex pays for this: an account whose free models are off (or a blocked / hosting network) gets nothing, and
+    # every account is paced (app/free_guard.py voice_check).
+    with db() as con:
+        _free_guard.voice_check(con, user["sub"], _client_ip(request))
 
     try:
         audio_bytes = base64.b64decode(audio_b64)

@@ -25,6 +25,7 @@ import jwt
 import requests
 from fastapi import APIRouter, Depends, HTTPException, Header, Request
 from fastapi.responses import JSONResponse, StreamingResponse
+from starlette.concurrency import run_in_threadpool
 
 from .main import PUB_KEY_PEM, db, decode_license
 from . import quota as _quota
@@ -534,6 +535,14 @@ def request_access(body: dict, user: dict = Depends(license_user)):
 @router.post("/v1/chat/completions")
 async def chat_completions(request: Request, user: dict = Depends(license_user)):
     body = await request.json()
+    if not isinstance(body, dict):
+        raise HTTPException(400, "The request body must be a JSON object.")
+    # Everything below talks to the database and the model's provider with blocking calls (a whole non-streamed answer
+    # can take minutes): run it on a worker thread so one slow call never stalls every other request on this instance.
+    return await run_in_threadpool(_chat_completions, request, body, user)
+
+
+def _chat_completions(request: Request, body: dict, user: dict):
     model_key = str(body.get("model") or "")
     user_id   = user["sub"]
 
@@ -567,6 +576,7 @@ async def chat_completions(request: Request, user: dict = Depends(license_user))
             # Pace, floods and the free plan's daily circuit breaker (app/free_guard.py): 429 with a plain message.
             _free_guard.check_call(con, user_id, model_key, _client_ip(request), FREE_SIDE_MODEL,
                                    {r[0]: r[1] for r in allowed if _is_free_model(r[10])})
+            _free_context_check(con, user_id, body)
         api_key, extra_headers = _open_model_secrets(con, model_key, api_key, extra_headers)
 
         # Which limit governs this model (most specific wins): the admin's per-user override, the
@@ -625,7 +635,7 @@ async def chat_completions(request: Request, user: dict = Depends(license_user))
         return _proxy_openai(body, base_url, upstream_model, api_key,
                              user_id, model_key, t0, quota_info, extra_headers=extra_headers,
                              azure=(kind == "azure-openai"), api_version=api_version, breakdown=bd,
-                             effort=effort)
+                             effort=effort, kryex_paid=_is_free_model(model_org))
     except HTTPException as e:
         # The provider refused for Kryex's own account (usage / credit limits): the person can't fix that, so the error
         # says what still works right now on another provider, for the app to offer.
@@ -633,6 +643,71 @@ async def chat_completions(request: Request, user: dict = Depends(license_user))
             alts = _working_alternatives(user_id, model_key, base_url)
             raise HTTPException(502, f"{e.detail} | kryex_alternatives: {json.dumps(alts)}")
         raise
+
+
+# ── What a call to a model Kryex pays for may carry ──────────────────────────
+# The OpenAI-compatible path used to forward the client's body as-is. On a model Kryex pays for that let a caller ask
+# the provider for things billed to Kryex but invisible to the token count: n=50 answers, OpenRouter's paid web-search
+# plugin or a fallback list of pricier models, OpenAI's priority tier, storing the conversation on Kryex's account.
+# Only the fields a chat needs go up (everything Kryex Code sends is here); the org's own models are left as they were.
+_PAID_FIELDS = frozenset({
+    "model", "messages", "stream", "stream_options", "tools", "tool_choice", "parallel_tool_calls",
+    "max_tokens", "max_completion_tokens", "temperature", "top_p", "stop", "seed", "presence_penalty",
+    "frequency_penalty", "response_format", "logprobs", "top_logprobs", "user", "session_id", "prompt_cache_key",
+})
+
+
+def _paid_body(body: dict) -> dict:
+    return {k: v for k, v in body.items() if k in _PAID_FIELDS}
+
+
+def _prompt_tokens_estimate(body: dict) -> int:
+    """The prompt's text size in tokens (characters / 4, the desktop's own estimator): message text plus tool
+    definitions. Images are left out (a picture's base64 is not its token cost). Never raises."""
+    try:
+        n = 0
+        for m in body.get("messages") or []:
+            if not isinstance(m, dict):
+                continue
+            n += _text_len(m.get("content"))
+            for tc in m.get("tool_calls") or []:
+                if isinstance(tc, dict):
+                    n += len(json.dumps(tc.get("function") or {}))
+        if body.get("tools"):
+            n += len(json.dumps(body.get("tools")))
+        return n // 4
+    except Exception:
+        return 0
+
+
+# How far over the free plan's context window a prompt may be before it is refused: the app compresses relative to the
+# window with the same estimator, so a normal conversation never gets near this. Background work (a compression call
+# carries the whole conversation) gets more room.
+_CONTEXT_SLACK, _CONTEXT_SLACK_SIDE = 1.3, 2.5
+
+
+def _free_context_check(con, user_id: str, body: dict) -> None:
+    """A free-plan account on Kryex's free models: the context window the model list advertises (FREE_CONTEXT_CAP, or
+    the person's own context_window Kryex set) is also enforced here -- before, an edited client could send a prompt
+    the size of the model's full window. Refused with the provider's own "prompt is too long" wording, which Kryex Code
+    answers by compressing and retrying. Org members are never affected. Never raises anything but that 400."""
+    if not FREE_CONTEXT_CAP:
+        return
+    try:
+        r = con.run("""select coalesce(org_id::text, ''), settings->'kryex_code'->>'context_window' from kryex.profiles
+                        where user_id = cast(:u as uuid)""", u=user_id)
+        if not r or r[0][0] != _policy.FREE_ORG:
+            return
+        own = int(r[0][1]) if str(r[0][1] or "").isdigit() else 0
+        cap = max(FREE_CONTEXT_CAP, own)
+        side = str(body.get("kryex_call") or "") in ("side", "subagent")
+        est = _prompt_tokens_estimate(body)
+    except Exception as e:
+        log.info("free context check skipped: %s", e)
+        return
+    if est > cap * (_CONTEXT_SLACK_SIDE if side else _CONTEXT_SLACK):
+        raise HTTPException(400, f"Upstream error 400: prompt is too long: about {est} tokens, but the maximum context "
+                                 f"length on Kryex's free plan is {cap} tokens. Compress the conversation and try again.")
 
 
 # ── Effort levels ────────────────────────────────────────────────────────────
@@ -1141,8 +1216,10 @@ def _record(user_id, model_key, tin, tout, t0, status="ok", bd=None, cached=None
             # Charge whichever layer governs this model: the user's override, the model's org
             # default, or the overall pool -- never two of them (app/quota.py).
             _quota.charge(con, user_id, model_key, tin + tout)
-    except Exception:
-        pass   # accounting must never break a completion
+    except Exception as e:
+        # Accounting must never break a completion -- but a call that wasn't booked is free usage nobody sees: say so.
+        log.warning("usage NOT recorded user=%s model=%s in=%s out=%s status=%s: %s: %s",
+                    user_id, model_key, tin, tout, status, e.__class__.__name__, e)
     if status == "ok":
         _model_health.note_success(db, model_key)
 
@@ -1254,15 +1331,51 @@ def _upstream_error(r) -> HTTPException:
 
 
 # ── OpenAI-compatible upstream: pure passthrough ─────────────────────────────
+def _stream_text_chars(ev: dict) -> int:
+    """Characters of answer in one streamed chunk (text, thinking, tool-call arguments): what an output estimate is
+    made of when the provider never reports usage (the client hung up, or the provider doesn't send it)."""
+    n = 0
+    for ch in ev.get("choices") or []:
+        d = (ch or {}).get("delta") or {}
+        if not isinstance(d, dict):
+            continue
+        for k in ("content", "reasoning_content", "reasoning"):
+            v = d.get(k)
+            if isinstance(v, str):
+                n += len(v)
+        for tc in d.get("tool_calls") or []:
+            f = (tc or {}).get("function") or {}
+            if isinstance(f, dict):
+                n += len(str(f.get("arguments") or "")) + len(str(f.get("name") or ""))
+    return n
+
+
+def _usage_option_refused(r) -> bool:
+    """A provider that rejects stream_options (older Azure api-versions, a few self-hosted servers): 400/422 naming it."""
+    try:
+        return r.status_code in (400, 422) and "stream_options" in (r.text or "")
+    except Exception:
+        return False
+
+
 def _proxy_openai(body, base_url, upstream_model, api_key, user_id, model_key, t0,
                   quota_info=None, extra_headers=None, azure=False, api_version="", breakdown=None,
-                  effort=None):
-    up_body = dict(body)
+                  effort=None, kryex_paid=False):
+    up_body = _paid_body(body) if kryex_paid else dict(body)
     up_body["model"] = upstream_model
+    stream = bool(up_body.get("stream"))
+    # Every stream asks the provider for its token count: without it the call was booked as prompt-only (a client
+    # that leaves include_usage out paid nothing for the answer). The usage chunk goes to a client that didn't ask
+    # for it only when it also carries answer text.
+    client_wants_usage = bool((body.get("stream_options") or {}).get("include_usage")) if isinstance(body.get("stream_options"), dict) else False
+    asked_usage = False
+    if stream and not client_wants_usage:
+        up_body["stream_options"] = {**(up_body.get("stream_options") if isinstance(up_body.get("stream_options"), dict) else {}),
+                                     "include_usage": True}
+        asked_usage = True
     plain_body = up_body                      # what goes up if the effort fields are refused
     if effort and effort["fields"]:
         up_body = {**up_body, **effort["fields"]}
-    stream = bool(up_body.get("stream"))
     base = base_url.rstrip("/")
     if azure:
         # Azure OpenAI: the model is a DEPLOYMENT in the URL, the key goes in `api-key`, and an
@@ -1279,8 +1392,17 @@ def _proxy_openai(body, base_url, upstream_model, api_key, user_id, model_key, t
     try:
         r = requests.post(url, headers=headers,
                           json=up_body, stream=stream, timeout=_UPSTREAM_TIMEOUT, allow_redirects=False)
+        if asked_usage and _usage_option_refused(r):
+            # This provider won't take stream_options: send what the client sent (output is estimated instead).
+            asked_usage = False
+            up_body = {k: v for k, v in up_body.items() if k != "stream_options"}
+            plain_body = {k: v for k, v in plain_body.items() if k != "stream_options"}
+            r.close()
+            r = requests.post(url, headers=headers,
+                              json=up_body, stream=stream, timeout=_UPSTREAM_TIMEOUT, allow_redirects=False)
         if _effort_refused(effort, r):
             _note_effort_refused(effort, r)
+            r.close()
             r = requests.post(url, headers=headers,
                               json=plain_body, stream=stream, timeout=_UPSTREAM_TIMEOUT, allow_redirects=False)
     except requests.RequestException as e:
@@ -1309,6 +1431,7 @@ def _proxy_openai(body, base_url, upstream_model, api_key, user_id, model_key, t
 
     def pump():
         tin = tout = 0
+        out_chars = 0
         cached = None
         cache_write = None
         cost = cost_src = None
@@ -1318,10 +1441,19 @@ def _proxy_openai(body, base_url, upstream_model, api_key, user_id, model_key, t
                 if not line:
                     yield b"\n"
                     continue
+                if line.startswith(b"data: ") and b'"choices"' in line:
+                    try:
+                        out_chars += _stream_text_chars(json.loads(line[6:]))
+                    except Exception:
+                        pass
                 # Track usage from the final chunk when the provider sends it.
                 if line.startswith(b"data: ") and b'"usage"' in line:
                     try:
                         ev = json.loads(line[6:])
+                        if asked_usage and not ev.get("choices") and isinstance(ev.get("usage"), dict):
+                            hide = True               # the gateway asked for this chunk, the client didn't
+                        else:
+                            hide = False
                         u = ev.get("usage") or {}
                         tin  = int(u.get("prompt_tokens") or tin)
                         tout = int(u.get("completion_tokens") or tout)
@@ -1334,6 +1466,8 @@ def _proxy_openai(body, base_url, upstream_model, api_key, user_id, model_key, t
                         _cu, _cs = _reported_cost(u, base_url)
                         if _cu is not None:
                             cost, cost_src = _cu, _cs
+                        if hide:
+                            continue
                         if isinstance(ev.get("usage"), dict) and any(k in ev["usage"] for k in _PRIVATE_USAGE_KEYS):
                             ev["usage"] = _client_usage(ev["usage"])
                             line = b"data: " + json.dumps(ev).encode()
@@ -1362,8 +1496,16 @@ def _proxy_openai(body, base_url, upstream_model, api_key, user_id, model_key, t
                     yield _effort_event(effort)
                 yield b"data: [DONE]\n\n"
         finally:
+            # The client hung up, or the provider never sent usage: book what was streamed (characters / 4) rather than
+            # nothing -- before, an answer cut off before its last chunk cost the person zero output tokens.
             if tin == 0:
                 tin = _est(body.get("messages"))
+            if tout == 0 and out_chars:
+                tout = max(1, out_chars // 4)
+            try:
+                r.close()                     # stop reading: the provider stops generating for a client that left
+            except Exception:
+                pass
             _record(user_id, model_key, tin, tout, t0, bd=breakdown, cached=cached,
                     cache_write=cache_write, cost=cost, cost_source=cost_src)
     return StreamingResponse(pump(), media_type="text/event-stream")
@@ -1810,6 +1952,7 @@ def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
 
     def pump():
         tin = tout = cached = wrote = 0
+        out_chars = 0                     # answer + thinking + tool input seen so far (for an estimate if cut off)
         wrote_1h = None
         stop_reason = "end_turn"
         # index (Anthropic's content-block index) -> {"tool_call_index": N}.
@@ -1835,6 +1978,8 @@ def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
                     continue
                 et = ev.get("type")
                 _d = ev.get("delta") or {}
+                if et == "content_block_delta" and isinstance(_d, dict):
+                    out_chars += len(str(_d.get("text") or _d.get("thinking") or _d.get("partial_json") or ""))
                 if (show_thinking and et == "content_block_delta" and _d.get("type") == "thinking_delta"
                         and _d.get("thinking")):
                     # Readable thinking for an app that shows it, in order with the reply.
@@ -1899,6 +2044,15 @@ def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
                 yield _effort_event(effort)
             yield b"data: [DONE]\n\n"
         finally:
+            # Cut off before message_delta (the client hung up): the output so far, estimated, instead of nothing.
+            if tout == 0 and out_chars:
+                tout = max(1, out_chars // 4)
+            if tin == 0:
+                tin = _est(body.get("messages"))
+            try:
+                r.close()
+            except Exception:
+                pass
             _record(user_id, model_key, tin, tout, t0, bd=breakdown, cached=cached, cache_write=wrote,
                     cache_write_1h=wrote_1h)
             _log_anthropic_cache(model_key, tin, cached, wrote, tout)
@@ -2153,6 +2307,7 @@ def _proxy_gemini(body, base_url, upstream_model, api_key, user_id, model_key, t
 
     def pump():
         tin = tout = 0
+        out_chars = 0
         tool_idx = 0
         saw_tool_call = False
         finish_reason_seen = None
@@ -2177,6 +2332,7 @@ def _proxy_gemini(body, base_url, upstream_model, api_key, user_id, model_key, t
                         finish_reason_seen = fr
                     parts = ((cand.get("content") or {}).get("parts")) or []
                     for p in parts:
+                        out_chars += len(str(p.get("text") or "")) + (len(json.dumps(p["functionCall"])) if p.get("functionCall") else 0)
                         if p.get("thought"):
                             if show_thinking and p.get("text"):
                                 last_keepalive = time.time()
@@ -2219,6 +2375,14 @@ def _proxy_gemini(body, base_url, upstream_model, api_key, user_id, model_key, t
                 yield _effort_event(effort)
             yield b"data: [DONE]\n\n"
         finally:
+            if tin == 0:
+                tin = _est(body.get("messages"))
+            if tout == 0 and out_chars:
+                tout = max(1, out_chars // 4)
+            try:
+                r.close()
+            except Exception:
+                pass
             _record(user_id, model_key, tin, tout, t0, bd=breakdown)
     return StreamingResponse(pump(), media_type="text/event-stream")
 
