@@ -50,6 +50,8 @@ _NAME = re.compile(r"^[A-Za-z0-9._-]{1,100}$")
 UPSTREAM_TIMEOUT = (10, 600)               # connect, read (a 10-minute git operation at most)
 MAX_REPOS = 500
 MAX_CONCURRENT = 3                         # git operations per person at once (per server instance)
+# The daily cap counts bytes as they flow, across the person's concurrent operations, failures included
+# (per server instance; several instances can each run up to MAX_CONCURRENT).
 DAILY_BYTES = int(os.environ.get("KRYEX_WEB_GIT_DAILY_BYTES", str(5 * 1024 ** 3)))   # both ways, per person per day
 PRESENCE_WINDOW_S = 24 * 3600              # the person's browser seen today
 BROKER_SKEW_S = 120
@@ -342,6 +344,26 @@ def _audit(who: dict, repo: str, service: str, result: str, up: int = 0, down: i
         log.info("git audit skipped: %s", e)
 
 
+_flowing: dict = {}          # user id -> bytes moved by their operations still running (this instance)
+
+
+def _flow(uid: str, n: int) -> int:
+    """Add n bytes to the person's running operations; their total so far today (counted + running)."""
+    with _lock:
+        _flowing[uid] = _flowing.get(uid, 0) + n
+        return _flowing[uid]
+
+
+def _settle(uid: str, n: int) -> None:
+    """An operation ended: its bytes leave the running total and are charged to today (failed ones too)."""
+    with _lock:
+        _flowing[uid] = max(0, _flowing.get(uid, 0) - n)
+    try:
+        _add_bytes(uid, n)
+    except Exception as e:
+        log.info("git byte accounting skipped: %s", e)
+
+
 def _enter(uid: str) -> bool:
     with _lock:
         if _busy.get(uid, 0) >= MAX_CONCURRENT:
@@ -387,10 +409,12 @@ def parse_ref_commands(head: bytes) -> tuple[list, bool]:
     return cmds, False
 
 
-async def _proxy(request: Request, owner: str, repo_name: str, service: str, url: str, method: str):
-    repo = _canon(f"{owner}/{repo_name}")
+async def _proxy(request: Request, owner: str, repo_name: str, service: str, method: str):
+    repo = _canon(f"{owner}/{repo_name}")        # the ONE name: checked against the grant and fetched upstream
     if not repo:
         return _refuse(404, "Not Found")
+    url = (f"{GITHUB}/{repo}.git/info/refs?service={service}" if method == "GET"
+           else f"{GITHUB}/{repo}.git/{service}")
     who = await anyio.to_thread.run_sync(machine_user, request)
     push = service == "git-receive-pack"
     grant = await anyio.to_thread.run_sync(_grant_for, who, repo)
@@ -403,8 +427,8 @@ async def _proxy(request: Request, owner: str, repo_name: str, service: str, url
         return _refuse(403, f"{repo} is read-only on this cloud machine. The person can allow pushing in the Code tab "
                             f"on app.kryexlabs.com.")
     used = await anyio.to_thread.run_sync(_bytes_today, who["user_id"])
-    remaining = DAILY_BYTES - used
-    if remaining <= 0:
+    over = lambda: used + _flow(who["user_id"], 0) > DAILY_BYTES   # counted today + everything running right now
+    if over():
         return _refuse(429, "Today's GitHub transfer limit on Kryex web is used up. It resets at midnight UTC.")
     token = await anyio.to_thread.run_sync(github_token, who["user_id"])
     if not _enter(who["user_id"]):
@@ -434,6 +458,7 @@ async def _proxy(request: Request, owner: str, repo_name: str, service: str, url
         def body_iter():
             if head:
                 sent["up"] += len(head)
+                _flow(who["user_id"], len(head))
                 yield head
             while True:
                 try:
@@ -441,7 +466,8 @@ async def _proxy(request: Request, owner: str, repo_name: str, service: str, url
                 except StopAsyncIteration:
                     return
                 sent["up"] += len(chunk)
-                if sent["up"] > remaining:
+                _flow(who["user_id"], len(chunk))
+                if over():
                     raise IOError("daily transfer limit reached")
                 yield chunk
 
@@ -453,6 +479,7 @@ async def _proxy(request: Request, owner: str, repo_name: str, service: str, url
             r = await anyio.to_thread.run_sync(call)
         except Exception as e:
             _leave(who["user_id"])
+            await anyio.to_thread.run_sync(_settle, who["user_id"], sent["up"])
             await anyio.to_thread.run_sync(_audit, who, repo, service, f"error:{type(e).__name__}", sent["up"])
             return _refuse(502, "GitHub couldn't be reached, or today's transfer limit was reached.")
     except BaseException:
@@ -461,6 +488,7 @@ async def _proxy(request: Request, owner: str, repo_name: str, service: str, url
     if r.status_code in (401, 403) or 300 <= r.status_code < 400 or r.status_code == 404:
         r.close()
         _leave(who["user_id"])
+        await anyio.to_thread.run_sync(_settle, who["user_id"], sent["up"])
         await anyio.to_thread.run_sync(_audit, who, repo, service, f"upstream_{r.status_code}", sent["up"])
         if r.status_code == 404:
             return _refuse(404, f"{repo} isn't available to Kryex. Install the Kryex GitHub App on it ({INSTALL_URL}).")
@@ -475,17 +503,19 @@ async def _proxy(request: Request, owner: str, repo_name: str, service: str, url
                 if not c:
                     continue
                 sent["down"] += len(c)
-                if sent["up"] + sent["down"] > remaining:
+                _flow(who["user_id"], len(c))
+                if over():
+                    sent["capped"] = True
                     break
                 yield c
         finally:
             r.close()
             _leave(who["user_id"])
+            _settle(who["user_id"], sent["up"] + sent["down"])
             try:
-                _add_bytes(who["user_id"], sent["up"] + sent["down"])
-                _audit(who, repo, service, "ok" if sent["up"] + sent["down"] <= remaining else "cap_reached", sent["up"], sent["down"])
+                _audit(who, repo, service, "cap_reached" if sent.get("capped") else "ok", sent["up"], sent["down"])
             except Exception as e:
-                log.info("git accounting skipped: %s", e)
+                log.info("git audit skipped: %s", e)
     return StreamingResponse(relay(), status_code=r.status_code, headers=keep)
 
 
@@ -493,13 +523,11 @@ async def _proxy(request: Request, owner: str, repo_name: str, service: str, url
 async def web_git_refs(owner: str, repo: str, request: Request, service: str = ""):
     if service not in ("git-upload-pack", "git-receive-pack"):
         return _refuse(403, "Only git smart HTTP is supported (no LFS on Kryex web yet).")
-    name = repo[:-4] if repo.endswith(".git") else repo
-    return await _proxy(request, owner, name, service, f"{GITHUB}/{owner}/{name}.git/info/refs?service={service}", "GET")
+    return await _proxy(request, owner, repo, service, "GET")
 
 
 @router.post("/web/git/github/{owner}/{repo}/{service}")
 async def web_git_pack(owner: str, repo: str, service: str, request: Request):
     if service not in ("git-upload-pack", "git-receive-pack"):
         return _refuse(404, "Not Found")
-    name = repo[:-4] if repo.endswith(".git") else repo
-    return await _proxy(request, owner, name, service, f"{GITHUB}/{owner}/{name}.git/{service}", "POST")
+    return await _proxy(request, owner, repo, service, "POST")
