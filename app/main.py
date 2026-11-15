@@ -575,6 +575,8 @@ class SignupRequestBody(BaseModel):
     # A caller that still passes a password up front (kept for backward
     # compatibility) works exactly as before.
     password: str = ""
+    # Cloudflare Turnstile token from the sign-up page (app/turnstile.py); required once the keys are set.
+    turnstile_token: str = ""
 
 
 # ── Signup OTP cache ─────────────────────────────────────────────────────────
@@ -715,6 +717,16 @@ def signup_request(body: SignupRequestBody, request: Request = None):
         with db() as con:
             _free_guard.check_signin(con, ip)
     _signup_rate_check(request, email)
+    # A real person on the sign-up page passes Cloudflare Turnstile; a script doesn't (app/turnstile.py, off until the
+    # keys are set). Older Kryex Code versions' built-in sign-up form can't show it: they're sent to the browser page.
+    from . import turnstile as _turnstile
+    if _turnstile.enabled():
+        ok, why = _turnstile.verify(body.turnstile_token, ip if real_ip else "")
+        if not ok:
+            if not body.turnstile_token:
+                _reject_signup(403, "To create your account, click Sign in in Kryex Code and choose Sign up: the "
+                                    "sign-up page opens in your browser.")
+            _reject_signup(403, "The security check didn't pass. Please try again on the sign-up page.")
     if body.password and len(body.password) < 8:
         raise HTTPException(422, "password must be at least 8 characters")
     password = body.password or secrets.token_urlsafe(24)
@@ -822,6 +834,7 @@ def license_exchange(body: ExchangeBody | None = None,
         # first sign-in, which is rare.
         _first = not con.run("select 1 from kryex.devices where user_id = cast(:u as uuid) limit 1", u=user["user_id"])
         if _first:
+            _free_access.prefetch_domain_age(con, user.get("email") or "")     # network lookup BEFORE the lock
             con.run("select pg_advisory_lock(hashtext('kryex:first-sign-in'))")
         try:
             _free_access.on_first_sign_in(con, user, device_id, ip, org_id)

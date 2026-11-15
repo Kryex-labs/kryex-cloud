@@ -127,6 +127,18 @@ def _hex_to_rgb(hex_color: str) -> str:
 # next to the redesigned login page. One shared aesthetic across the whole
 # flow — login through verified/error — is what actually makes it read as
 # a designed product instead of several pages bolted together over time.
+def _turnstile_site_key() -> str:
+    from . import turnstile as _ts
+    return _ts.site_key() if _ts.enabled() else ""
+
+
+def _turnstile_script() -> str:
+    """Cloudflare's widget script, only when Turnstile is switched on (app/turnstile.py)."""
+    return ('<script src="https://challenges.cloudflare.com/turnstile/v0/api.js?onload=kxTsReady" async defer></script>'
+            '<script>window.kxTsReady=function(){if(window.__kxTsWanted)window.__kxTsWanted();};</script>'
+            if _turnstile_site_key() else "")
+
+
 def _page(title: str, body: str, accent: str = "#1A6FFF") -> str:
     accent_rgb = _hex_to_rgb(accent)
     return f"""<!DOCTYPE html>
@@ -134,6 +146,7 @@ def _page(title: str, body: str, accent: str = "#1A6FFF") -> str:
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1.0">
 <title>{html.escape(title)} — Kryex</title>
+{_turnstile_script()}
 <style>
   * {{ box-sizing:border-box; margin:0; padding:0; }}
   html, body {{ height:100%; }}
@@ -492,6 +505,7 @@ def auth_login(state: str = Query(default=""), mode: str = Query(default=""), re
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1.0">
 <title>Sign in — Kryex</title>
+{_turnstile_script()}
 <style>
   * {{ box-sizing:border-box; margin:0; padding:0; }}
   html, body {{ height:100%; }}
@@ -655,6 +669,7 @@ def auth_login(state: str = Query(default=""), mode: str = Query(default=""), re
             <span class="field-ico"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="4.5" width="19" height="15" rx="2.5"/><path d="m3 6 9 6.5L21 6"/></svg></span>
             <input type="text" id="f-email" placeholder="you@example.com" autocomplete="off">
           </div>
+          <div id="cf-turnstile" style="display:none;margin:12px 0 4px;min-height:65px;"></div>
           <button type="button" class="primary" id="btn-continue"><span>Continue with email</span><span class="arrow">&rarr;</span></button>
           <div class="msg" id="msg-email"></div>
           {_sso_buttons_html()}
@@ -751,6 +766,25 @@ def auth_login(state: str = Query(default=""), mode: str = Query(default=""), re
   var ANON_KEY = {json.dumps(ANON_KEY)};
   var CLOUD_URL = {json.dumps(KRYEX_CLOUD_URL)};
   var STATE = {json.dumps(state)};
+  // Cloudflare Turnstile on account creation (app/turnstile.py): '' when not switched on.
+  var TS_SITE_KEY = {json.dumps(_turnstile_site_key())};
+  var TS_TOKEN = '', TS_WIDGET = null;
+  function tsShow(on) {{
+    var el = document.getElementById('cf-turnstile');
+    if (!TS_SITE_KEY || !el) return;
+    el.style.display = on ? 'block' : 'none';
+    if (on && TS_WIDGET === null && window.turnstile) {{
+      TS_WIDGET = window.turnstile.render('#cf-turnstile', {{
+        sitekey: TS_SITE_KEY, theme: 'dark',
+        callback: function(t) {{ TS_TOKEN = t; }},
+        'expired-callback': function() {{ TS_TOKEN = ''; }},
+        'error-callback': function() {{ TS_TOKEN = ''; }}
+      }});
+    }}
+  }}
+  function tsReset() {{ TS_TOKEN = ''; if (window.turnstile && TS_WIDGET !== null) window.turnstile.reset(TS_WIDGET); }}
+  // Cloudflare's script loads in the background: draw the widget as soon as it arrives if we're signing up.
+  window.__kxTsWanted = function() {{ if (mode === 'signup') tsShow(true); }};
   var VERIFIED_URL = {json.dumps(verified_url(state))};
   var ERR_WEB = {json.dumps('&web=1' if str(state or '').startswith(WEB_STATE_PREFIX) else '')};
   var SUSPENDED = 'This account is blocked from Kryex, so it can\u2019t sign in. If you have another account, sign in with that one. If you think this is a mistake, write to support@kryexlabs.com.';
@@ -799,6 +833,7 @@ def auth_login(state: str = Query(default=""), mode: str = Query(default=""), re
     $('switch-copy').textContent = m === 'signup' ? 'Already have an account?' : "Don't have an account?";
     $('btn-switch-mode').textContent = m === 'signup' ? 'Sign in' : 'Sign up';
     setMsg($('msg-email'), '', false);
+    tsShow(m === 'signup');
   }}
   $('btn-switch-mode').addEventListener('click', function() {{ setMode(mode === 'signup' ? 'signin' : 'signup'); }});
   if (INITIAL_MODE === 'signup') setMode('signup');
@@ -843,11 +878,16 @@ def auth_login(state: str = Query(default=""), mode: str = Query(default=""), re
         }}
       }} catch (e) {{ /* discovery unavailable: fall through to the normal path */ }}
       if (mode === 'signup') {{
+        if (TS_SITE_KEY && !TS_TOKEN) {{
+          tsShow(true);
+          setMsg(msgEl, 'Please complete the security check above.', false); btn.disabled = false; return;
+        }}
         var r = await fetch(CLOUD_URL + '/signup/request', {{
           method: 'POST', headers: {{'Content-Type':'application/json'}},
-          body: JSON.stringify({{ email: email }})
+          body: JSON.stringify({{ email: email, turnstile_token: TS_TOKEN }})
         }});
         var d = await r.json();
+        tsReset();
         if (!r.ok) {{ setMsg(msgEl, d.detail || 'Sign-up failed', false); btn.disabled = false; return; }}
         $('otp-email').textContent = email;
         setMsg($('msg-otp'), '', false);

@@ -52,6 +52,11 @@ MESSAGES = {
                       " and we'll switch them on."),
     "unofficial_client": ("Kryex's free models work in the Kryex Code app, and this account was created from another "
                           "client. " + _OWN_KEY + " Think this is a mistake? Email " + SUPPORT + "."),
+    "new_domain": ("This account doesn't include Kryex's free models: its email domain was registered only recently. " +
+                   _OWN_KEY + " Company just set up its domain? Email " + SUPPORT + " and we'll switch them on."),
+    "free_domain": ("This account doesn't include Kryex's free models: its email address is on a free domain service. " +
+                    _OWN_KEY + " Sign up with your usual email (Gmail, Outlook, your company's) to get them, or email "
+                    + SUPPORT + "."),
     "same_inbox": ("This account doesn't include Kryex's free models: another Kryex account ({other}) uses the same email "
                    "inbox, and the free models are one account per person. " + _OWN_KEY + " Or sign in with {other} to "
                    "use them. Think this is a mistake? Email " + SUPPORT + "."),
@@ -87,6 +92,8 @@ REASON_LABELS = {"second_account": "Computer already had a free account",
                  "unofficial_client": "Created from a client that isn't Kryex Code",
                  "domain_limit": "Too many new free accounts with one email domain",
                  "same_inbox": "Another account uses the same email inbox",
+                 "new_domain": "Email domain registered recently",
+                 "free_domain": "Email on a free domain service",
                  "hosting_network": "Set up from a cloud server / hosting network",
                  "staff": "Switched off by Kryex Labs",
                  "repeat_accounts": "Kept making new accounts on one computer",
@@ -355,6 +362,59 @@ def _hosting(con, ip: str, when: str = "signup") -> str:
         return ""
 
 
+def _email_domain(email: str) -> str:
+    return (email or "").strip().lower().rsplit("@", 1)[-1] if "@" in (email or "") else ""
+
+
+def _trusted_email_domain(con, email: str) -> bool:
+    """A public mail provider, a design partner's work domain, or a domain staff trust (Free plan safety)."""
+    from . import user_admin as _user_admin, free_guard as _free_guard
+    full = _email_domain(email)
+    base = _base_domain(full)
+    if not full or _user_admin.is_major_mail_domain(full) or _user_admin.is_major_mail_domain(base):
+        return True
+    trusted = {str(d).strip().lower().lstrip("@.") for d in (_free_guard.settings(con).get("trusted_email_domains") or [])}
+    if full in trusted or base in trusted:
+        return True
+    try:
+        from . import partner_groups as _pg
+        return bool(_pg.exempt_work_email(con, email))
+    except Exception:
+        return False
+
+
+def prefetch_domain_age(con, email: str) -> None:
+    """Look the email's domain age up (and cache it) BEFORE the first-sign-in lock, so the decision itself never waits
+    on the network. Never raises."""
+    try:
+        if _trusted_email_domain(con, email):
+            return
+        from . import domain_age as _domain_age
+        _domain_age.registered_at(con, _base_domain(_email_domain(email)))
+    except Exception as e:
+        log.info("domain age prefetch skipped: %s", e)
+
+
+def _untrusted_domain(con, email: str) -> str:
+    """'free_domain' / 'new_domain' when the email's domain is a free domain service or registered less than
+    new_domain_days ago (unknown age never counts), else ''. Reads the cache only."""
+    try:
+        if _trusted_email_domain(con, email):
+            return ""
+        from . import domain_age as _domain_age, free_guard as _free_guard
+        full = _email_domain(email)
+        if _domain_age.free_domain_service(full):
+            return "free_domain"
+        days = int(_free_guard.settings(con).get("new_domain_days", 90) or 0)
+        if days <= 0:
+            return ""
+        age = _domain_age.age_days(con, _base_domain(full), allow_fetch=False)
+        return "new_domain" if age is not None and age < days else ""
+    except Exception as e:
+        log.info("domain check skipped: %s", e)
+        return ""
+
+
 def _same_inbox(con, user_id: str, email: str) -> str:
     """The masked address of an earlier free account that reaches the same inbox as `email` (a.b+x@gmail.com is
     ab@gmail.com) and kept the free models, or ''."""
@@ -403,6 +463,8 @@ def on_first_sign_in(con, user: dict, device_id: str, ip: str, org_id: str) -> s
             reason, other = "same_inbox", _same_inbox(con, uid, email)
         elif ip and _hosting(con, ip):
             reason = "hosting_network"
+        elif email and _untrusted_domain(con, email):
+            reason = _untrusted_domain(con, email)
         elif ip and _network_limit_reached(con, uid, ip):
             reason = "network_limit"
         elif email and _domain_limit_reached(con, uid, email):

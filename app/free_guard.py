@@ -46,11 +46,11 @@ log = logging.getLogger("kryex.free_guard")
 DEFAULTS = {"per_minute": 60, "per_hour": 600, "flood_refusals": 30, "pause_hours": 3,
             "pause_top_usd": 150, "everyday_only_usd": 250, "base_users": 5, "top_models": ["opus"],
             "signin_per_10min": 150, "new_free_per_network_day": 3, "new_free_per_domain_day": 3, "trusted_networks": [], "block_hosting_signups": 1, "block_hosting_calls": 1,
-            "hosting_extra_networks": [],
+            "hosting_extra_networks": [], "new_domain_days": 90, "trusted_email_domains": [],
             "refused_per_minute": 300, "auto_block_hours": 1, "coupon_tries_per_hour": 10}
 LIMITS = {"per_minute": (10, 10_000), "per_hour": (60, 100_000), "flood_refusals": (5, 10_000), "pause_hours": (1, 72),
           "pause_top_usd": (0, 1_000_000), "everyday_only_usd": (0, 1_000_000), "base_users": (0, 100_000),
-          "signin_per_10min": (10, 100_000), "new_free_per_network_day": (0, 100_000), "new_free_per_domain_day": (0, 100_000), "block_hosting_signups": (0, 1), "block_hosting_calls": (0, 1),
+          "signin_per_10min": (10, 100_000), "new_free_per_network_day": (0, 100_000), "new_free_per_domain_day": (0, 100_000), "block_hosting_signups": (0, 1), "block_hosting_calls": (0, 1), "new_domain_days": (0, 3650),
           "refused_per_minute": (50, 100_000), "auto_block_hours": (1, 720), "coupon_tries_per_hour": (3, 1_000)}
 _TTL = 60.0
 _SETTINGS = {"at": 0.0, "v": None}
@@ -79,6 +79,9 @@ def clean(raw) -> dict:
     hx = raw.get("hosting_extra_networks")
     if isinstance(hx, list):                     # CIDR ranges staff treat as hosting (e.g. a VPN provider's)
         out["hosting_extra_networks"] = sorted({str(x).strip().lower()[:64] for x in hx if str(x).strip()})[:500]
+    te = raw.get("trusted_email_domains")
+    if isinstance(te, list):                     # company domains staff vouch for (new domain, team sign-ups)
+        out["trusted_email_domains"] = sorted({str(x).strip().lower().lstrip("@.")[:120] for x in te if str(x).strip()})[:500]
     return out
 
 
