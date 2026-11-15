@@ -470,8 +470,11 @@ def current_tier(con, user_id: str) -> str:
     return rows[0][0] if rows else DEFAULT_TIER
 
 def issue_license(user_id: str, email: str, tier: str,
-                  device_id: str = "", org_id: str = "") -> str:
+                  device_id: str = "", org_id: str = "", client: str = "") -> str:
     """Mint a license JWT.
+
+    `client` = "web" for a verified Kryex web machine (app/web_client.py): signed like every other claim, and the
+    gateway then accepts the licence only from the web machines' NAT.
 
     `device_id` and `org_id` are OPTIONAL and omitted from the token when empty.
     That is what makes this change safe to deploy: a client that does not send a
@@ -513,6 +516,8 @@ def issue_license(user_id: str, email: str, tier: str,
         claims["device_id"] = device_id
     if org_id:
         claims["org_id"] = str(org_id)
+    if client:
+        claims["client"] = client
     return jwt.encode(claims, PRIV_KEY_PEM, algorithm="RS256", headers={"kid": LICENSE_KID})
 
 
@@ -818,7 +823,13 @@ def license_exchange(body: ExchangeBody | None = None,
             pass
         # Kryex accounts work in Kryex Code only: a proxy or script that doesn't present itself as Kryex Code gets no
         # licence at all (app/free_access.py).
-        from . import free_access as _free_access, free_guard as _free_guard
+        from . import free_access as _free_access, free_guard as _free_guard, web_client as _web_client
+        # Kryex on the web (app/web_client.py): a person's cloud machine signs in through our shared NAT, so every
+        # network rule below judges the network of the person's browser instead; the licence says "web" and works
+        # only from the NAT. A web credential from anywhere else, or anything else from the NAT: 403.
+        web_ip = _web_client.exchange_ip(con, user, device_id, b.app_version, ip)
+        if web_ip:
+            ip = web_ip
         _free_guard.check_signin(con, ip)         # one network flooding sign-ins: 429 for a few minutes
         # A verified web machine is recorded as "web", never with its credential.
         b.app_version = _free_access.refuse_other_client(con, user, device_id, b.app_version, ip, org_id)
@@ -917,7 +928,7 @@ def license_exchange(body: ExchangeBody | None = None,
             pass
     return {
         "license": issue_license(user["user_id"], user["email"], tier,
-                                 device_id=device_id, org_id=org_id),
+                                 device_id=device_id, org_id=org_id, client="web" if web_ip else ""),
         "tier": tier,
         "expires_in_hours": LICENSE_TTL_HOURS,
         "device_id": device_id,
@@ -941,7 +952,7 @@ def license_status(request: Request):
     # license_user() itself already raises 403/401 for a suspended profile
     # or a revoked device before returning -- reaching the line below means
     # that already passed, so there is nothing left to re-check here.
-    user = license_user(request.headers.get("authorization") or request.headers.get("Authorization") or "")
+    user = license_user(request, request.headers.get("authorization") or request.headers.get("Authorization") or "")
     return {
         "ok": True,
         "agentic_enabled": bool(user.get("agentic_enabled", True)),
@@ -1139,6 +1150,8 @@ from . import session_shares as _session_shares  # noqa: E402
 app.include_router(_session_shares.router)     # /v1/sessions: Kryex Code shares a session with people (migration 070)
 from . import edge_guard as _edge_guard  # noqa: E402
 app.include_router(_edge_guard.router)        # /v1/edge/guard: kryexlabs.com checks its public API calls here
+from . import web_client as _web_client  # noqa: E402
+app.include_router(_web_client.router)        # /web/presence: kryex-web reports the person's browser (migration 079)
 
 from . import background as _background  # noqa: E402
 # /internal/tasks/notify + /internal/jobs/<name>: Cloud Tasks / Cloud Scheduler on Cloud Run

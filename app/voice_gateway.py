@@ -54,7 +54,7 @@ import re
 import requests
 from fastapi import APIRouter, Body, Depends, HTTPException, Request
 
-from .gateway import license_user, _client_ip
+from .gateway import license_user, _free_caller_ip
 from .main import db
 from . import free_guard as _free_guard
 
@@ -184,7 +184,7 @@ def voice_transcribe(request: Request, body: dict = Body(...), user: dict = Depe
     # Kryex pays for this: an account whose free models are off (or a blocked / hosting network) gets nothing, and
     # every account is paced (app/free_guard.py voice_check).
     with db() as con:
-        _free_guard.voice_check(con, user["sub"], _client_ip(request))
+        _free_guard.voice_check(con, user["sub"], _free_caller_ip(request, user))
 
     try:
         audio_bytes = base64.b64decode(audio_b64)

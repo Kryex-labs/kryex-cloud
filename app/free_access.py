@@ -608,7 +608,10 @@ def gate(con, user_id: str, ip: str) -> None:
         raise HTTPException(403, detail={"code": "free_models_off", "reason": "network_blocked",
                                          "access": "no access to Kryex's free models", "message": MESSAGES["network_blocked"]})
     # A call from a cloud server / hosting network: where proxy servers pooling free accounts run (2026-11-01).
-    if ip and _hosting(con, ip, when="call"):
+    # The Kryex web machines' own address counts as one too (whatever the hosting list says): a web licence is judged
+    # by its person's browser network instead (app/web_client.py), so only something else could arrive with it here.
+    from .web_client import is_egress as _is_web_egress
+    if ip and (_is_web_egress(ip) or _hosting(con, ip, when="call")):
         raise HTTPException(403, detail={"code": "free_models_off", "reason": "hosting_network",
                                          "access": "no access to Kryex's free models",
                                          "message": ("Kryex's free models aren't available from cloud servers or hosting "

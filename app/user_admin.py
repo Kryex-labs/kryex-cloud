@@ -177,7 +177,8 @@ def network_blocked(db, ip: str | None) -> bool:
     """True when every request from this IP is refused (kind 'ip_all', not expired). Never for our own load balancer /
     proxies, even if a row for one exists (blocking it would lock out every user)."""
     from .client_ip import is_trusted_proxy
-    if ip and is_trusted_proxy(ip):
+    from .web_client import is_egress
+    if ip and (is_trusted_proxy(ip) or is_egress(ip)):
         return False
     return _listed(db, "ips_all", ip)
 
@@ -242,6 +243,10 @@ def _audit(con, actor: str, kind: str, p: dict, extra: dict) -> None:
 def _add_block(con, kind: str, value: str, reason: str, actor: str) -> None:
     if not value:
         return
+    if kind in ("ip", "ip_all"):
+        from .web_client import is_egress
+        if is_egress(value):
+            return                    # the Kryex web machines' shared address: never blocked as one person
     con.run("""insert into kryex.blocked_identities (kind, value, reason, created_by)
                values (:k, :v, :r, :by) on conflict (kind, lower(value)) do nothing""",
             k=kind, v=value.strip().lower(), r=reason[:300], by=actor)
@@ -343,6 +348,12 @@ def list_blocks(con) -> list:
 def add_block(con, kind: str, value: str, reason: str, actor: str) -> None:
     if kind not in ("email", "ip", "ip_all", "email_domain") or not (value or "").strip():
         raise HTTPException(422, "kind must be email, ip, ip_all or email_domain, with a value")
+    if kind in ("ip", "ip_all"):
+        from .web_client import is_egress
+        if is_egress(value):
+            raise HTTPException(422, "This is the shared address of every Kryex web user's cloud machine "
+                                     "(app.kryexlabs.com), so blocking it would block all of them. Block the account "
+                                     "instead, or the network its browser uses (its last IP in the device list).")
     if kind == "email_domain":
         value = value.strip().lower().lstrip("@.")
         if "." not in value or value in _MAJOR_MAIL_DOMAINS:
@@ -369,8 +380,13 @@ def block_network(con, ip: str, reason: str, actor: str, hours: float | None = N
     Never blocks our own infrastructure (the load balancer / Google front ends, app/client_ip.py): that would lock out
     every user at once, which is what happened on 2026-11-01 when the auto-blocker blocked 34.107.225.42."""
     from .client_ip import is_trusted_proxy
+    from .web_client import is_egress
     if is_trusted_proxy(ip):
         log.warning("refusing to block %s: it is Kryex's own load balancer / proxy", ip)
+        return False
+    if is_egress(ip):
+        # Every Kryex web user's cloud machine shares this address (app/web_client.py): never one person to block.
+        log.warning("refusing to block %s: it is the Kryex web machines' shared address", ip)
         return False
     rows = con.run("""insert into kryex.blocked_identities (kind, value, reason, created_by, expires_at)
                       values ('ip_all', :v, :r, :by, case when cast(:h as float8) is null then null

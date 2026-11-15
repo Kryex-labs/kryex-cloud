@@ -210,6 +210,9 @@ def _network_accounts(con, cfg: dict, user_id: str, ip: str) -> None:
     lim = cfg.get("free_accounts_per_network_hour") or 0
     if not lim or not ip or trusted(con, ip):
         return
+    from .web_client import is_egress
+    if is_egress(ip):
+        return              # web machines are counted by their person's browser network (gateway._free_caller_ip)
     from . import free_access as _free_access
     if _free_access.in_networks(ip, cfg.get("trusted_networks") or []):
         return
@@ -470,6 +473,9 @@ def note_refused(db, ip: str) -> None:
     threshold scales with instances; that is fine. Never raises."""
     if not ip:
         return
+    from .web_client import is_egress
+    if is_egress(ip):
+        return              # every Kryex web user's machine shares this address (app/web_client.py): never counted
     try:
         # Settings are cached in memory (_SETTINGS, 60s); only touch the DB when that cache is cold, so a flood of
         # refusals doesn't add a DB hit per request.

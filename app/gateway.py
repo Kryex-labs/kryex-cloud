@@ -53,8 +53,17 @@ def _client_ip(request) -> str:
     return _real_ip(request)
 
 
+def _free_caller_ip(request, user: dict) -> str:
+    """The address the free plan's network rules judge for a call to one of Kryex's free models: the caller's own --
+    or, for a Kryex web machine (app/web_client.py), its person's browser, seen within 30 minutes (403 otherwise)."""
+    if user.get("client") == "web":
+        from . import web_client as _web_client
+        return _web_client.free_models_ip(user)
+    return _client_ip(request)
+
+
 # ── License auth ─────────────────────────────────────────────────────────────
-def license_user(authorization: str = Header(...)) -> dict:
+def license_user(request: Request, authorization: str = Header(...)) -> dict:
     if not authorization.startswith("Bearer "):
         raise HTTPException(401, "Bearer license required")
     try:
@@ -63,6 +72,11 @@ def license_user(authorization: str = Header(...)) -> dict:
         raise HTTPException(401, "License expired — sign in again")
     except Exception:
         raise HTTPException(401, "Invalid license")
+    # A Kryex web machine's licence works only from the web machines' NAT (app/web_client.py): copied out, worthless.
+    from . import web_client as _web_client
+    web = claims.get("client") == "web"
+    if web:
+        _web_client.check_licence_origin(claims, _client_ip(request))
     # The JWT signature alone only proves the license WAS valid when issued
     # (it's valid for LICENSE_TTL_HOURS = 24h) — it says nothing about
     # whether the account has since been suspended. Suspending someone in
@@ -83,7 +97,10 @@ def license_user(authorization: str = Header(...)) -> dict:
     if _free_access.code_only_enabled() and not _free_access.kryex_code_device(device_id):
         raise HTTPException(403, _free_access.CODE_ONLY_MESSAGE)
     with db() as con:
-        if device_id:
+        if web and device_id:
+            # Same single statement, plus where the person's browser is (app/web_client.py): no extra round trip.
+            rows = con.run(_web_client.WEB_PRESENCE_SQL, uid=claims["sub"], did=device_id)
+        elif device_id:
             rows = con.run(
                 """select p.status, d.revoked_at,
                           p.settings->'kryex_code'->>'local_models_enabled',
@@ -125,6 +142,9 @@ def license_user(authorization: str = Header(...)) -> dict:
     # Column absent/NULL means never restricted -> default true, same as
     # /users/local-models only ever writing the key when disabling.
     claims["local_models_enabled"] = (rows[0][2] != "false")
+    if web:
+        claims["web_ip"] = (rows[0][4] or "") if len(rows[0]) > 4 else ""
+        claims["web_seen_s"] = float(rows[0][5]) if len(rows[0]) > 5 and rows[0][5] is not None else None
     return claims   # sub, email, tier, quota_class, jti, device_id?, org_id?, local_models_enabled
 
 
@@ -572,9 +592,10 @@ def _chat_completions(request: Request, body: dict, user: dict):
         # Kryex's own free models: not for an account whose free models are off, nor from a blocked IP
         # (app/free_access.py). Org members and the person's own models are never affected.
         if _is_free_model(model_org):
-            _free_access.gate(con, user_id, _client_ip(request))
+            free_ip = _free_caller_ip(request, user)
+            _free_access.gate(con, user_id, free_ip)
             # Pace, floods and the free plan's daily circuit breaker (app/free_guard.py): 429 with a plain message.
-            _free_guard.check_call(con, user_id, model_key, _client_ip(request), FREE_SIDE_MODEL,
+            _free_guard.check_call(con, user_id, model_key, free_ip, FREE_SIDE_MODEL,
                                    {r[0]: r[1] for r in allowed if _is_free_model(r[10])})
             _free_context_check(con, user_id, body)
         api_key, extra_headers = _open_model_secrets(con, model_key, api_key, extra_headers)
