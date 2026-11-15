@@ -45,11 +45,11 @@ log = logging.getLogger("kryex.free_guard")
 
 DEFAULTS = {"per_minute": 60, "per_hour": 600, "flood_refusals": 30, "pause_hours": 3,
             "pause_top_usd": 150, "everyday_only_usd": 250, "base_users": 5, "top_models": ["opus"],
-            "signin_per_10min": 150, "new_free_per_network_day": 3, "trusted_networks": [],
+            "signin_per_10min": 150, "new_free_per_network_day": 3, "new_free_per_domain_day": 3, "trusted_networks": [],
             "refused_per_minute": 300, "auto_block_hours": 1, "coupon_tries_per_hour": 10}
 LIMITS = {"per_minute": (10, 10_000), "per_hour": (60, 100_000), "flood_refusals": (5, 10_000), "pause_hours": (1, 72),
           "pause_top_usd": (0, 1_000_000), "everyday_only_usd": (0, 1_000_000), "base_users": (0, 100_000),
-          "signin_per_10min": (10, 100_000), "new_free_per_network_day": (0, 100_000),
+          "signin_per_10min": (10, 100_000), "new_free_per_network_day": (0, 100_000), "new_free_per_domain_day": (0, 100_000),
           "refused_per_minute": (50, 100_000), "auto_block_hours": (1, 720), "coupon_tries_per_hour": (3, 1_000)}
 _TTL = 60.0
 _SETTINGS = {"at": 0.0, "v": None}

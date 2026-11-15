@@ -43,7 +43,7 @@ log = logging.getLogger("kryex.user_admin")
 BAN_DURATION = "876000h"            # ~100 years: Supabase's "banned until"
 
 # ── block list cache ───────────────────────────────────────────────────────
-_CACHE = {"at": 0.0, "emails": set(), "ips": set(), "ips_all": set()}
+_CACHE = {"at": 0.0, "emails": set(), "ips": set(), "ips_all": set(), "email_domains": set()}
 _LOCK = threading.Lock()
 _TTL = 60.0
 
@@ -58,6 +58,7 @@ def _load(con) -> None:
         _CACHE["emails"] = {v for k, v in rows if k == "email"}
         _CACHE["ips"] = {v for k, v in rows if k == "ip"}
         _CACHE["ips_all"] = {v for k, v in rows if k == "ip_all"}
+        _CACHE["email_domains"] = {v.lstrip("@.") for k, v in rows if k == "email_domain"}
         _CACHE["at"] = time.time()
 
 
@@ -111,9 +112,26 @@ def _ensure_loaded(db) -> None:
         warm_cache(db, tries=1)
 
 
+def _domains_of(email: str) -> list:
+    """The email's domain and every parent domain above it: a@x.fldubai.com -> [x.fldubai.com, fldubai.com] (never a
+    bare TLD)."""
+    e = (email or "").strip().lower()
+    if "@" not in e:
+        return []
+    parts = e.rsplit("@", 1)[1].strip(".").split(".")
+    return [".".join(parts[i:]) for i in range(len(parts) - 1)]
+
+
 def is_blocked(db, email: str | None = None) -> bool:
-    """True when the email is on the block list: no Kryex at all."""
-    return _listed(db, "emails", email)
+    """True when the email, or its domain (or a parent domain), is on the block list: no Kryex at all."""
+    if _listed(db, "emails", email):
+        return True
+    doms = _domains_of(email or "")
+    if not doms:
+        return False
+    _listed(db, "email_domains", doms[0])           # reloads a stale cache; then check every level
+    with _LOCK:
+        return any(d in _CACHE.get("email_domains", set()) for d in doms)
 
 
 def ip_listed(db, ip: str | None) -> bool:
@@ -290,10 +308,27 @@ def list_blocks(con) -> list:
 
 
 def add_block(con, kind: str, value: str, reason: str, actor: str) -> None:
-    if kind not in ("email", "ip", "ip_all") or not (value or "").strip():
-        raise HTTPException(422, "kind must be email, ip or ip_all, with a value")
+    if kind not in ("email", "ip", "ip_all", "email_domain") or not (value or "").strip():
+        raise HTTPException(422, "kind must be email, ip, ip_all or email_domain, with a value")
+    if kind == "email_domain":
+        value = value.strip().lower().lstrip("@.")
+        if "." not in value or value in _MAJOR_MAIL_DOMAINS:
+            raise HTTPException(422, "email_domain must be a real domain, and not a public mail provider like gmail.com")
     _add_block(con, kind, value, reason, actor)
     invalidate()
+
+
+# Public mail providers: never blocked as a whole domain, and never judged by the per-domain new-account limit
+# (app/free_access.py) -- thousands of unrelated people share them.
+_MAJOR_MAIL_DOMAINS = frozenset({
+    "gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "live.com", "msn.com", "yahoo.com", "yahoo.co.in",
+    "ymail.com", "icloud.com", "me.com", "mac.com", "aol.com", "proton.me", "protonmail.com", "pm.me", "zoho.com",
+    "zohomail.in", "gmx.com", "gmx.de", "mail.com", "yandex.com", "yandex.ru", "qq.com", "163.com", "126.com",
+    "rediffmail.com", "fastmail.com", "tutanota.com", "hey.com"})
+
+
+def is_major_mail_domain(domain: str) -> bool:
+    return (domain or "").strip().lower() in _MAJOR_MAIL_DOMAINS
 
 
 def block_network(con, ip: str, reason: str, actor: str, hours: float | None = None) -> bool:

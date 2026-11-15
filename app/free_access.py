@@ -13,6 +13,8 @@ never for staff or the computers in KRYEX_DEVICE_RULE_EXEMPT_DEVICES:
   network_limit     new_free_per_network_day (3) other new free accounts already got the free models from the same IP
                     in the last 24 hours -- not for a network staff trust (app/free_guard.py settings)
   unofficial_client the client isn't Kryex Code (its device id is always 32 lowercase hex characters, every OS)
+  domain_limit      new_free_per_domain_day (3) other new free accounts with the same email domain got them in 24 h
+                    -- never gmail.com / outlook.com / other public providers, or a design partner's work domain
 After that the account carries its free models to any computer: someone signing in on a friend's laptop, or with a
 family member's account on their own, is never judged again. Accounts that existed before this rule are never judged.
 
@@ -50,6 +52,9 @@ MESSAGES = {
                       " and we'll switch them on."),
     "unofficial_client": ("Kryex's free models work in the Kryex Code app, and this account was created from another "
                           "client. " + _OWN_KEY + " Think this is a mistake? Email " + SUPPORT + "."),
+    "domain_limit": ("This account doesn't include Kryex's free models: several new accounts with the same email domain "
+                     "already got them today. " + _OWN_KEY + " Signing up a team from your company? Email " + SUPPORT +
+                     " and we'll switch them on."),
     "staff": ("Kryex Labs switched off Kryex's free models for this account. " + _OWN_KEY +
               " Questions? Email " + SUPPORT + "."),
     # One computer kept making new accounts to get more free usage: its first account loses them too.
@@ -74,6 +79,7 @@ REASON_LABELS = {"second_account": "Computer already had a free account",
                  "network_blocked": "Network on the block list",
                  "network_limit": "Too many new free accounts on one network",
                  "unofficial_client": "Created from a client that isn't Kryex Code",
+                 "domain_limit": "Too many new free accounts with one email domain",
                  "staff": "Switched off by Kryex Labs",
                  "repeat_accounts": "Kept making new accounts on one computer",
                  "partner_personal": "Design partner's personal account: use the work account",
@@ -248,6 +254,51 @@ def _network_limit_reached(con, user_id: str, ip: str) -> bool:
     return limit > 0 and _network_count(con, user_id, ip) >= limit
 
 
+def _domain_count(con, user_id: str, domain: str) -> int:
+    """Other free-users accounts created in the last 24 hours with this email domain (or a subdomain of it) that kept
+    the free models."""
+    from . import policy as _policy
+    r = con.run("""select count(*) from kryex.profiles p join auth.users u on u.id = p.user_id
+                    where p.org_id = cast(:fo as uuid) and u.created_at > now() - interval '24 hours'
+                      and u.id <> cast(:u as uuid)
+                      and (lower(u.email) like :exact or lower(u.email) like :sub)
+                      and coalesce(p.settings->'free_models'->>'off', 'false') <> 'true'""",
+                fo=_policy.FREE_ORG, u=user_id, exact=f"%@{domain}", sub=f"%.{domain}")
+    return int(r[0][0] or 0) if r else 0
+
+
+_SECOND_LEVEL = {"co", "com", "net", "org", "gov", "ac", "edu", "ltd", "plc", "nic", "res"}
+
+
+def _base_domain(domain: str) -> str:
+    """The registrable part of a domain, so random subdomains count as one: mx.mint.shop -> mint.shop,
+    a.b.example.co.in -> example.co.in."""
+    labels = [x for x in (domain or "").strip(".").lower().split(".") if x]
+    if len(labels) >= 3 and labels[-2] in _SECOND_LEVEL and len(labels[-1]) == 2:
+        return ".".join(labels[-3:])
+    return ".".join(labels[-2:])
+
+
+def _domain_limit_reached(con, user_id: str, email: str) -> bool:
+    """new_free_per_domain_day other new free accounts with this email's domain already got the free models today --
+    never for a public mail provider (gmail.com, outlook.com, ...) or a design partner's work domain. Stops one person
+    minting addresses on a domain they own and rotating networks and computers (2026-11-15, luna-ai.shop). Counted on
+    the base domain, so x.fldubai.com and y.fldubai.com are the same domain."""
+    from . import free_guard as _free_guard, user_admin as _user_admin
+    full = (email or "").strip().lower().rsplit("@", 1)[-1] if "@" in (email or "") else ""
+    dom = _base_domain(full)
+    if not dom or "." not in dom or _user_admin.is_major_mail_domain(dom) or _user_admin.is_major_mail_domain(full):
+        return False
+    try:
+        from . import partner_groups as _pg
+        if _pg.exempt_work_email(con, email):
+            return False
+    except Exception:
+        pass
+    limit = int(_free_guard.settings(con).get("new_free_per_domain_day", 3) or 0)
+    return limit > 0 and _domain_count(con, user_id, dom) >= limit
+
+
 def on_first_sign_in(con, user: dict, device_id: str, ip: str, org_id: str) -> str:
     """Called from /license/exchange BEFORE the computer is registered. Decides the free models for an account signing
     in for the first time (no computer registered to it yet) and returns the reason they were withheld ("" = kept).
@@ -278,6 +329,8 @@ def on_first_sign_in(con, user: dict, device_id: str, ip: str, org_id: str) -> s
             reason = "unofficial_client"
         elif ip and _network_limit_reached(con, uid, ip):
             reason = "network_limit"
+        elif email and _domain_limit_reached(con, uid, email):
+            reason = "domain_limit"
         if not reason:
             return ""
         # The person hears it in their welcome email (app/notify.py), sent for this same first sign-in.
