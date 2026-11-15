@@ -52,6 +52,12 @@ MESSAGES = {
                       " and we'll switch them on."),
     "unofficial_client": ("Kryex's free models work in the Kryex Code app, and this account was created from another "
                           "client. " + _OWN_KEY + " Think this is a mistake? Email " + SUPPORT + "."),
+    "same_inbox": ("This account doesn't include Kryex's free models: another Kryex account ({other}) uses the same email "
+                   "inbox, and the free models are one account per person. " + _OWN_KEY + " Or sign in with {other} to "
+                   "use them. Think this is a mistake? Email " + SUPPORT + "."),
+    "hosting_network": ("This account doesn't include Kryex's free models: it was set up from a cloud server or hosting "
+                        "network rather than a personal computer. " + _OWN_KEY + " Working from a cloud workstation? "
+                        "Email " + SUPPORT + " and we'll switch them on."),
     "domain_limit": ("This account doesn't include Kryex's free models: several new accounts with the same email domain "
                      "already got them today. " + _OWN_KEY + " Signing up a team from your company? Email " + SUPPORT +
                      " and we'll switch them on."),
@@ -80,6 +86,8 @@ REASON_LABELS = {"second_account": "Computer already had a free account",
                  "network_limit": "Too many new free accounts on one network",
                  "unofficial_client": "Created from a client that isn't Kryex Code",
                  "domain_limit": "Too many new free accounts with one email domain",
+                 "same_inbox": "Another account uses the same email inbox",
+                 "hosting_network": "Set up from a cloud server / hosting network",
                  "staff": "Switched off by Kryex Labs",
                  "repeat_accounts": "Kept making new accounts on one computer",
                  "partner_personal": "Design partner's personal account: use the work account",
@@ -227,20 +235,57 @@ def ip_blocked(ip: str) -> bool:
     return user_admin.ip_listed(db, ip)
 
 
-def _network_count(con, user_id: str, ip: str) -> int:
-    """Other accounts created in the last 24 hours that signed in from this IP and kept the free models."""
+def network_prefix(ip: str) -> str:
+    """The network an address belongs to for counting: /24 for IPv4, /64 for IPv6 (one IPv6 customer gets a whole
+    /64, so counting single IPv6 addresses would count nothing). '' when it isn't an address."""
+    import ipaddress
+    try:
+        a = ipaddress.ip_address((ip or "").strip())
+    except ValueError:
+        return ""
+    return str(ipaddress.ip_network(f"{a}/{24 if a.version == 4 else 64}", strict=False))
+
+
+def in_networks(ip: str, entries) -> bool:
+    """Whether `ip` is one of `entries` (exact addresses or CIDR ranges like 203.0.113.0/24). Never raises."""
+    import ipaddress
+    try:
+        a = ipaddress.ip_address((ip or "").strip())
+    except ValueError:
+        return False
+    for e in entries or []:
+        e = str(e).strip().lower()
+        try:
+            if ("/" in e and a in ipaddress.ip_network(e, strict=False)) or (e and ipaddress.ip_address(e) == a):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def _recent_first_sign_ins(con, user_id: str, hours: int = 24) -> list:
+    """Free-users accounts (other than this one) whose FIRST sign-in on Kryex Code was in the last `hours`, and that
+    kept the free models: [(user_id, email, last_ip)]. Counted by first sign-in, not by when the account was created,
+    so creating accounts today and signing in to them tomorrow doesn't slip past the limits."""
     from . import policy as _policy
-    r = con.run("""select count(distinct u.id)
-                     from kryex.audit_events a
-                     join auth.users u on lower(u.email) = lower(a.actor_id)
-                     join kryex.profiles p on p.user_id = u.id
-                    where a.org_id = cast(:fo as uuid) and a.kind = 'auth.token_issued'
-                      and a.ts > now() - interval '24 hours' and a.payload->>'ip' = :ip
-                      and u.created_at > now() - interval '24 hours' and u.id <> cast(:u as uuid)
-                      and p.org_id = cast(:fo as uuid)
-                      and coalesce(p.settings->'free_models'->>'off', 'false') <> 'true'""",
-                fo=_policy.FREE_ORG, ip=ip, u=user_id)
-    return int(r[0][0] or 0) if r else 0
+    return con.run("""select p.user_id::text, lower(coalesce(p.email, '')), coalesce(d.last_ip, '')
+                        from kryex.profiles p
+                        join (select user_id, min(first_seen_at) as first_at from kryex.devices group by user_id) f
+                          on f.user_id = p.user_id
+                        left join kryex.devices d on d.user_id = p.user_id
+                       where p.org_id = cast(:fo as uuid) and p.user_id <> cast(:u as uuid)
+                         and f.first_at > now() - make_interval(hours => :h)
+                         and coalesce(p.settings->'free_models'->>'off', 'false') <> 'true'""",
+                   fo=_policy.FREE_ORG, u=user_id, h=hours)
+
+
+def _network_count(con, user_id: str, ip: str) -> int:
+    """Other accounts whose first sign-in in the last 24 hours came from this network (/24 or /64) and that kept the
+    free models."""
+    net = network_prefix(ip)
+    if not net:
+        return 0
+    return len({uid for uid, _, last_ip in _recent_first_sign_ins(con, user_id) if network_prefix(last_ip) == net})
 
 
 def _network_limit_reached(con, user_id: str, ip: str) -> bool:
@@ -248,23 +293,17 @@ def _network_limit_reached(con, user_id: str, ip: str) -> bool:
     trust the network (a college running a workshop, an office): Sign-ups > Free plan safety (app/free_guard.py)."""
     from . import free_guard as _free_guard
     cfg = _free_guard.settings(con)
-    if ip.strip().lower() in cfg["trusted_networks"]:
+    if in_networks(ip, cfg["trusted_networks"]):
         return False
     limit = cfg["new_free_per_network_day"]
     return limit > 0 and _network_count(con, user_id, ip) >= limit
 
 
 def _domain_count(con, user_id: str, domain: str) -> int:
-    """Other free-users accounts created in the last 24 hours with this email domain (or a subdomain of it) that kept
-    the free models."""
-    from . import policy as _policy
-    r = con.run("""select count(*) from kryex.profiles p join auth.users u on u.id = p.user_id
-                    where p.org_id = cast(:fo as uuid) and u.created_at > now() - interval '24 hours'
-                      and u.id <> cast(:u as uuid)
-                      and (lower(u.email) like :exact or lower(u.email) like :sub)
-                      and coalesce(p.settings->'free_models'->>'off', 'false') <> 'true'""",
-                fo=_policy.FREE_ORG, u=user_id, exact=f"%@{domain}", sub=f"%.{domain}")
-    return int(r[0][0] or 0) if r else 0
+    """Other free-users accounts whose first sign-in in the last 24 hours used this email domain (or a subdomain of
+    it) and that kept the free models."""
+    return len({uid for uid, email, _ in _recent_first_sign_ins(con, user_id)
+                if email.endswith("@" + domain) or email.endswith("." + domain)})
 
 
 _SECOND_LEVEL = {"co", "com", "net", "org", "gov", "ac", "edu", "ltd", "plc", "nic", "res"}
@@ -299,6 +338,39 @@ def _domain_limit_reached(con, user_id: str, email: str) -> bool:
     return limit > 0 and _domain_count(con, user_id, dom) >= limit
 
 
+def _hosting(con, ip: str, when: str = "signup") -> str:
+    """The hosting provider of `ip` when Kryex's free models aren't given out from there ('' otherwise): a cloud server
+    or hosting network (app/hosting_networks.py), unless staff trust that network. `when` = signup | call, each with its
+    own Free plan safety switch (block_hosting_signups / block_hosting_calls). Never raises."""
+    try:
+        from . import free_guard as _free_guard, hosting_networks as _hn
+        cfg = _free_guard.settings(con)
+        if not cfg.get("block_hosting_signups" if when == "signup" else "block_hosting_calls", 1):
+            return ""
+        if in_networks(ip, cfg.get("trusted_networks") or []):
+            return ""
+        return _hn.provider(ip, cfg.get("hosting_extra_networks") or [])
+    except Exception as e:
+        log.info("hosting check skipped for %s: %s", ip, e)
+        return ""
+
+
+def _same_inbox(con, user_id: str, email: str) -> str:
+    """The masked address of an earlier free account that reaches the same inbox as `email` (a.b+x@gmail.com is
+    ab@gmail.com) and kept the free models, or ''."""
+    from . import policy as _policy, user_admin as _user_admin, device_rule as _device_rule
+    canon = _user_admin.canonical_email(email)
+    if not canon:
+        return ""
+    r = con.run(f"""select lower(p.email) from kryex.profiles p
+                     where p.org_id = cast(:fo as uuid) and p.user_id <> cast(:u as uuid)
+                       and coalesce(p.settings->'free_models'->>'off', 'false') <> 'true'
+                       and exists (select 1 from kryex.devices d where d.user_id = p.user_id)
+                       and {_user_admin.canonical_email_sql('p.email')} = :c
+                     limit 1""", fo=_policy.FREE_ORG, u=user_id, c=canon)
+    return _device_rule.mask(r[0][0]) if r else ""
+
+
 def on_first_sign_in(con, user: dict, device_id: str, ip: str, org_id: str) -> str:
     """Called from /license/exchange BEFORE the computer is registered. Decides the free models for an account signing
     in for the first time (no computer registered to it yet) and returns the reason they were withheld ("" = kept).
@@ -327,6 +399,10 @@ def on_first_sign_in(con, user: dict, device_id: str, ip: str, org_id: str) -> s
             reason = "network_blocked"
         elif device_id and not _KRYEX_CODE_DEVICE.match(device_id):
             reason = "unofficial_client"
+        elif email and _same_inbox(con, uid, email):
+            reason, other = "same_inbox", _same_inbox(con, uid, email)
+        elif ip and _hosting(con, ip):
+            reason = "hosting_network"
         elif ip and _network_limit_reached(con, uid, ip):
             reason = "network_limit"
         elif email and _domain_limit_reached(con, uid, email):
@@ -444,6 +520,13 @@ def gate(con, user_id: str, ip: str) -> None:
     if ip and ip_blocked(ip):
         raise HTTPException(403, detail={"code": "free_models_off", "reason": "network_blocked",
                                          "access": "no access to Kryex's free models", "message": MESSAGES["network_blocked"]})
+    # A call from a cloud server / hosting network: where proxy servers pooling free accounts run (2026-11-01).
+    if ip and _hosting(con, ip, when="call"):
+        raise HTTPException(403, detail={"code": "free_models_off", "reason": "hosting_network",
+                                         "access": "no access to Kryex's free models",
+                                         "message": ("Kryex's free models aren't available from cloud servers or hosting "
+                                                     "networks. " + _OWN_KEY + " Working from a cloud workstation? Email "
+                                                     + SUPPORT + " and we'll trust your network.")})
 
 
 def view(st: dict) -> dict:

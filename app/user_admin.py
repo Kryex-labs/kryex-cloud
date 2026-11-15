@@ -43,7 +43,7 @@ log = logging.getLogger("kryex.user_admin")
 BAN_DURATION = "876000h"            # ~100 years: Supabase's "banned until"
 
 # ── block list cache ───────────────────────────────────────────────────────
-_CACHE = {"at": 0.0, "emails": set(), "ips": set(), "ips_all": set(), "email_domains": set()}
+_CACHE = {"at": 0.0, "emails": set(), "ips": set(), "ips_all": set(), "email_domains": set(), "emails_canon": set()}
 _LOCK = threading.Lock()
 _TTL = 60.0
 
@@ -59,6 +59,7 @@ def _load(con) -> None:
         _CACHE["ips"] = {v for k, v in rows if k == "ip"}
         _CACHE["ips_all"] = {v for k, v in rows if k == "ip_all"}
         _CACHE["email_domains"] = {v.lstrip("@.") for k, v in rows if k == "email_domain"}
+        _CACHE["emails_canon"] = {canonical_email(v) for k, v in rows if k == "email"} - {""}
         _CACHE["at"] = time.time()
 
 
@@ -112,6 +113,32 @@ def _ensure_loaded(db) -> None:
         warm_cache(db, tries=1)
 
 
+_GMAIL = ("gmail.com", "googlemail.com")
+
+
+def canonical_email(email: str) -> str:
+    """One form for every address that reaches the same inbox: lower case, '+tag' dropped, and for Gmail the dots
+    dropped and googlemail.com read as gmail.com (a.b+x@googlemail.com -> ab@gmail.com). '' for a non-address.
+    Kept identical to CANONICAL_EMAIL_SQL."""
+    e = (email or "").strip().lower()
+    if "@" not in e:
+        return ""
+    local, dom = e.rsplit("@", 1)
+    local = local.split("+", 1)[0]
+    if dom in _GMAIL:
+        local, dom = local.replace(".", ""), "gmail.com"
+    return f"{local}@{dom}" if local and dom else ""
+
+
+def canonical_email_sql(col: str) -> str:
+    """canonical_email() as a SQL expression over the email column `col`."""
+    e = f"lower(coalesce({col}, ''))"
+    loc = f"regexp_replace(split_part({e}, '@', 1), '\\+.*$', '')"
+    dom = f"split_part({e}, '@', 2)"
+    return (f"(case when {dom} in ('gmail.com', 'googlemail.com') then replace({loc}, '.', '') || '@gmail.com' "
+            f"else {loc} || '@' || {dom} end)")
+
+
 def _domains_of(email: str) -> list:
     """The email's domain and every parent domain above it: a@x.fldubai.com -> [x.fldubai.com, fldubai.com] (never a
     bare TLD)."""
@@ -123,9 +150,15 @@ def _domains_of(email: str) -> list:
 
 
 def is_blocked(db, email: str | None = None) -> bool:
-    """True when the email, or its domain (or a parent domain), is on the block list: no Kryex at all."""
+    """True when the email -- or any address reaching the same inbox (a.b+x@gmail.com = ab@gmail.com) -- or its domain
+    (or a parent domain) is on the block list: no Kryex at all."""
     if _listed(db, "emails", email):
         return True
+    canon = canonical_email(email or "")
+    if canon:
+        with _LOCK:
+            if canon in _CACHE.get("emails_canon", set()):
+                return True
     doms = _domains_of(email or "")
     if not doms:
         return False

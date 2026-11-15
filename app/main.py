@@ -816,8 +816,22 @@ def license_exchange(body: ExchangeBody | None = None,
                 raise HTTPException(401, "This device was signed out of your Kryex account. Sign in again to continue.")
         # Kryex's free plan decides the free models (never the account) at an account's first sign-in, before this
         # computer is registered to it (app/free_access.py). The sign-in itself always goes through.
-        _free_access.on_first_sign_in(con, user, device_id, ip, org_id)
-        is_new_device = _register_device(con, user["user_id"], device_id, b.model_dump(), ip)
+        # One first sign-in decided at a time, across every instance: otherwise ten new accounts signing in at the same
+        # moment each see "no other account on this computer / network yet" and all keep the free models. The lock is
+        # held only until this computer is recorded (the connection writes straight away), and only for an account's
+        # first sign-in, which is rare.
+        _first = not con.run("select 1 from kryex.devices where user_id = cast(:u as uuid) limit 1", u=user["user_id"])
+        if _first:
+            con.run("select pg_advisory_lock(hashtext('kryex:first-sign-in'))")
+        try:
+            _free_access.on_first_sign_in(con, user, device_id, ip, org_id)
+            is_new_device = _register_device(con, user["user_id"], device_id, b.model_dump(), ip)
+        finally:
+            if _first:
+                try:
+                    con.run("select pg_advisory_unlock(hashtext('kryex:first-sign-in'))")
+                except Exception:
+                    pass
         if device_id:
             try:
                 con.run("""update kryex.devices
@@ -1135,6 +1149,10 @@ _provider_costs.start()
 # serves an empty cache and lets an attacker's blocked IP through under flood (app/user_admin.py).
 from . import user_admin as _user_admin_boot  # noqa: E402
 _user_admin_boot.warm_cache(db)
+# Cloud / hosting networks (free models aren't given out there; app/hosting_networks.py): downloaded in the background.
+if os.environ.get("KRYEX_HOSTING_NETWORKS", "1") != "0":
+    from . import hosting_networks as _hosting_networks  # noqa: E402
+    _hosting_networks.warm()
 
 
 @app.exception_handler(_crypto_vault.VaultError)
