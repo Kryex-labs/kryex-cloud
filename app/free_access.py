@@ -84,6 +84,10 @@ MESSAGES = {
     "rate_abuse": ("Kryex's free models are paused on this account until {until}, because it kept sending requests far "
                    "faster than Kryex Code does, even after being asked to slow down. " + _OWN_KEY +
                    " If you were just using Kryex Code, email " + SUPPORT + " and tell us: that shouldn't happen."),
+    # app/checkins.py: Kryex asked (by email) what the person builds with Kryex Code and didn't hear back in time.
+    "checkin_no_reply": ("Kryex's free models are paused on this account because we didn't hear back to our email "
+                         "\"What are you building with Kryex Code?\". Answer the short form from that email and they come "
+                         "back on right away. " + _OWN_KEY + " Can't find the email? Write to " + SUPPORT + "."),
     "rate_abuse_repeat": ("Kryex's free models are switched off on this account until Kryex Labs looks at it, because it "
                           "flooded them again after being paused twice this week. " + _OWN_KEY +
                           " Email " + SUPPORT + " to sort it out."),
@@ -102,7 +106,8 @@ REASON_LABELS = {"second_account": "Computer already had a free account",
                  "repeat_accounts": "Kept making new accounts on one computer",
                  "partner_personal": "Design partner's personal account: use the work account",
                  "rate_abuse": "Paused: kept flooding the free models",
-                 "rate_abuse_repeat": "Off: flooded the free models again after two pauses"}
+                 "rate_abuse_repeat": "Off: flooded the free models again after two pauses",
+                 "checkin_no_reply": "Paused: didn't answer \"What are you building?\""}
 
 
 # ── Kryex Code only ──────────────────────────────────────────────────────────

@@ -1150,6 +1150,8 @@ from . import session_shares as _session_shares  # noqa: E402
 app.include_router(_session_shares.router)     # /v1/sessions: Kryex Code shares a session with people (migration 070)
 from . import edge_guard as _edge_guard  # noqa: E402
 app.include_router(_edge_guard.router)        # /v1/edge/guard: kryexlabs.com checks its public API calls here
+from . import checkins as _checkins  # noqa: E402
+app.include_router(_checkins.router)          # /checkin/{token}: "What are you building with Kryex Code?" (migration 084)
 from . import web_client as _web_client  # noqa: E402
 app.include_router(_web_client.router)        # /web/presence: kryex-web reports the person's browser (migration 079)
 from . import web_github as _web_github  # noqa: E402

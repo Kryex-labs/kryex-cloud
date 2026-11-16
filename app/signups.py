@@ -348,6 +348,14 @@ def tick():
             # New accounts join their design-partner group within minutes (app/partner_groups.py; never raises).
             from . import partner_groups as _pg
             _pg.refresh(con)
+            # "What are you building?" (app/checkins.py): past the deadline without an answer -> free models paused.
+            try:
+                from . import checkins as _checkins
+                p = _checkins.pause_overdue(con)
+                if p:
+                    log.info("free models paused for unanswered check-ins: %s", p)
+            except Exception as e:
+                log.warning("check-in pauses skipped: %s", e)
             # Shared conversations / artifact pages that can never open again are deleted (privacy; never raises).
             try:
                 from . import session_shares as _ss, artifacts as _art
