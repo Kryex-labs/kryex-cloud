@@ -75,8 +75,15 @@ def mint(uid: str, device: str, now: float | None = None, key: str | None = None
 
 
 def _place(request: Request) -> str:
-    """Approximate place from the load balancer's geo header (display only, never a decision): "City, Region"."""
-    raw = request.headers.get("x-kryex-client-geo") or ""
+    """Approximate place from the load balancer's geo header (display only, never a decision): "Region, City".
+    The header's NAME is a secret (KRYEX_GEO_HEADER, set on the load balancer's custom request header and here), so a
+    client can't send a fake one that looks like the load balancer's -- a place like the person's own city would make a
+    stolen-password request look legitimate. Unset -> no place at all (the IP only)."""
+    name = os.environ.get("KRYEX_GEO_HEADER", "").strip().lower()
+    if len(name) < 20:
+        return ""
+    values = request.headers.getlist(name) if hasattr(request.headers, "getlist") else [request.headers.get(name) or ""]
+    raw = values[-1] if values else ""
     parts = [p.strip() for p in raw.split(",") if p.strip() and p.strip().lower() not in ("unknown", "{client_city}")]
     return _CTRL.sub(" ", ", ".join(parts))[:80]
 
