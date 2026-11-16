@@ -8,3 +8,23 @@ create table if not exists kryex.web_session_summaries (
     sessions    jsonb not null default '[]'::jsonb,
     updated_at  timestamptz not null default now()
 );
+
+-- Computers allowed to open the person's cloud machine (Kryex Code desktop). Default: none. A computer's first attempt
+-- records it as 'requested'; only the person's browser (broker-signed routes) can allow or remove it. Every pass is
+-- refused for a computer that isn't 'allowed'. mint_hour / mint_count: the per-computer pass rate limit.
+create table if not exists kryex.web_desktop_pairs (
+    user_id       uuid not null references auth.users(id) on delete cascade,
+    device_id     text not null,
+    status        text not null default 'requested' check (status in ('requested', 'allowed')),
+    name          text not null default '',
+    platform      text not null default '',
+    first_ip      text not null default '',
+    last_ip       text not null default '',
+    requested_at  timestamptz not null default now(),
+    allowed_at    timestamptz,
+    last_used_at  timestamptz,
+    notified_at   timestamptz,
+    mint_hour     bigint not null default 0,
+    mint_count    integer not null default 0,
+    primary key (user_id, device_id)
+);
