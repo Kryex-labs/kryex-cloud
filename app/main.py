@@ -1154,6 +1154,8 @@ from . import web_client as _web_client  # noqa: E402
 app.include_router(_web_client.router)        # /web/presence: kryex-web reports the person's browser (migration 079)
 from . import web_github as _web_github  # noqa: E402
 app.include_router(_web_github.router)        # /web/github/repos, /web/git/github/...: GitHub for web machines (no token on the machine)
+from . import web_desktop as _web_desktop  # noqa: E402
+app.include_router(_web_desktop.router)       # /v1/web/desktop-token, /web/sessions/summary, /v1/web/sessions: cloud sessions in the desktop app
 
 from . import background as _background  # noqa: E402
 # /internal/tasks/notify + /internal/jobs/<name>: Cloud Tasks / Cloud Scheduler on Cloud Run
