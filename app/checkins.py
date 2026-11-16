@@ -169,6 +169,16 @@ def _clean(form: dict) -> tuple[dict, str]:
             "quote_ok": out["quote_ok"], "quote_name": out["quote_name"]}, ""
 
 
+@router.get("/checkin", response_class=HTMLResponse)
+@router.get("/checkin/", response_class=HTMLResponse)
+def checkin_no_token():
+    """The address without a personal code (typed by hand, or cut short by an email app): say what to do."""
+    return _page("Use your personal link", "<h1>Use the link from your email</h1><p>Each person gets their own link "
+                                          "in our email \"What are you building with Kryex Code?\". It ends with a "
+                                          "personal code, so open it straight from that email. Can't find it? Write to "
+                                          "support@kryexlabs.com.</p>", 404)
+
+
 @router.get("/checkin/{token}", response_class=HTMLResponse)
 def checkin_form(token: str):
     r = _row(token)
