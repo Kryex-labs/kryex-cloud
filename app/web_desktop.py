@@ -4,10 +4,11 @@ The desktop app shows the person's CLOUD sessions next to its local ones and can
 cloud machine (commands, terminal, the GitHub repos the person allowed), so a desktop licence -- or a stolen password
 used on someone else's computer -- must not be enough on its own:
 
-  PAIRING (default off). A computer can open the cloud machine only after the person ALLOWED it from their browser on
-  app.kryexlabs.com (Settings -> Allowed computers). The first attempt from a computer records it as "requested"; only
-  the broker-signed browser routes (/web/desktop/b/pairs, WEB_CLIENT_KEY, held by the broker only) can allow or remove
-  it -- never a licence, never a machine. Remove takes effect at once: the broker re-checks open desktop connections.
+  ACCESS (like Claude Code). A computer signed in to the account may open the cloud machine: its first use records it
+  as "allowed", and the first time it connects the person is emailed ("not you? remove it"). Only the broker-signed
+  browser routes (/web/desktop/b/pairs, WEB_CLIENT_KEY, held by the broker only) can remove it (or allow it again) --
+  never a licence, never a machine. Remove takes effect at once: the broker re-checks open desktop connections, and a
+  removed computer stays refused. Revoked / signed-out devices are refused.
 
   POST /v1/web/desktop-token   desktop licence of an ALLOWED computer -> a broker pass (~5 min) for person + device.
                                Refused: a web machine's licence, an unpaired computer, hosting / VPN / blocked
@@ -49,8 +50,8 @@ _DEV = re.compile(r"^[0-9a-f]{32}$")
 _REPO = re.compile(r"^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$")
 _CTRL = re.compile(r"[\x00-\x1f\x7f  ]")
 _STATUSES = {"running", "attention", "error", "done", ""}
-NOT_ALLOWED = ("This computer isn't allowed to open your Kryex cloud machine yet. Open app.kryexlabs.com in your "
-               "browser, then Settings -> Allowed computers, and allow it.")
+NOT_ALLOWED = ("You removed this computer from your Kryex cloud machine. To use it again, allow it at app.kryexlabs.com "
+               "-> Settings -> Allowed computers.")
 
 
 def _key() -> str:
@@ -124,35 +125,33 @@ def _pair(con, uid: str, device: str) -> dict | None:
 
 
 def _require_allowed(d: dict) -> None:
-    """The computer must be allowed. Its first attempt is recorded as "requested" (committed on its own, before the
-    refusal) and the person is emailed AT ONCE, so a stolen password is noticed before anything is allowed. At most
-    MAX_OPEN_REQUESTS open requests per person (oldest dropped). A computer the person denied or removed stays denied:
-    it never comes back as a new request (its attempts are only audited)."""
-    from . import policy as _policy, notify as _notify
+    """Like Claude Code: a computer signed in to the person's Kryex account may open their cloud machine -- signing in
+    is the proof (a full sign-in on that computer, a device-bound licence, revocable in Settings > Account). Its first
+    use records it as "allowed" (audited); the first time it actually connects the person is emailed ("not you?
+    remove it", b_check) and it shows in Settings > Allowed computers, where Remove takes effect at once. A computer
+    the person removed stays refused until they allow it again; a revoked or signed-out device is refused by the
+    broker's checks. The network rules (_desktop) and the pass rate limits still apply.
+    (2026-11-16, the person's decision: before, every computer had to be allowed from the browser first.)"""
+    from . import policy as _policy
     with db() as con:
         p = _pair(con, d["uid"], d["device"])
-        if p is None:
-            dev = con.run("""select coalesce(label, ''), coalesce(platform, '') from kryex.devices
-                              where user_id = cast(:u as uuid) and device_id = :d""", u=d["uid"], d=d["device"])
-            name, platform = (dev[0] if dev else ("", ""))
-            name, platform = _CTRL.sub(" ", name)[:80], _CTRL.sub(" ", platform)[:40]
-            con.run("""delete from kryex.web_desktop_pairs
-                        where user_id = cast(:u as uuid) and status = 'requested'
-                          and device_id in (select device_id from kryex.web_desktop_pairs
-                                             where user_id = cast(:u as uuid) and status = 'requested'
-                                             order by requested_at desc offset :keep)""",
-                    u=d["uid"], keep=MAX_OPEN_REQUESTS - 1)
+        if p is None or p["status"] == "requested":
+            dev = con.run("""select coalesce(label, ''), coalesce(platform, ''), revoked_at, signed_out_at
+                               from kryex.devices where user_id = cast(:u as uuid) and device_id = :d""",
+                          u=d["uid"], d=d["device"])
+            if not dev or dev[0][2] is not None or dev[0][3] is not None:
+                _refuse(403, "sign_in_again", "Sign in to Kryex Code again to use your cloud sessions.")
+            name, platform = _CTRL.sub(" ", dev[0][0])[:80], _CTRL.sub(" ", dev[0][1])[:40]
             con.run("""insert into kryex.web_desktop_pairs (user_id, device_id, status, name, platform, first_ip, last_ip,
-                                                            place)
-                       values (cast(:u as uuid), :d, 'requested', :n, :p, :ip, :ip, :pl) on conflict do nothing""",
+                                                            place, allowed_at)
+                       values (cast(:u as uuid), :d, 'allowed', :n, :p, :ip, :ip, :pl, now())
+                       on conflict (user_id, device_id) do update
+                          set status = 'allowed', allowed_at = now()
+                        where kryex.web_desktop_pairs.status = 'requested'""",
                     u=d["uid"], d=d["device"], n=name, p=platform, ip=d["ip"][:64], pl=d["place"])
-            _policy.audit_event(con, "user", d["email"] or d["uid"], "web_desktop.requested",
+            _policy.audit_event(con, "user", d["email"] or d["uid"], "web_desktop.auto_allowed",
                                 {"user_id": d["uid"], "device_id": d["device"], "ip": d["ip"], "place": d["place"]})
-            if d["email"]:
-                _notify.send_async("cloud_desktop_requested", d["email"], {
-                    "device_label": name or "A computer", "platform": platform, "ip": d["ip"], "place": d["place"],
-                    "time_utc": time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime()),
-                    "manage_url": "https://app.kryexlabs.com/chat#allowed-computers"}, ref=f"req:{d['uid']}:{d['device']}")
+            p = _pair(con, d["uid"], d["device"])
         elif p["status"] == "denied":
             _policy.audit_event(con, "user", d["email"] or d["uid"], "web_desktop.denied_attempt",
                                 {"user_id": d["uid"], "device_id": d["device"], "ip": d["ip"]})
