@@ -1,4 +1,4 @@
--- 084: "What are you building with Kryex Code?" -- a short form sent by email to active free-plan users
+-- 085: "What are you building with Kryex Code?" -- a short form sent by email to active free-plan users
 -- (app/checkins.py). Each person gets a personal link (only its sha256 is stored). Kryex keeps the free models running
 -- at its own cost; a person who hasn't answered by the deadline has the free models paused (their own models and keys
 -- keep working) and answering later turns them back on.
