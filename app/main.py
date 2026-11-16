@@ -1156,6 +1156,9 @@ from . import web_github as _web_github  # noqa: E402
 app.include_router(_web_github.router)        # /web/github/repos, /web/git/github/...: GitHub for web machines (no token on the machine)
 from . import web_desktop as _web_desktop  # noqa: E402
 app.include_router(_web_desktop.router)       # /v1/web/desktop-token, /web/sessions/summary, /v1/web/sessions: cloud sessions in the desktop app
+from . import careers as _careers  # noqa: E402
+app.include_router(_careers.router)            # /v1/careers/applications: kryexlabs.com/careers stores applications (migration 084)
+app.include_router(_careers.platform_router)   # /platform/careers/*: Kryex Labs staff read them (Kryex Admin > Applicants)
 
 from . import background as _background  # noqa: E402
 # /internal/tasks/notify + /internal/jobs/<name>: Cloud Tasks / Cloud Scheduler on Cloud Run
