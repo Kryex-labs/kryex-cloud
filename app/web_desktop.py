@@ -43,6 +43,7 @@ MAX_SESSIONS = 500
 SUMMARY_MIN_GAP_S = 10
 MINT_PER_HOUR_USER = 30
 MINT_PER_HOUR_DEVICE = 20
+MAX_OPEN_REQUESTS = 10
 _ID = re.compile(r"^[A-Za-z0-9_.:-]{1,80}$")
 _DEV = re.compile(r"^[0-9a-f]{32}$")
 _REPO = re.compile(r"^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$")
@@ -73,6 +74,13 @@ def mint(uid: str, device: str, now: float | None = None, key: str | None = None
     return f"kxd1.{payload}.{mac}"
 
 
+def _place(request: Request) -> str:
+    """Approximate place from the load balancer's geo header (display only, never a decision): "City, Region"."""
+    raw = request.headers.get("x-kryex-client-geo") or ""
+    parts = [p.strip() for p in raw.split(",") if p.strip() and p.strip().lower() not in ("unknown", "{client_city}")]
+    return _CTRL.sub(" ", ", ".join(parts))[:80]
+
+
 def _refuse(status: int, code: str, message: str):
     raise HTTPException(status, {"code": code, "message": message})
 
@@ -96,7 +104,7 @@ def _desktop(user: dict, request: Request) -> dict:
     if provider:
         _refuse(403, "hosting_network", "Your Kryex cloud machine can't be opened from a hosting or VPN network. "
                                         "Turn off the VPN or use another network.")
-    return {"uid": str(user["sub"]), "device": device, "ip": ip, "email": user.get("email") or ""}
+    return {"uid": str(user["sub"]), "device": device, "ip": ip, "email": user.get("email") or "", "place": _place(request)}
 
 
 def _pair(con, uid: str, device: str) -> dict | None:
@@ -110,16 +118,37 @@ def _pair(con, uid: str, device: str) -> dict | None:
 
 def _require_allowed(d: dict) -> None:
     """The computer must be allowed. Its first attempt is recorded as "requested" (committed on its own, before the
-    refusal) so the person sees it in Settings -> Allowed computers and can allow it."""
+    refusal) and the person is emailed AT ONCE, so a stolen password is noticed before anything is allowed. At most
+    MAX_OPEN_REQUESTS open requests per person (oldest dropped). A computer the person denied or removed stays denied:
+    it never comes back as a new request (its attempts are only audited)."""
+    from . import policy as _policy, notify as _notify
     with db() as con:
         p = _pair(con, d["uid"], d["device"])
         if p is None:
             dev = con.run("""select coalesce(label, ''), coalesce(platform, '') from kryex.devices
                               where user_id = cast(:u as uuid) and device_id = :d""", u=d["uid"], d=d["device"])
             name, platform = (dev[0] if dev else ("", ""))
-            con.run("""insert into kryex.web_desktop_pairs (user_id, device_id, status, name, platform, first_ip, last_ip)
-                       values (cast(:u as uuid), :d, 'requested', :n, :p, :ip, :ip) on conflict do nothing""",
-                    u=d["uid"], d=d["device"], n=_CTRL.sub(" ", name)[:80], p=_CTRL.sub(" ", platform)[:40], ip=d["ip"][:64])
+            name, platform = _CTRL.sub(" ", name)[:80], _CTRL.sub(" ", platform)[:40]
+            con.run("""delete from kryex.web_desktop_pairs
+                        where user_id = cast(:u as uuid) and status = 'requested'
+                          and device_id in (select device_id from kryex.web_desktop_pairs
+                                             where user_id = cast(:u as uuid) and status = 'requested'
+                                             order by requested_at desc offset :keep)""",
+                    u=d["uid"], keep=MAX_OPEN_REQUESTS - 1)
+            con.run("""insert into kryex.web_desktop_pairs (user_id, device_id, status, name, platform, first_ip, last_ip,
+                                                            place)
+                       values (cast(:u as uuid), :d, 'requested', :n, :p, :ip, :ip, :pl) on conflict do nothing""",
+                    u=d["uid"], d=d["device"], n=name, p=platform, ip=d["ip"][:64], pl=d["place"])
+            _policy.audit_event(con, "user", d["email"] or d["uid"], "web_desktop.requested",
+                                {"user_id": d["uid"], "device_id": d["device"], "ip": d["ip"], "place": d["place"]})
+            if d["email"]:
+                _notify.send_async("cloud_desktop_requested", d["email"], {
+                    "device_label": name or "A computer", "platform": platform, "ip": d["ip"], "place": d["place"],
+                    "time_utc": time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime()),
+                    "manage_url": "https://app.kryexlabs.com/chat#allowed-computers"}, ref=f"req:{d['uid']}:{d['device']}")
+        elif p["status"] == "denied":
+            _policy.audit_event(con, "user", d["email"] or d["uid"], "web_desktop.denied_attempt",
+                                {"user_id": d["uid"], "device_id": d["device"], "ip": d["ip"]})
     if not p or p["status"] != "allowed":
         _refuse(403, "desktop_not_allowed", NOT_ALLOWED)
 
@@ -153,18 +182,21 @@ async def b_pairs(request: Request):
         raise HTTPException(404, "Not Found")
     who = await broker_user(request)
     with db() as con:
-        rows = con.run("""select device_id, status, name, platform, first_ip, last_ip, requested_at, allowed_at, last_used_at
+        rows = con.run("""select device_id, status, name, platform, first_ip, last_ip, requested_at, allowed_at, last_used_at,
+                                 place
                             from kryex.web_desktop_pairs where user_id = cast(:u as uuid) order by requested_at desc""",
                        u=who["user_id"])
     iso = lambda t: t.isoformat() if t else None
     return {"computers": [{"device_id": r[0], "status": r[1], "name": r[2], "platform": r[3], "first_ip": r[4],
-                           "last_ip": r[5], "requested_at": iso(r[6]), "allowed_at": iso(r[7]), "last_used_at": iso(r[8])}
+                           "last_ip": r[5], "requested_at": iso(r[6]), "allowed_at": iso(r[7]), "last_used_at": iso(r[8]),
+                           "place": r[9]}
                           for r in rows]}
 
 
 @router.post("/web/desktop/b/pairs")
 async def b_set_pair(request: Request):
-    """{device_id, allowed: true} allows a computer that asked; {allowed: false} removes it (at once)."""
+    """{device_id, allowed: true} allows a computer that asked (or was denied before); {allowed: false} denies or
+    removes it -- at once, and it stays denied (never comes back as a new request)."""
     from .web_github import broker_user
     from . import policy as _policy
     if not enabled():
@@ -185,9 +217,9 @@ async def b_set_pair(request: Request):
                 raise HTTPException(404, "That computer hasn't asked to open your cloud machine.")
             kind = "web_desktop.allowed"
         else:
-            con.run("delete from kryex.web_desktop_pairs where user_id = cast(:u as uuid) and device_id = :d",
-                    u=who["user_id"], d=device)
-            kind = "web_desktop.removed"
+            con.run("""update kryex.web_desktop_pairs set status = 'denied', allowed_at = null
+                        where user_id = cast(:u as uuid) and device_id = :d""", u=who["user_id"], d=device)
+            kind = "web_desktop.denied"
         _policy.audit_event(con, "user", who["user_id"], kind, {"user_id": who["user_id"], "device_id": device})
     return {"ok": True}
 
