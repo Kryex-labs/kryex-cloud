@@ -114,28 +114,38 @@ def _page(title: str, body: str, status: int = 200) -> HTMLResponse:
 
 def _row(token: str):
     with db() as con:
-        r = con.run("""select id::text, user_id::text, email, deadline, answered_at, answers, paused_at
+        r = con.run("""select id::text, user_id::text, email, deadline, answered_at, answers, paused_at, campaign
                          from kryex.user_checkins where token_hash = :h""", h=_hash(token))
     return r[0] if r else None
 
 
-def _form(token: str, deadline, values: dict | None = None, error: str = "") -> str:
+def _is_new(campaign: str) -> bool:
+    """A "welcome-..." campaign: people who just signed up -- what they plan to use it for; the review is optional."""
+    return str(campaign or "").startswith("welcome-")
+
+
+def _form(token: str, deadline, values: dict | None = None, error: str = "", new: bool = False) -> str:
     v = values or {}
     esc = lambda k: html.escape(str(v.get(k) or ""))
     due = deadline.astimezone(timezone.utc).strftime("%d %B %Y") if deadline else ""
-    return f"""<h1>What are you building with Kryex Code?</h1>
+    title = "What will you use Kryex Code for?" if new else "What are you building with Kryex Code?"
+    ask = ("What will you build or work on with Kryex Code?" if new
+           else "What are you building or working on with Kryex Code?")
+    rev = ("Anything you'd like us to know? <span class=\"hint\">Optional: first impressions, what you hoped for.</span>"
+           if new else "Your honest review of Kryex Code <span class=\"hint\">What works, what doesn't, what you'd change.</span>")
+    return f"""<h1>{title}</h1>
 <p>Kryex keeps its free models running at its own cost. A few answers help us keep them free for people building real
 things. It takes about two minutes{(" — please answer by " + due) if due else ""}.</p>
 <form method="post" action="/checkin/{html.escape(token, quote=True)}">
-<label for="building">What are you building or working on with Kryex Code?</label>
+<label for="building">{ask}</label>
 <textarea id="building" name="building" required maxlength="{MAX_TEXT}">{esc('building')}</textarea>
 <label for="links">Where can we see your work? <span class="hint">GitHub, portfolio, LinkedIn, a live site: one link
 per line. Optional, but it helps a lot.</span></label>
 <textarea id="links" name="links" maxlength="1600" placeholder="https://github.com/your-name">{esc('links')}</textarea>
 <label for="age">Your age</label>
 <input type="number" id="age" name="age" min="10" max="100" required value="{esc('age')}">
-<label for="review">Your honest review of Kryex Code <span class="hint">What works, what doesn't, what you'd change.</span></label>
-<textarea id="review" name="review" required maxlength="{MAX_TEXT}">{esc('review')}</textarea>
+<label for="review">{rev}</label>
+<textarea id="review" name="review"{"" if new else " required"} maxlength="{MAX_TEXT}">{esc('review')}</textarea>
 <label class="check"><input type="checkbox" name="quote_ok" value="1"{" checked" if v.get("quote_ok") else ""}>
 <span>Kryex Labs may quote my review publicly.</span></label>
 <label for="quote_name">Name to show with the quote <span class="hint">Optional. Leave empty to stay anonymous.</span></label>
@@ -147,7 +157,7 @@ free models running; your age and links are never shared, and your review is quo
 </form>"""
 
 
-def _clean(form: dict) -> tuple[dict, str]:
+def _clean(form: dict, new: bool = False) -> tuple[dict, str]:
     g = lambda k: (form.get(k) or [""])[0].replace("\x00", "").strip()
     building, review = g("building")[:MAX_TEXT], g("review")[:MAX_TEXT]
     links_raw = [x.strip() for x in g("links").splitlines() if x.strip()]
@@ -156,8 +166,9 @@ def _clean(form: dict) -> tuple[dict, str]:
            "quote_ok": bool(g("quote_ok")), "quote_name": g("quote_name")[:60]}
     if len(building) < 10:
         return out, "Tell us a little more about what you're building (a sentence or two)."
-    if len(review) < 10:
-        return out, "Please write a short review (a sentence or two is fine)."
+    if len(review) < 10 and not (new and not review):
+        return out, ("Please write a short review (a sentence or two is fine)." if not new
+                     else "Write a sentence or two, or leave it empty.")
     if not age_s.isdigit() or not 10 <= int(age_s) <= 100:
         return out, "Enter your age as a number."
     links = []
@@ -188,7 +199,7 @@ def checkin_form(token: str):
     if r[4]:
         return _page("Thanks", "<h1 class='ok'>Thanks — we've got your answers</h1><p>Nothing more to do. If you want to "
                                "add something, just reply to our email.</p>")
-    return _page("What are you building?", _form(token, r[3]))
+    return _page("What are you building?", _form(token, r[3], new=_is_new(r[7])))
 
 
 @router.post("/checkin/{token}", response_class=HTMLResponse)
@@ -204,11 +215,12 @@ def _submit(token: str, form: dict) -> HTMLResponse:
         return _page("Link not found", "<h1>This link isn't valid</h1><p>Use the link from your most recent Kryex email, "
                                        "or email support@kryexlabs.com.</p>", 404)
     cid, uid, email, deadline, answered_at = r[0], r[1], r[2], r[3], r[4]
+    new = _is_new(r[7])
     if answered_at:
         return _page("Thanks", "<h1 class='ok'>Thanks — we've got your answers</h1><p>Nothing more to do.</p>")
-    answers, err = _clean(form)
+    answers, err = _clean(form, new)
     if err:
-        return _page("What are you building?", _form(token, deadline, answers, err), 422)
+        return _page("What are you building?", _form(token, deadline, answers, err, new), 422)
     with db() as con:
         done = con.run("""update kryex.user_checkins set answers = cast(:a as jsonb), answered_at = now()
                            where id = cast(:i as uuid) and answered_at is null returning paused_at""",
