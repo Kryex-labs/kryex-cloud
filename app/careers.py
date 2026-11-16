@@ -75,12 +75,24 @@ class Application(BaseModel):
     resume_b64: str = ""
     resume_name: str = ""
     location: str = ""
+    # The website's own field names (kryexlabs.com /api/careers-apply) -- accepted as the same fields.
+    roleTitle: str = ""
+    postUrl: str = ""
+    post: str = ""
+    where: str = ""
+    resumeName: str = ""
+    resume_pdf_base64: str = ""
 
 
 @router.post("/v1/careers/applications")
 def store_application(body: Application, x_careers_key: str = Header(None)):
     if not _key_ok(x_careers_key or ""):
         raise HTTPException(401, "not allowed")
+    body.post_url = body.post_url or body.postUrl
+    body.post_text = body.post_text or body.post
+    body.location = body.location or body.where
+    body.resume_name = body.resume_name or body.resumeName
+    body.resume_b64 = body.resume_b64 or body.resume_pdf_base64
     role = _txt(body.role, 60)
     if role not in ROLES:
         raise HTTPException(422, "unknown role")
