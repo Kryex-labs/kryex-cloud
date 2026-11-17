@@ -191,7 +191,7 @@ def _query(con, oid: str, d_start: date, d_end: date, model: str, user: str, gro
         args["pids"] = partner_ids or ["00000000-0000-0000-0000-000000000000"]
     # Desktop | Web (app/client_filter.py): the people who use that app, and only that app's calls.
     from . import client_filter as _cf
-    cscope, cargs = _cf.person_scope(client, "p.user_id")
+    cscope, cargs = _cf.person_scope(client, "p.user_id", con)
     extra += cscope
     args.update(cargs)
     gclient = oclient = ""

@@ -1393,8 +1393,14 @@ def oauth_init(body: OAuthInitBody, request: Request = None):
             # A sign-in minted here is tied to whoever started it, like /auth/session/init's (migration 076): before,
             # this path made unbound states, so someone could start one, send a victim the provider's link and
             # collect the victim's session by polling.
-            con.run("insert into kryex.pending_auth_sessions(state, creator_net) values (:s, :n)",
-                    s=state, n=_net(_request_ip(request)))
+            # Only older Kryex Code apps start a sign-in here without a state of their own (migration 087's label).
+            from . import client_filter as _cf
+            if _cf.has_column(con, "pending_auth_sessions", "app"):
+                con.run("insert into kryex.pending_auth_sessions(state, creator_net, app) values (:s, :n, 'desktop')",
+                        s=state, n=_net(_request_ip(request)))
+            else:
+                con.run("insert into kryex.pending_auth_sessions(state, creator_net) values (:s, :n)",
+                        s=state, n=_net(_request_ip(request)))
 
     if _direct_oauth_enabled(provider):
         cfg = _DIRECT_OAUTH[provider]
@@ -1436,10 +1442,18 @@ def session_init(request: Request = None, client: str = Query(default=""), bind:
     # Tied to whoever started it (migration 076): their network, and -- for apps that ask (bind=1) -- a secret only
     # they get back, needed to collect the session.
     poll_key = secrets.token_urlsafe(32) if bind == "1" else ""
+    # Which app is signing in (migration 087, app/signin_apps.py): a label for staff views, never a permission.
+    from . import signin_apps as _sa, client_filter as _cf
+    app = _sa.label(client, request.headers.get("origin") if request is not None else "")
     with db() as con:
-        con.run("""insert into kryex.pending_auth_sessions(state, creator_net, poll_key_hash)
-                   values (:s, :n, :h)""", s=state, n=_net(_request_ip(request)),
-                h=hashlib.sha256(poll_key.encode()).hexdigest() if poll_key else "")
+        if _cf.has_column(con, "pending_auth_sessions", "app"):
+            con.run("""insert into kryex.pending_auth_sessions(state, creator_net, poll_key_hash, app)
+                       values (:s, :n, :h, :a)""", s=state, n=_net(_request_ip(request)),
+                    h=hashlib.sha256(poll_key.encode()).hexdigest() if poll_key else "", a=app)
+        else:
+            con.run("""insert into kryex.pending_auth_sessions(state, creator_net, poll_key_hash)
+                       values (:s, :n, :h)""", s=state, n=_net(_request_ip(request)),
+                    h=hashlib.sha256(poll_key.encode()).hexdigest() if poll_key else "")
     return {"ok": True, "state": state, **({"poll_key": poll_key} if poll_key else {})}
 
 
@@ -1570,8 +1584,16 @@ def _store_completed_session(state: str, access_token: str, refresh_token: str, 
             return False
         if ip is not None and not _network_ok(con, state, ip):
             return False
+        from . import client_filter as _cf
+        with_app = _cf.has_column(con, "pending_auth_sessions", "app")
         row = con.run("update kryex.pending_auth_sessions set tokens = :t "
-                      "where state = :s and tokens is null returning state", t=json.dumps(tokens), s=state)
+                      f"where state = :s and tokens is null returning state{', app' if with_app else ''}",
+                      t=json.dumps(tokens), s=state)
+    if row and with_app:
+        # Which app this person signed in from (migration 087): recorded in the background, after Supabase Auth has
+        # vouched for the token. The sign-in itself never waits for it.
+        from . import signin_apps as _sa
+        _sa.note(row[0][1], access_token)
     return bool(row)
 
 

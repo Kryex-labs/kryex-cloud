@@ -2901,10 +2901,10 @@ def topup_activity(decided: str = "", model: str = "", q: str = "", days: int = 
     # client: people who use the desktop app or the web (app/client_filter.py) -- asks don't record their app.
     from . import client_filter as _cf
     client = _cf.norm_client(client)
-    cscope, _ = _cf.person_scope(client, "p.user_id")
-    if cscope:
-        where.append(cscope[len(" and "):])
     with db() as con:
+        cscope, _ = _cf.person_scope(client, "p.user_id", con)
+        if cscope:
+            where.append(cscope[len(" and "):])
         oid = _caller_org(con, admin)
         oargs = _org_args(oid)
         rows = con.run(

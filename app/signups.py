@@ -31,6 +31,7 @@ log = logging.getLogger("kryex.signups")
 
 NOTIFY_EVERY_S = 120
 NOTIFY_LOOKBACK_HOURS = 24          # only accounts this recent are emailed
+WAIT_FOR_APP_S = 600                # a new account's email waits this long for its first sign-in, to say where they came from
 SIGNUP_DIGEST_THRESHOLD = int(os.environ.get("KRYEX_SIGNUP_DIGEST_THRESHOLD", "8") or 8)   # past this per run, one digest not N emails
 ACTIVE_DAYS = 7
 _LIST_LIMIT = 5000
@@ -103,7 +104,7 @@ select u.id::text, u.email, u.created_at, u.email_confirmed_at, u.last_sign_in_a
          and (coalesce(p.settings->'free_models'->>'until', '') = ''
               or (p.settings->'free_models'->>'until')::timestamptz > now()),
        coalesce(p.settings->'free_models'->>'reason', ''),
-       d.n_web, d.n_desktop, g.web_7d, g.web_total, w.web_seen, {sessions}
+       d.n_web, d.n_desktop, g.web_7d, g.web_total, w.web_seen, {sessions}, {signin}
   from auth.users u
   left join kryex.profiles p on p.user_id = u.id
   left join kryex.orgs o on o.id = p.org_id
@@ -146,7 +147,8 @@ def _list_rows(con):
     from . import client_filter as _cf
     web_call = (f"{_cf.row_client_sql('gu')} = 'web'" if _cf.has_column(con, "gateway_usage", "client")
                 else f"{_cf.estimated_client_sql('gu.user_id')} = 'web'")
-    sql = _LIST_SQL.replace("{web_call}", web_call)
+    sql = _LIST_SQL.replace("{web_call}", web_call).replace("{signin}", _SIGNIN_COL if _cf.signin_apps_ready(con)
+                                                             else "null::json")
     try:
         return con.run(sql.replace("{sessions}", "(select s.sessions from kryex.web_session_summaries s "
                                                  "where s.user_id = u.id)"), lim=_LIST_LIMIT)
@@ -155,8 +157,34 @@ def _list_rows(con):
         return con.run(sql.replace("{sessions}", "null::jsonb"), lim=_LIST_LIMIT)
 
 
-def _clients(n_web, n_desk, web_seen, sessions) -> dict:
+# Which apps the person signed in from (migration 087), oldest first: [[app, first_at], ...]
+_SIGNIN_COL = """(select json_agg(json_build_array(sa.app, sa.first_at) order by sa.first_at)
+                    from kryex.signin_apps sa where sa.user_id = u.id)"""
+
+
+def came_from(signin, n_web=0, n_desk=0) -> str:
+    """Where the person first came from: 'web' | 'desktop' | 'site' | '' (not signed in to an app yet). The first
+    recorded sign-in (migration 087) wins; for older accounts, their devices."""
     import json as _json
+    try:
+        items = signin if isinstance(signin, list) else _json.loads(signin or "[]")
+        if items:
+            return str(items[0][0] or "")
+    except Exception:
+        pass
+    if n_desk and not n_web:
+        return "desktop"
+    if n_web and not n_desk:
+        return "web"
+    return "desktop" if n_desk else ""
+
+
+def _clients(n_web, n_desk, web_seen, sessions, signin=None) -> dict:
+    import json as _json
+    try:
+        apps = {str(a[0]) for a in (signin if isinstance(signin, list) else _json.loads(signin or "[]"))}
+    except Exception:
+        apps = set()
     chat = code = 0
     try:
         items = sessions if isinstance(sessions, list) else _json.loads(sessions or "[]")
@@ -165,7 +193,9 @@ def _clients(n_web, n_desk, web_seen, sessions) -> dict:
                 code, chat = (code + 1, chat) if s.get("kind") == "code" else (code, chat + 1)
     except Exception:
         pass
-    return {"desktop": bool(n_desk), "web": bool(n_web) or web_seen is not None,
+    return {"desktop": bool(n_desk) or "desktop" in apps, "web": bool(n_web) or web_seen is not None or "web" in apps,
+            # web_machine False with web True: signed in on app.kryexlabs.com but their cloud machine never started
+            "web_machine": bool(n_web), "came_from": came_from(signin, n_web, n_desk),
             "web_seen_at": _iso(web_seen) if web_seen is not None else None, "chat": chat, "code": code}
 
 
@@ -177,7 +207,7 @@ def list_signups(con) -> list:
          n_dev, dlabel, dplat, dver, dlast, dip,
          calls_7d, calls_total, last_call, tools_7d, tools_30d, last_tool, n_fb,
          free_off, free_reason,
-         n_web, n_desk, web_7d, web_total, web_seen, sessions) in _list_rows(con):
+         n_web, n_desk, web_7d, web_total, web_seen, sessions, signin) in _list_rows(con):
         last_active = max([t for t in (_ts(last_signin), _ts(dlast), _ts(last_call), _ts(last_tool)) if t] or [0]) or None
         r = {
             "user_id": uid, "email": email or "", "name": _name(user_meta), "avatar_url": _avatar(user_meta),
@@ -200,7 +230,7 @@ def list_signups(con) -> list:
             "free_models_off": bool(free_off), "free_models_reason": free_reason or "",
             # Desktop | Web (app/client_filter.py): which apps this person uses, model calls per app (calls from
             # before the app was recorded are placed by the person's devices), their web machine's Chat/Code sessions.
-            "clients": _clients(n_web, n_desk, web_seen, sessions),
+            "clients": _clients(n_web, n_desk, web_seen, sessions, signin),
             "model_calls_by_client": {
                 "web": {"7d": int(web_7d or 0), "total": int(web_total or 0)},
                 "desktop": {"7d": int(calls_7d or 0) - int(web_7d or 0), "total": int(calls_total or 0) - int(web_total or 0)}},
@@ -212,6 +242,7 @@ def list_signups(con) -> list:
 
 
 def signup_detail(con, user_id: str) -> dict | None:
+    from . import signin_apps as _signin_apps
     rows = con.run("""select id::text, email, created_at, email_confirmed_at, last_sign_in_at, deleted_at,
                              raw_app_meta_data, raw_user_meta_data
                         from auth.users where id = cast(:u as uuid)""", u=user_id)
@@ -267,6 +298,7 @@ def signup_detail(con, user_id: str) -> dict | None:
         "profile": ({"status": prof[0][0], "org_id": prof[0][1] or "", "org_name": prof[0][2] or "",
                      "first_app_sign_in": _iso(prof[0][3])} if prof else None),
         "devices": devices, "signins": signins,
+        "apps": _signin_apps.apps_of(con, uid),        # which Kryex apps they signed in from (migration 087)
         "activity": [{"day": d, **v} for d, v in sorted(days.items())],
         "models": models, "connections": connections, "feedback": feedback,
         "test": is_test_address(email),
@@ -301,6 +333,21 @@ def recipients() -> list:
     return [a.strip().lower() for a in raw.split(",") if a.strip()]
 
 
+def _came_from_now(con, uid: str, sa_ready: bool) -> str:
+    sig = None
+    if sa_ready:
+        sig = con.run("""select json_agg(json_build_array(app, first_at) order by first_at) from kryex.signin_apps
+                          where user_id = cast(:u as uuid)""", u=uid)[0][0]
+    d = con.run("""select count(*) filter (where app_version = 'web'), count(*) filter (where coalesce(app_version, '') <> 'web')
+                     from kryex.devices where user_id = cast(:u as uuid)""", u=uid)[0]
+    return came_from(sig, int(d[0] or 0), int(d[1] or 0))
+
+
+def _has_web_machine(con, uid: str) -> bool:
+    return bool(con.run("select 1 from kryex.devices where user_id = cast(:u as uuid) and app_version = 'web' limit 1",
+                        u=uid))
+
+
 def notify_new_signups(con) -> int:
     """Email staff about accounts created in the last NOTIFY_LOOKBACK_HOURS
     that haven't been announced yet. Returns how many emails went out."""
@@ -321,6 +368,8 @@ def notify_new_signups(con) -> int:
     announced = {r[0] for r in con.run(
         """select split_part(ref, 'signup-', 2) from kryex.email_log
             where kind = 'new_signup' and ref like 'signup-%'""")}
+    from . import client_filter as _cf
+    sa_ready = _cf.signin_apps_ready(con)
     cands = []
     for uid, email, created, confirmed, app_meta, user_meta in rows:
         if is_test_address(email) or uid in announced:   # already emailed (individually or via a past digest): skip
@@ -328,7 +377,12 @@ def notify_new_signups(con) -> int:
         method = _method(app_meta)
         if not (bool(confirmed) or method != "email"):
             continue
-        cands.append((uid, email, created, method, user_meta))
+        came = _came_from_now(con, uid, sa_ready)
+        # Where they came from (web / desktop) is known once they finish signing in, usually seconds after signing up:
+        # the email waits a few minutes for it, then goes anyway ("not signed in to an app yet").
+        if not came and sa_ready and created is not None and hasattr(created, "timestamp")                 and time.time() - created.timestamp() < WAIT_FOR_APP_S:
+            continue
+        cands.append((uid, email, created, method, user_meta, came))
     if not cands:
         return 0
     recips = recipients()
@@ -337,8 +391,9 @@ def notify_new_signups(con) -> int:
     # So beyond a threshold in one run, send ONE digest instead of an email per account -- the inbox can never be flooded,
     # whatever the attacker does -- and mark each account announced so no individual email follows later.
     if len(cands) <= SIGNUP_DIGEST_THRESHOLD:
-        for uid, email, created, method, user_meta in cands:
+        for uid, email, created, method, user_meta, came in cands:
             data = {"email": email or "", "name": _name(user_meta), "method": method, "confirmed": True,
+                    "came_from": came, "web_machine": _has_web_machine(con, uid),
                     "created_at": _iso(created), "user_id": uid,
                     "today": int(totals[0] or 0), "week": int(totals[1] or 0), "total": int(totals[2] or 0)}
             for addr in recips:
@@ -347,7 +402,8 @@ def notify_new_signups(con) -> int:
         return sent
     from datetime import datetime, timezone
     digest_ref = "signup-digest-" + datetime.now(timezone.utc).strftime("%Y%m%d%H%M")
-    data = {"count": len(cands), "emails": [e for _, e, _, _, _ in cands][:20], "more": max(0, len(cands) - 20),
+    data = {"count": len(cands), "emails": [e for _, e, _, _, _, _ in cands][:20], "more": max(0, len(cands) - 20),
+            "came_from": {k: sum(1 for c in cands if c[5] == k) for k in ("web", "desktop", "site", "")},
             "today": int(totals[0] or 0), "week": int(totals[1] or 0), "total": int(totals[2] or 0),
             "hours": NOTIFY_LOOKBACK_HOURS}
     for addr in recips:

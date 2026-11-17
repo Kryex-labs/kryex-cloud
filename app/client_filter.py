@@ -132,15 +132,26 @@ def audit_scope(client: str, alias: str = "e") -> str:
     return ""
 
 
-def person_scope(client: str, uid_sql: str) -> tuple[str, dict]:
-    """(' and ...', binds) for people: web = has a web machine (or a browser seen on app.kryexlabs.com);
-    desktop = has a desktop app. A person with both is in both."""
+def _signed_in(app: str, uid_sql: str) -> str:
+    return f"exists (select 1 from kryex.signin_apps cfs where cfs.user_id = {uid_sql} and cfs.app = '{app}')"
+
+
+def signin_apps_ready(con) -> bool:
+    """migration 087 applied (which app a person signs in from)."""
+    return con is not None and has_column(con, "signin_apps", "app")
+
+
+def person_scope(client: str, uid_sql: str, con=None) -> tuple[str, dict]:
+    """(' and ...', binds) for people: web = has a web machine, a browser seen on app.kryexlabs.com, or signed in there
+    (migration 087: counts someone whose machine never started); desktop = has the desktop app or signed in from it.
+    A person with both is in both. `con` lets the sign-in record count (left out before migration 087)."""
     client = norm_client(client)
+    sa = signin_apps_ready(con)
     if client == "web":
         return (f" and ({_has_web(uid_sql)} or exists (select 1 from kryex.web_presence cfp "
-                f"where cfp.user_id = {uid_sql}))"), {}
+                f"where cfp.user_id = {uid_sql}){(' or ' + _signed_in('web', uid_sql)) if sa else ''})"), {}
     if client == "desktop":
-        return f" and {_has_desktop(uid_sql)}", {}
+        return f" and ({_has_desktop(uid_sql)}{(' or ' + _signed_in('desktop', uid_sql)) if sa else ''})", {}
     return "", {}
 
 
@@ -198,9 +209,12 @@ def has_column(con, table: str, column: str) -> bool:
 
 
 def people(con, org_id: str | None = None, limit: int = 20000) -> dict:
-    """{user_id: {"desktop": bool, "web": bool, "chat": n, "code": n, "web_seen_at": iso|None}} for every person with
-    a device or a web browser seen -- one org's people (org_id), or everyone (None: Kryex Labs staff only).
-    People who never opened either app are left out (the console shows them under "All" only)."""
+    """{user_id: {"desktop": bool, "web": bool, "web_machine": bool, "chat": n, "code": n, "web_seen_at": iso|None}} for
+    every person with a device, a web browser seen, or a recorded sign-in (migration 087) -- one org's people (org_id),
+    or everyone (None: Kryex Labs staff only). web_machine: their cloud machine has started at least once (False for
+    someone who signed in on the web whose machine never came up). People who never opened either app are left out
+    (the console shows them under "All" only)."""
+    sa = signin_apps_ready(con)
     scope, args = "", {"lim": limit}
     if org_id:
         # A profile without an org belongs to the default org (the same read-time rule as admin_api._ORG_SCOPE).
@@ -212,12 +226,16 @@ def people(con, org_id: str | None = None, limit: int = 20000) -> dict:
         with ids as (
             select user_id from kryex.devices
             union select user_id from kryex.web_presence
+            {"union select user_id from kryex.signin_apps" if sa else ""}
         )
         select i.user_id::text,
-               exists (select 1 from kryex.devices d where d.user_id = i.user_id and coalesce(d.app_version, '') <> 'web'),
+               exists (select 1 from kryex.devices d where d.user_id = i.user_id and coalesce(d.app_version, '') <> 'web')
+                 {("or " + _signed_in('desktop', 'i.user_id')) if sa else ""},
                exists (select 1 from kryex.devices d where d.user_id = i.user_id and d.app_version = 'web')
-                 or exists (select 1 from kryex.web_presence w where w.user_id = i.user_id),
+                 or exists (select 1 from kryex.web_presence w where w.user_id = i.user_id)
+                 {("or " + _signed_in('web', 'i.user_id')) if sa else ""},
                (select max(w.seen_at) from kryex.web_presence w where w.user_id = i.user_id),
+               exists (select 1 from kryex.devices d where d.user_id = i.user_id and d.app_version = 'web'),
                {{sessions}}
           from ids i
           {"join kryex.profiles pr on pr.user_id = i.user_id" if org_id else ""}
@@ -230,7 +248,7 @@ def people(con, org_id: str | None = None, limit: int = 20000) -> dict:
         # Migration 083 (the web machines' session lists) not applied: everything else still answers.
         rows = con.run(sql.replace("{sessions}", "null::jsonb"), **args)
     out = {}
-    for uid, desk, web, seen, sessions in rows:
+    for uid, desk, web, seen, machine, sessions in rows:
         chat = code = 0
         try:
             items = sessions if isinstance(sessions, list) else json.loads(sessions or "[]")
@@ -242,6 +260,6 @@ def people(con, org_id: str | None = None, limit: int = 20000) -> dict:
                         chat += 1
         except Exception:
             pass
-        out[uid] = {"desktop": bool(desk), "web": bool(web), "chat": chat, "code": code,
+        out[uid] = {"desktop": bool(desk), "web": bool(web), "web_machine": bool(machine), "chat": chat, "code": code,
                     "web_seen_at": seen.isoformat() if hasattr(seen, "isoformat") else None}
     return out
