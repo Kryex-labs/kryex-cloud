@@ -458,13 +458,25 @@ def _password_field_html(field_id: str, label: str, placeholder: str = "") -> st
 
 @router.get("/auth/login", response_class=HTMLResponse)
 def auth_login(state: str = Query(default=""), mode: str = Query(default=""), reset: str = Query(default=""),
-               request: Request = None):
+               provider: str = Query(default=""), request: Request = None):
+    # The way the person already chose on the page that sent them here (app.kryexlabs.com's "Continue with Google",
+    # the desktop): Google / GitHub go straight to that provider -- no second Kryex page with the same choices again
+    # -- and "email" shows only the email step. Anything else: the full page, as before.
+    pv = (provider or "").strip().lower()
+    pv = pv if pv == "email" or pv in _PROVIDERS else ""
     with db() as con:
         exists = con.run("select 1 from kryex.pending_auth_sessions where state = :s", s=state) if state else []
         needs_confirm = bool(exists) and request is not None and not _network_ok(con, state, _request_ip(request))
     if needs_confirm:
-        q = urlencode({"state": state, **({"mode": mode} if mode else {})})
+        q = urlencode({"state": state, **({"mode": mode} if mode else {}), **({"provider": pv} if pv else {})})
         return _confirm_page(state, f"{KRYEX_CLOUD_URL}/auth/login?{q}")
+    if pv and pv != "email" and state and exists:
+        try:
+            started = oauth_init(OAuthInitBody(provider=pv, state=state), request)
+            if started.get("authorize_url"):
+                return RedirectResponse(started["authorize_url"], status_code=302)
+        except HTTPException:
+            pass                                    # not switched on / too many sign-ins: the full page explains
     if (not state or not exists) and reset == "1":
         # A password-reset link opened after the sign-in it came from expired: the reset still works, there is just
         # no app or page waiting to be signed in, so the person signs in again with the new password.
@@ -679,7 +691,7 @@ def auth_login(state: str = Query(default=""), mode: str = Query(default=""), re
           <div id="cf-turnstile" style="display:none;margin:12px 0 4px;min-height:65px;"></div>
           <button type="button" class="primary" id="btn-continue"><span>Continue with email</span><span class="arrow">&rarr;</span></button>
           <div class="msg" id="msg-email"></div>
-          {_sso_buttons_html()}
+          {_sso_buttons_html() if pv != "email" else ""}
           <div class="switch-mode">
             <span id="switch-copy">Don't have an account?</span>
             <button type="button" class="linklike" id="btn-switch-mode">Sign up</button>
