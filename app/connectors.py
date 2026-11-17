@@ -631,6 +631,50 @@ def _token_owner(con, token_id: str) -> str:
     return str(con.run("select user_id from kryex.user_connector_tokens where id = cast(:t as uuid)", t=token_id)[0][0])
 
 
+def _signs_in_at_github(cat: dict, cfg: dict) -> bool:
+    from urllib.parse import urlparse
+    if cat.get("auth_kind") == "provider":
+        return cat.get("provider") == "github"
+    return (urlparse((cfg or {}).get("authorize_url") or "").hostname or "").lower() == "github.com"
+
+
+def _linked_elsewhere(label: str, email: str) -> bool:
+    """The linked account is an email address that is not the person's own Kryex email (e.g. someone else's Google
+    account, signed in to the browser they used). A GitHub login ("@name") can't be compared, so it never counts."""
+    lab = (label or "").strip().lower()
+    return "@" in lab and not lab.startswith("@") and lab != (email or "").strip().lower()
+
+
+def _mask_email(email: str) -> str:
+    local, _, dom = (email or "").partition("@")
+    if not dom:
+        return ""
+    keep = local[:2] if len(local) > 3 else local[:1]
+    return f"{keep}…@{dom}"
+
+
+def _alert_new_link(cat: dict, uid: str, cid: str, email: str, label: str, mismatch: bool) -> None:
+    """A service was just connected to a Kryex account: tell the account's owner (which service, as which account),
+    and when the linked account is an email that isn't theirs, tell THAT address too -- the owner of the Google account
+    learns their account now works inside someone else's Kryex, and how to stop it. Never raises, never blocks."""
+    import time as _time
+    from . import notify as _notify
+    when = _time.strftime("%Y-%m-%d %H:%M UTC", _time.gmtime())
+    ref = f"{uid}:{cid}:{int(_time.time())}"
+    try:
+        _notify.send_async("connector_linked", email, {"connector": cat["name"], "account": label or "",
+                                                         "time_utc": when, "mismatch": mismatch}, ref=ref)
+        if mismatch:
+            revoke = ("myaccount.google.com/permissions" if (cat.get("provider") == "google"
+                      or "google" in (cat.get("slug") or "") or cat.get("slug") in ("gmail", "gdrive", "gcalendar", "gcontacts"))
+                      else "the account's security settings")
+            _notify.send_async("connector_linked_elsewhere", label.strip().lower(),
+                               {"connector": cat["name"], "kryex_account": _mask_email(email), "time_utc": when,
+                                "revoke_url": revoke}, ref=ref)
+    except Exception:
+        pass
+
+
 def _account_label(provider: str, access_token: str) -> str:
     spec = _ACCOUNT_LABEL.get(provider)
     if not spec:
@@ -1127,6 +1171,10 @@ def handle_callback(provider: str, code: str, state: str) -> tuple:
             _record_signin_failure(con, uid, cid, f"{cat['name']} didn't finish the sign-in: {token['error']}")
             return ("Couldn't finish connecting", token["error"], False, 502, None, client)
         label = _account_label(cat["provider"], token["access_token"]) if cat["auth_kind"] == "provider" else ""
+        if not label and _signs_in_at_github(cat, auth["cfg"]):
+            # GitHub's connector signs in through its MCP server: still say WHICH GitHub account was linked.
+            label = _account_label("github", token["access_token"])
+            label = f"@{label}" if label else ""
         # Best effort: refresh the catalog's tool list with this real sign-in
         # so the detail page and agent describe what the server exposes now.
         # Whether the server accepted the new token is remembered too.
@@ -1142,9 +1190,12 @@ def handle_callback(provider: str, code: str, state: str) -> tuple:
         if tok and cat.get("install_url"):
             install_state = _check_install(con, cat, tok, token["access_token"])
         email = (con.run("select email from kryex.profiles where user_id = cast(:u as uuid)", u=uid) or [[uid]])[0][0]
+        mismatch = _linked_elsewhere(label, email)
         policy.audit_event(con, "user", email, "connector.connected",
                            {"connector": cat["slug"], "user_id": uid, "account_label": label,
-                            "purpose": purpose, "install_state": install_state}, org_id=org)
+                            "purpose": purpose, "install_state": install_state, "account_mismatch": mismatch}, org_id=org)
+        if purpose != "install":
+            _alert_new_link(cat, uid, cid, email, label, mismatch)
         if install_state == "not_installed":
             # Signed in, but the app can't reach any repositories yet --
             # carry the user straight on to the install page.
@@ -1155,6 +1206,11 @@ def handle_callback(provider: str, code: str, state: str) -> tuple:
                     True, 200, {"label": f"Install on {cat['name']}", "url": link, "auto": True}, client)
     who = f" as {label}" if label else ""
     done = "installed and connected" if install_state == "installed" else "connected"
+    if mismatch:
+        return ("Check the account you connected",
+                f"{cat['name']} is {done} as {label}, which isn't the email you use for Kryex ({email}). If that isn't "
+                f"your own account, disconnect it now in Kryex Code → Settings → Connectors (or Connectors on "
+                f"app.kryexlabs.com). We've emailed {label} too.", True, 200, None, client)
     return ("All set", f"{cat['name']} is {done}{who}. You can close this tab and return to Kryex Code.", True, 200, None, client)
 
 
