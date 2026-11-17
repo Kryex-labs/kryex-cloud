@@ -2258,8 +2258,12 @@ def revoke(body: GrantBody, admin: dict = Depends(admin_auth)):
 
 # ── Usage & coupons overview ─────────────────────────────────────────────────
 @router.get("/usage/summary")
-def usage_summary(days: int = 14, partner: str = "", admin: dict = Depends(admin_auth)):
+def usage_summary(days: int = 14, partner: str = "", client: str = "", surface: str = "",
+                  admin: dict = Depends(admin_auth)):
     since = date.today() - timedelta(days=max(1, min(days, 90)))
+    from . import client_filter as _cf
+    client = _cf.norm_client(client)
+    surface = _cf.norm_surface(surface, client)
     with db() as con:
         oid = _caller_org(con, admin)
         # partner: only that design-partner group's accounts (app/partner_groups.py); an unknown group matches no one.
@@ -2268,6 +2272,11 @@ def usage_summary(days: int = 14, partner: str = "", admin: dict = Depends(admin
             from . import partner_groups as _pg
             pscope = " and g.user_id = any(cast(:pids as uuid[]))"
             pargs = {"pids": _pg.member_ids(con, partner) or ["00000000-0000-0000-0000-000000000000"]}
+        # client: the desktop app or Kryex on the web (app/client_filter.py); surface: Chat or Code, web only.
+        have = _cf.has_column(con, "gateway_usage", "client")
+        cscope, cargs = _cf.usage_scope(client, surface) if have else ("", {})
+        split_where = f"{_ORG_SCOPE}{pscope}{_cf.usage_scope(client)[0] if have else ''}"   # the split ignores Chat/Code
+        pscope, pargs = pscope + cscope, {**pargs, **cargs}
         # Both halves join through profiles purely to scope by org --
         # gateway_usage itself carries no org_id, the user who generated
         # each row is what places it in a tenant.
@@ -2283,11 +2292,41 @@ def usage_summary(days: int = 14, partner: str = "", admin: dict = Depends(admin
                               join kryex.profiles p on p.user_id = g.user_id
                              where {_ORG_SCOPE}{pscope}
                              order by g.ts desc limit 50""", **_org_args(oid), **pargs)
+        cinfo = _client_view(con, client, surface, since, split_where, {**_org_args(oid), **pargs})
     return {"daily": [{"day": r[0], "model": r[1], "tokens": r[2], "requests": r[3]}
                       for r in daily],
             "recent": [{"ts": r[0], "email": r[1], "model": r[2], "tokens_in": r[3],
                         "tokens_out": r[4], "duration_ms": r[5], "status": r[6]}
-                       for r in recent]}
+                       for r in recent],
+            "client": cinfo}
+
+
+@router.get("/clients/people")
+def client_people(admin: dict = Depends(admin_auth)):
+    """Desktop | Web in the console (app/client_filter.py): which app each of this org's people uses, and how many Chat
+    and Code sessions their web machine lists. Read-only; this org's people only."""
+    from . import client_filter as _cf
+    with db() as con:
+        oid = _caller_org(con, admin)
+        return {"people": _cf.people(con, oid), **_cf.info(con)}
+
+
+def _client_view(con, client: str, surface: str, since, where: str, args: dict) -> dict:
+    """What a Desktop|Web usage view says next to its numbers (app/client_filter.py): the app and mode shown, when
+    calls started recording their app (older rows are estimated from the person's devices), and, in Web mode, how
+    the calls split into Chat / Code / not said."""
+    from . import client_filter as _cf
+    out = {"client": client, "surface": surface, **_cf.info(con)}
+    if client == "web" and _cf.has_column(con, "gateway_usage", "surface"):
+        split = {"chat": 0, "code": 0, "unknown": 0}
+        for sf, n in con.run(f"""select coalesce(g.surface, 'unknown'), count(*)
+                                   from kryex.gateway_usage g
+                                   join kryex.profiles p on p.user_id = g.user_id
+                                  where g.ts >= :cv_s and {where}
+                                  group by 1""", cv_s=since, **args):
+            split[sf if sf in split else "unknown"] += int(n)
+        out["surfaces"] = split
+    return out
 
 
 # ── Tier / entitlements ──────────────────────────────────────────────────────
@@ -2834,7 +2873,7 @@ _TOPUP_DECIDED = ("auto", "admin", "pending", "declined", "withdrawn")
 
 @router.get("/topups")
 def topup_activity(decided: str = "", model: str = "", q: str = "", days: int = 7, limit: int = 200,
-                   admin: dict = Depends(admin_auth)):
+                   client: str = "", admin: dict = Depends(admin_auth)):
     """Every ask for more usage in the caller's org, newest first, with filters: decided (auto / admin / pending /
     declined / withdrawn), model key, person (email contains q), last N days. Plus today's picture: top-ups granted
     automatically per model, tokens given, and what the org has cost today against its daily budget."""
@@ -2859,6 +2898,12 @@ def topup_activity(decided: str = "", model: str = "", q: str = "", days: int = 
         where.append("r.model_key = :m"); args["m"] = str(model)[:200]
     if q:
         where.append("p.email ilike :q"); args["q"] = f"%{str(q).strip()[:120]}%"
+    # client: people who use the desktop app or the web (app/client_filter.py) -- asks don't record their app.
+    from . import client_filter as _cf
+    client = _cf.norm_client(client)
+    cscope, _ = _cf.person_scope(client, "p.user_id")
+    if cscope:
+        where.append(cscope[len(" and "):])
     with db() as con:
         oid = _caller_org(con, admin)
         oargs = _org_args(oid)
@@ -2877,7 +2922,7 @@ def topup_activity(decided: str = "", model: str = "", q: str = "", days: int = 
                   join kryex.profiles p on p.user_id = r.user_id
                   left join kryex.gateway_models m on m.key = r.model_key
                  where {_ORG_SCOPE} and r.resolved_by = 'auto'
-                   and r.resolved_at >= date_trunc('day', now() at time zone 'utc') at time zone 'utc'
+                   and r.resolved_at >= date_trunc('day', now() at time zone 'utc') at time zone 'utc'{cscope}
                  group by 1, 2 order by 3 desc""", **oargs)
         rules = _auto_usage.org_settings(con, oid)
         spent = _auto_usage.spent_today_usd(con, oid)
@@ -2903,6 +2948,7 @@ def topup_activity(decided: str = "", model: str = "", q: str = "", days: int = 
                   "topups": sum(int(t[2]) for t in today), "tokens": sum(int(t[3] or 0) for t in today),
                   "spent_usd": round(spent, 2), "budget_usd": rules.get("daily_usd") or 0},
         "rules": rules,
+        "client": {"client": client, "by": "person", "spend_split": False},
     }
 
 

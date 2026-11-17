@@ -35,6 +35,7 @@ from . import crypto_vault as _crypto_vault
 from . import effort_caps as _effort
 from . import free_access as _free_access
 from . import free_guard as _free_guard
+from . import client_filter as _client_filter
 
 log = logging.getLogger("kryex.gateway")
 
@@ -568,6 +569,7 @@ async def chat_completions(request: Request, user: dict = Depends(license_user))
 def _chat_completions(request: Request, body: dict, user: dict):
     model_key = str(body.get("model") or "")
     user_id   = user["sub"]
+    surface   = _client_filter.surface_of_body(body)    # read before kryex_* fields are dropped below
 
     with db() as con:
         allowed = _allowed_models(con, user_id)
@@ -647,6 +649,8 @@ def _chat_completions(request: Request, body: dict, user: dict):
 
     t0 = time.time()
     bd = _prompt_breakdown(body)          # what the prompt is made of, for the console's usage view
+    # ...and which app it came from (web machine or desktop app; Chat/Code when the app said): app/client_filter.py.
+    bd = {**(bd or {}), "client": _client_filter.client_of_claims(user), "surface": surface}
     try:
         if kind == "anthropic":
             return _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
@@ -1182,7 +1186,25 @@ def _record(user_id, model_key, tin, tout, t0, status="ok", bd=None, cached=None
         with db() as con:
             ms = int((time.time()-t0)*1000)
             done = False
-            if cost is not None or cache_write_1h is not None:
+            # Which app made the call (and, when it said, Chat or Code): migration 086, app/client_filter.py. The chat
+            # handler puts them in the breakdown it already passes to every _record call.
+            via_client, via_surface = (bd or {}).get("client"), (bd or {}).get("surface")
+            if via_client:
+                try:
+                    tc = (cached or 0) if (cache_write is not None and cost is None and cache_write_1h is None) else cached
+                    con.run("""insert into kryex.gateway_usage
+                                 (user_id, model, tokens_in, tokens_out, duration_ms, status,
+                                  sys_prompt_tokens, sys_tools_tokens, mcp_tools_tokens, tokens_cached, tokens_cache_write,
+                                  tokens_cache_write_1h, cost_usd, cost_source, client, surface)
+                               values (:u,:m,:i,:o,:ms,:s,:sp,:st,:mt,:tc,:tw,:w1,:cu,:cs,:cl,:sf)""",
+                            u=user_id, m=model_key, i=tin, o=tout, ms=ms, s=status,
+                            sp=(bd or {}).get("sys"), st=(bd or {}).get("tools"), mt=(bd or {}).get("mcp"),
+                            tc=tc, tw=cache_write, w1=cache_write_1h, cu=cost, cs=cost_source,
+                            cl=via_client, sf=via_surface)
+                    done = True
+                except Exception:
+                    pass   # migration 086 not applied yet: record the call exactly as before below
+            if not done and (cost is not None or cache_write_1h is not None):
                 try:
                     con.run("""insert into kryex.gateway_usage
                                  (user_id, model, tokens_in, tokens_out, duration_ms, status,

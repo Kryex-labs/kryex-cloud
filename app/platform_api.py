@@ -137,6 +137,15 @@ def list_signups():
     return {"signups": rows, "generated_at": __import__("time").time()}
 
 
+@router.get("/clients/people", dependencies=[Depends(platform_admin_auth)])
+def client_people():
+    """Desktop | Web for Kryex Labs staff (app/client_filter.py): which app every person uses, across every org, and
+    how many Chat and Code sessions their web machine lists. Read-only."""
+    from . import client_filter as _cf
+    with db() as con:
+        return {"people": _cf.people(con), **_cf.info(con)}
+
+
 @router.get("/signups/{user_id}", dependencies=[Depends(platform_admin_auth)])
 def signup_detail(user_id: str):
     from . import signups
@@ -276,11 +285,15 @@ def remove_block(block_id: int, admin: dict = Depends(platform_admin_auth)):
     return {"ok": True}
 
 
-def _report_filters(frm, to, hours, org, user, model, provider, status):
-    from . import usage_report
+def _report_filters(frm, to, hours, org, user, model, provider, status, client="", surface=""):
+    from . import usage_report, client_filter
     if org and not _is_uuid(org):
         raise HTTPException(400, "org must be an organization id")
-    return usage_report.parse_filters(frm, to, hours, org, user, model, provider, status)
+    fl = usage_report.parse_filters(frm, to, hours, org, user, model, provider, status, client, surface)
+    if fl["client"]:
+        with db() as con:
+            fl["client_col"] = client_filter.has_column(con, "gateway_usage", "client")
+    return fl
 
 
 def _is_uuid(v: str) -> bool:
@@ -293,17 +306,18 @@ def _is_uuid(v: str) -> bool:
 
 
 def _filters_echo(fl: dict) -> dict:
-    return {k: fl[k] for k in ("from", "to", "hours", "clamped", "org", "user", "model", "provider", "status")}
+    return {k: fl[k] for k in ("from", "to", "hours", "clamped", "org", "user", "model", "provider", "status",
+                               "client", "surface")}
 
 
 @router.get("/model-health", dependencies=[Depends(platform_admin_auth)])
 def model_health_overview(hours: int | None = None, frm: str | None = Query(None, alias="from"), to: str | None = None,
-                          org: str = "", user: str = "", model: str = "", provider: str = "", status: str = ""):
+                          org: str = "", user: str = "", model: str = "", provider: str = "", status: str = "", client: str = "", surface: str = ""):
     """Every model's calls, failures, response time and prompt-cache reads/writes under the filters,
     a per-day trend, the filter options, plus open and recently resolved model incidents
     (app/usage_report.py, app/model_health.py). Without from/to/hours: the last 7 UTC days."""
     from . import model_health, usage_report
-    fl = _report_filters(frm, to, hours, org, user, model, provider, status)
+    fl = _report_filters(frm, to, hours, org, user, model, provider, status, client, surface)
     with db() as con:
         inc = model_health.overview(con, 1)
         rep = usage_report.model_health(con, fl)
@@ -317,19 +331,19 @@ def model_health_overview(hours: int | None = None, frm: str | None = Query(None
 
 @router.get("/model-health/breakdown", dependencies=[Depends(platform_admin_auth)])
 def model_health_breakdown(model: str, hours: int | None = None, frm: str | None = Query(None, alias="from"),
-                           to: str | None = None, org: str = "", user: str = "", provider: str = "", status: str = ""):
+                           to: str | None = None, org: str = "", user: str = "", provider: str = "", status: str = "", client: str = "", surface: str = ""):
     """One model, under the same filters: the orgs and people behind its calls and failures."""
     from . import usage_report
-    fl = _report_filters(frm, to, hours, org, user, model, provider, status)
+    fl = _report_filters(frm, to, hours, org, user, model, provider, status, client, surface)
     with db() as con:
         return usage_report.model_breakdown(con, fl, model)
 
 
 @router.get("/model-health/export", dependencies=[Depends(platform_admin_auth)])
 def model_health_export(hours: int | None = None, frm: str | None = Query(None, alias="from"), to: str | None = None,
-                        org: str = "", user: str = "", model: str = "", provider: str = "", status: str = ""):
+                        org: str = "", user: str = "", model: str = "", provider: str = "", status: str = "", client: str = "", surface: str = ""):
     from . import usage_report
-    fl = _report_filters(frm, to, hours, org, user, model, provider, status)
+    fl = _report_filters(frm, to, hours, org, user, model, provider, status, client, surface)
     with db() as con:
         body = usage_report.model_health_csv(con, fl)
     return Response(body, media_type="text/csv; charset=utf-8", headers={
@@ -338,13 +352,13 @@ def model_health_export(hours: int | None = None, frm: str | None = Query(None, 
 
 @router.get("/spend", dependencies=[Depends(platform_admin_auth)])
 def spend_overview(hours: int | None = None, frm: str | None = Query(None, alias="from"), to: str | None = None,
-                   org: str = "", user: str = "", model: str = "", provider: str = "", status: str = "",
+                   org: str = "", user: str = "", model: str = "", provider: str = "", status: str = "", client: str = "", surface: str = "",
                    payer: str = "kryex"):
     """Real money, only as providers report it: OpenRouter's own charge on each response, and Anthropic's
     bill from its cost API split over the calls at the rate Anthropic charged (its bill / its token count).
     payer: kryex (default) | org (orgs' own keys) | "" (both). Nothing is estimated (app/usage_report.py)."""
     from . import usage_report
-    fl = _report_filters(frm, to, hours, org, user, model, provider, status)
+    fl = _report_filters(frm, to, hours, org, user, model, provider, status, client, surface)
     with db() as con:
         rep = usage_report.spend(con, fl, payer)
         opts = usage_report.options(con)
@@ -353,10 +367,10 @@ def spend_overview(hours: int | None = None, frm: str | None = Query(None, alias
 
 @router.get("/spend/export", dependencies=[Depends(platform_admin_auth)])
 def spend_export(hours: int | None = None, frm: str | None = Query(None, alias="from"), to: str | None = None,
-                 org: str = "", user: str = "", model: str = "", provider: str = "", status: str = "",
+                 org: str = "", user: str = "", model: str = "", provider: str = "", status: str = "", client: str = "", surface: str = "",
                  payer: str = "kryex"):
     from . import usage_report
-    fl = _report_filters(frm, to, hours, org, user, model, provider, status)
+    fl = _report_filters(frm, to, hours, org, user, model, provider, status, client, surface)
     with db() as con:
         body = usage_report.spend_csv(con, fl, payer)
     return Response(body, media_type="text/csv; charset=utf-8", headers={

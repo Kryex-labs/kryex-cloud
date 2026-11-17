@@ -306,6 +306,11 @@ def member_share(body: ShareBody, user: dict = Depends(license_user)):
                            n=len(html), v=int(body.version or 1), x=expires, l=listed)
             sid = str(rows[0][0])
             kind = "artifact.shared"
+            # Which app shared it (desktop app or web machine, from the licence): migration 086, app/client_filter.py.
+            from . import client_filter as _cf
+            if _cf.has_column(con, "artifact_shares", "client"):
+                con.run("update kryex.artifact_shares set client = :c where id = cast(:i as uuid)",
+                        c=_cf.client_of_claims(user), i=sid)
         r = con.run(f"select {_SHARE_COLS} from kryex.artifact_shares where id = cast(:i as uuid)", i=sid)[0]
         share = _share_row(r, pol)
         _policy.audit_event(con, "user", owner_email or uid, kind,
@@ -488,11 +493,18 @@ def listed_for_viewer(authorization: str = Header(default="")):
 
 # ── Kryex Admin ──────────────────────────────────────────────────────────────
 @router.get("/artifacts")
-def admin_list(status: str = "live", q: str = "", admin: dict = Depends(admin_auth)):
+def admin_list(status: str = "live", q: str = "", client: str = "", admin: dict = Depends(admin_auth)):
+    from . import client_filter as _cf
+    client = _cf.norm_client(client)
     with db() as con:
         oid = _caller_org(con, admin)
         where = ["org_id = cast(:o as uuid)"]
         args = {"o": oid}
+        # client: the app that shared it (app/client_filter.py); shares from before migration 086 by the person.
+        s_alias = "artifact_shares"
+        csql = _cf.record_client_sql(con, "artifact_shares", s_alias, "owner_id")
+        if client:
+            where.append(f"{csql} = :cf_client"); args["cf_client"] = client
         if status == "live":
             where.append("revoked_at is null")
         elif status == "revoked":
@@ -500,17 +512,18 @@ def admin_list(status: str = "live", q: str = "", admin: dict = Depends(admin_au
         if q.strip():
             where.append("(title ilike :q or owner_email ilike :q)")
             args["q"] = f"%{q.strip()}%"
-        rows = con.run(f"""select {_SHARE_COLS}, owner_email, html_chars, last_viewed_at, revoked_by
+        rows = con.run(f"""select {_SHARE_COLS}, owner_email, html_chars, last_viewed_at, revoked_by, {csql}
                            from kryex.artifact_shares where {' and '.join(where)}
                            order by updated_at desc limit 500""", **args)
         pol = org_policy(con, oid)
     out = []
     for r in rows:
         d = _share_row(r[:13], pol)
-        d.update(owner=r[13], chars=r[14], last_viewed_at=_ts(r[15]), revoked_by=r[16] or "",
+        d.update(owner=r[13], chars=r[14], last_viewed_at=_ts(r[15]), revoked_by=r[16] or "", client=r[17],
                  blocked_by_policy=(not r[9]) and r[2] not in allowed_levels(oid, pol))
         out.append(d)
-    return {"shares": out, "policy": pol, "levels": allowed_levels(oid, pol), "free_org": oid == _policy.FREE_ORG}
+    return {"shares": out, "policy": pol, "levels": allowed_levels(oid, pol), "free_org": oid == _policy.FREE_ORG,
+            "client": {"client": client}}
 
 
 @router.post("/artifacts/{share_id}/revoke")

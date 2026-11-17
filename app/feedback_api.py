@@ -158,6 +158,10 @@ def submit_feedback(body: dict, user: dict = Depends(license_user)):
             if prior:
                 return {"ok": True, "id": prior[0][0], "ref": f"KX-{prior[0][0]}", "duplicate": True}
             raise
+        # Which app sent it (desktop app or web machine, from the licence): migration 086, app/client_filter.py.
+        from . import client_filter as _cf
+        if _cf.has_column(con, "feedback", "client"):
+            con.run("update kryex.feedback set client = :c where id = :i", c=_cf.client_of_claims(user), i=fid)
         for role, name, ctype, raw in files:
             con.run("""insert into kryex.feedback_files (feedback_id, role, name, content_type, size, data)
                        values (:f, :r, :n, :t, :s, :d)""", f=fid, r=role, n=name, t=ctype, s=len(raw), d=raw)
@@ -516,25 +520,36 @@ _notify.TASKS["feedback_auto_reply"] = _auto_reply
 # ── Staff side ───────────────────────────────────────────────────────────────
 
 @platform_router.get("/feedback", dependencies=[Depends(platform_admin_auth)])
-def list_feedback(status: str = "", kind: str = "", limit: int = 100):
+def list_feedback(status: str = "", kind: str = "", limit: int = 100, client: str = ""):
     limit = max(1, min(int(limit or 100), 200))
+    from . import client_filter as _cf
+    client = _cf.norm_client(client)
     where, args = [], {}
     if status in STATUSES:
         where.append("f.status = :s"); args["s"] = status
     if kind in KINDS:
         where.append("f.kind = :k"); args["k"] = kind
-    w = ("where " + " and ".join(where)) if where else ""
     with db() as con:
+        # client: the desktop app or the web (app/client_filter.py); reports from before migration 086 by the person.
+        csql = _cf.record_client_sql(con, "feedback", "f")
+        cscope, cargs = _cf.record_scope(con, client, "feedback", "f")
+        if cscope:
+            where.append(cscope[len(" and "):]); args.update(cargs)
+        w = ("where " + " and ".join(where)) if where else ""
         rows = con.run(
             f"""select f.id, f.created_at, f.email, f.kind, left(f.message, 240), f.status, f.app_version, f.platform,
                        (select count(*) from kryex.feedback_files x where x.feedback_id = f.id and x.role <> 'logs'),
-                       exists (select 1 from kryex.feedback_files x where x.feedback_id = f.id and x.role = 'logs')
+                       exists (select 1 from kryex.feedback_files x where x.feedback_id = f.id and x.role = 'logs'),
+                       {csql}
                   from kryex.feedback f {w} order by f.created_at desc limit {limit}""", **args)
-        counts = dict(con.run("select status, count(*) from kryex.feedback group by status"))
+        counts = dict(con.run(f"select f.status, count(*) from kryex.feedback f where true{cscope} group by f.status",
+                              **cargs))
+        cinfo = {"client": client, **_cf.info(con)}
     return {"counts": {s: int(counts.get(s, 0)) for s in STATUSES},
             "reports": [{"id": r[0], "ref": f"KX-{r[0]}", "created_at": r[1].isoformat() if r[1] else None, "email": r[2],
                          "kind": r[3], "preview": r[4], "status": r[5], "app_version": r[6], "platform": r[7],
-                         "images": int(r[8]), "has_logs": bool(r[9])} for r in rows]}
+                         "images": int(r[8]), "has_logs": bool(r[9]), "client": r[10]} for r in rows],
+            "client": cinfo}
 
 
 @platform_router.get("/feedback/{fid}", dependencies=[Depends(platform_admin_auth)])

@@ -102,7 +102,8 @@ select u.id::text, u.email, u.created_at, u.email_confirmed_at, u.last_sign_in_a
        coalesce(p.settings->'free_models'->>'off', 'false') = 'true'
          and (coalesce(p.settings->'free_models'->>'until', '') = ''
               or (p.settings->'free_models'->>'until')::timestamptz > now()),
-       coalesce(p.settings->'free_models'->>'reason', '')
+       coalesce(p.settings->'free_models'->>'reason', ''),
+       d.n_web, d.n_desktop, g.web_7d, g.web_total, w.web_seen, {sessions}
   from auth.users u
   left join kryex.profiles p on p.user_id = u.id
   left join kryex.orgs o on o.id = p.org_id
@@ -112,12 +113,18 @@ select u.id::text, u.email, u.created_at, u.email_confirmed_at, u.last_sign_in_a
                (array_agg(platform order by last_seen_at desc nulls last))[1] as platform,
                (array_agg(app_version order by last_seen_at desc nulls last))[1] as app_version,
                max(last_seen_at) as last_seen,
-               (array_agg(last_ip order by last_seen_at desc nulls last))[1] as last_ip
+               (array_agg(last_ip order by last_seen_at desc nulls last))[1] as last_ip,
+               count(*) filter (where app_version = 'web') as n_web,
+               count(*) filter (where coalesce(app_version, '') <> 'web') as n_desktop
           from kryex.devices dv where dv.user_id = u.id) d on true
   left join lateral (
         select count(*) filter (where ts > now() - interval '7 days') as calls_7d,
-               count(*) as calls_total, max(ts) as last_call
+               count(*) as calls_total, max(ts) as last_call,
+               count(*) filter (where ts > now() - interval '7 days' and {web_call}) as web_7d,
+               count(*) filter (where {web_call}) as web_total
           from kryex.gateway_usage gu where gu.user_id = u.id) g on true
+  left join lateral (
+        select max(seen_at) as web_seen from kryex.web_presence wp where wp.user_id = u.id) w on true
   left join lateral (
         select count(*) filter (where ts > now() - interval '7 days') as tools_7d,
                count(*) as tools_30d, max(ts) as last_tool
@@ -135,6 +142,33 @@ def _ts(v) -> float | None:
     return v.timestamp() if hasattr(v, "timestamp") else None
 
 
+def _list_rows(con):
+    from . import client_filter as _cf
+    web_call = (f"{_cf.row_client_sql('gu')} = 'web'" if _cf.has_column(con, "gateway_usage", "client")
+                else f"{_cf.estimated_client_sql('gu.user_id')} = 'web'")
+    sql = _LIST_SQL.replace("{web_call}", web_call)
+    try:
+        return con.run(sql.replace("{sessions}", "(select s.sessions from kryex.web_session_summaries s "
+                                                 "where s.user_id = u.id)"), lim=_LIST_LIMIT)
+    except Exception:
+        # Migration 083 (web machines' session lists) not applied: everything else still answers.
+        return con.run(sql.replace("{sessions}", "null::jsonb"), lim=_LIST_LIMIT)
+
+
+def _clients(n_web, n_desk, web_seen, sessions) -> dict:
+    import json as _json
+    chat = code = 0
+    try:
+        items = sessions if isinstance(sessions, list) else _json.loads(sessions or "[]")
+        for s in items or []:
+            if isinstance(s, dict):
+                code, chat = (code + 1, chat) if s.get("kind") == "code" else (code, chat + 1)
+    except Exception:
+        pass
+    return {"desktop": bool(n_desk), "web": bool(n_web) or web_seen is not None,
+            "web_seen_at": _iso(web_seen) if web_seen is not None else None, "chat": chat, "code": code}
+
+
 def list_signups(con) -> list:
     out = []
     blocked = {r[0] for r in con.run("select lower(value) from kryex.blocked_identities where kind = 'email'")}
@@ -142,7 +176,8 @@ def list_signups(con) -> list:
          has_profile, pstatus, org_id, org_name,
          n_dev, dlabel, dplat, dver, dlast, dip,
          calls_7d, calls_total, last_call, tools_7d, tools_30d, last_tool, n_fb,
-         free_off, free_reason) in con.run(_LIST_SQL, lim=_LIST_LIMIT):
+         free_off, free_reason,
+         n_web, n_desk, web_7d, web_total, web_seen, sessions) in _list_rows(con):
         last_active = max([t for t in (_ts(last_signin), _ts(dlast), _ts(last_call), _ts(last_tool)) if t] or [0]) or None
         r = {
             "user_id": uid, "email": email or "", "name": _name(user_meta), "avatar_url": _avatar(user_meta),
@@ -163,6 +198,12 @@ def list_signups(con) -> list:
             "test": is_test_address(email),
             "blocked": (email or "").lower() in blocked,
             "free_models_off": bool(free_off), "free_models_reason": free_reason or "",
+            # Desktop | Web (app/client_filter.py): which apps this person uses, model calls per app (calls from
+            # before the app was recorded are placed by the person's devices), their web machine's Chat/Code sessions.
+            "clients": _clients(n_web, n_desk, web_seen, sessions),
+            "model_calls_by_client": {
+                "web": {"7d": int(web_7d or 0), "total": int(web_total or 0)},
+                "desktop": {"7d": int(calls_7d or 0) - int(web_7d or 0), "total": int(calls_total or 0) - int(web_total or 0)}},
         }
         r["stage"] = _stage(r)
         r.pop("last_active_ts")

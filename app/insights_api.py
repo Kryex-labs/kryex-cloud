@@ -161,7 +161,8 @@ def _like(s: str) -> str:
 
 # ── The one query ────────────────────────────────────────────────────────────
 def _query(con, oid: str, d_start: date, d_end: date, model: str, user: str, group: str,
-           staff: bool, source: str = "all", partner_ids: list | None = None) -> dict:
+           staff: bool, source: str = "all", partner_ids: list | None = None, client: str = "",
+           surface: str = "") -> dict:
     span = (d_end - d_start).days + 1
     s, e = _ts(d_start), _ts(d_end + timedelta(days=1))
     ps = _ts(d_start - timedelta(days=span))
@@ -188,6 +189,21 @@ def _query(con, oid: str, d_start: date, d_end: date, model: str, user: str, gro
     if partner_ids is not None:           # a design-partner group (app/partner_groups.py): its accounts only
         extra += " and p.user_id = any(cast(:pids as uuid[]))"
         args["pids"] = partner_ids or ["00000000-0000-0000-0000-000000000000"]
+    # Desktop | Web (app/client_filter.py): the people who use that app, and only that app's calls.
+    from . import client_filter as _cf
+    cscope, cargs = _cf.person_scope(client, "p.user_id")
+    extra += cscope
+    args.update(cargs)
+    gclient = oclient = ""
+    if client:
+        if _cf.has_column(con, "gateway_usage", "client"):
+            gclient, ga = _cf.usage_scope(client, surface, "g")
+            args.update(ga)
+        if _cf.has_column(con, "own_key_usage", "client"):
+            oclient, oa = _cf.usage_scope(client, "", "o")
+            args.update(oa)
+        if surface:
+            oclient += " and false"        # own-key calls never say Chat or Code
     own_model = model.startswith(OWN_PREFIX)
     use_kryex = source in ("all", "kryex") and not own_model
     use_own = source in ("all", "own") and not (model and not own_model)
@@ -201,7 +217,7 @@ def _query(con, oid: str, d_start: date, d_end: date, model: str, user: str, gro
         select g.user_id, g.ts, g.model, g.tokens_in, g.tokens_out, g.status, 'kryex'::text as src,
                null::numeric as cost
           from kryex.gateway_usage g
-         where g.user_id in (select user_id from mem) and g.ts >= :ps and g.ts < :e{mfilter}"""
+         where g.user_id in (select user_id from mem) and g.ts >= :ps and g.ts < :e{mfilter}{gclient}"""
     if use_own:
         ofilter = ""
         if own_model:
@@ -212,7 +228,7 @@ def _query(con, oid: str, d_start: date, d_end: date, model: str, user: str, gro
         select o.user_id, o.ts, '{OWN_PREFIX}' || o.model, o.tokens_in, o.tokens_out, o.status, 'own'::text,
                o.cost_usd
           from kryex.own_key_usage o
-         where o.user_id in (select user_id from mem) and o.ts >= :ps and o.ts < :e{ofilter}"""
+         where o.user_id in (select user_id from mem) and o.ts >= :ps and o.ts < :e{ofilter}{oclient}"""
     last_call = ("(select max(g.ts) from kryex.gateway_usage g where g.user_id = m.user_id)" if source == "kryex" else
                  """greatest((select max(g.ts) from kryex.gateway_usage g where g.user_id = m.user_id),
                                        (select max(o.ts) from kryex.own_key_usage o where o.user_id = m.user_id))""")
@@ -395,7 +411,7 @@ def _sorted(users: list, sort: str, order: str) -> list:
 
 
 def _build(con, who: dict, frm: str, to: str, model: str, user: str, group: str, org: str, source: str = "all",
-           partner: str = ""):
+           partner: str = "", client: str = "", surface: str = ""):
     t0 = time.perf_counter()
     d_start, d_end, clamped = _range(frm, to)
     oid = _resolve_org(who, org)
@@ -414,15 +430,19 @@ def _build(con, who: dict, frm: str, to: str, model: str, user: str, group: str,
             raise HTTPException(403, "Partner groups are for Kryex Labs staff")
         from . import partner_groups as _pg
         partner_ids = _pg.member_ids(con, partner)
-    raw = _query(con, oid, d_start, d_end, model, user, group, bool(who.get("staff")), source, partner_ids)
+    raw = _query(con, oid, d_start, d_end, model, user, group, bool(who.get("staff")), source, partner_ids,
+                 client, surface)
     span = (d_end - d_start).days + 1
     return raw, oid, d_start, d_end, span, clamped, model, user, group, t0
 
 
 def _payload(con, who, frm, to, model, user, group, activity, sort, order, limit, offset, org,
-             source: str = "all", partner: str = "") -> dict:
+             source: str = "all", partner: str = "", client: str = "", surface: str = "") -> dict:
+    from . import client_filter as _cf
+    client = _cf.norm_client(client)
+    surface = _cf.norm_surface(surface, client)
     raw, oid, d_start, d_end, span, clamped, model, user, group, t0 = _build(con, who, frm, to, model, user, group, org,
-                                                                             source, partner)
+                                                                             source, partner, client, surface)
     users = _users(raw.get("users") or [])
     for u in users:
         u["source"] = SOURCE_LABELS[source]
@@ -509,7 +529,9 @@ def _payload(con, who, frm, to, model, user, group, activity, sort, order, limit
                   "clamped": clamped, "max_days": MAX_DAYS},
         "filters": {"model": model, "user": user, "group": group, "activity": activity, "sort": sort,
                     "order": order, "limit": limit, "offset": offset, "org": oid, "source": source,
-                    "partner": (partner or "").strip()[:80]},
+                    "partner": (partner or "").strip()[:80], "client": client, "surface": surface},
+        # Desktop | Web (app/client_filter.py): calls recorded before recorded_since are placed by the person's devices.
+        "client": {"client": client, "surface": surface, **_cf.info(con)},
         "scope": {"org_id": oid, "org_name": _org_name(raw, oid, users), "staff": bool(who.get("staff")),
                   "own_org_id": who.get("org_id") or "", "free_org_id": _policy.FREE_ORG},
         "totals": totals, "series": series, "models": models,
@@ -526,6 +548,9 @@ def _payload(con, who, frm, to, model, user, group, activity, sort, order, limit
             "last_active": "Latest of: last model call (any model, any time), device last seen, last sign-in.",
             "tool_calls": "Governed tool decisions in the period (not shown when a model is picked).",
             "days": "UTC calendar days; the previous period is the same length, immediately before.",
+            "client": "Desktop = the Kryex Code app on a computer; Web = Kryex on the web (app.kryexlabs.com). People are "
+                      "in a view when they use that app (a person can use both); their calls are only that app's. "
+                      "Tool calls are counted per person, for both apps together.",
         },
     }
     if who.get("staff"):
@@ -609,11 +634,12 @@ def _model_options(con, oid: str, used: list) -> list:
 def insights(frm: str = Query("", alias="from"), to: str = "", model: str = "", user: str = "",
              group: str = "", activity: str = "all", sort: str = "tokens", order: str = "",
              limit: int = 50, offset: int = 0, org: str = "", source: str = "all", partner: str = "",
-             who: dict = Depends(insights_auth)):
+             client: str = "", surface: str = "", who: dict = Depends(insights_auth)):
     activity, sort, order, limit, offset = _params(activity, sort, order, limit, offset)
     source = _source(source)
     with db() as con:
-        out = _payload(con, who, frm, to, model, user, group, activity, sort, order, limit, offset, org, source, partner)
+        out = _payload(con, who, frm, to, model, user, group, activity, sort, order, limit, offset, org, source, partner,
+                       client, surface)
         out["model_options"] = _model_options(con, out["scope"]["org_id"], out["models"])
         return out
 
@@ -643,13 +669,14 @@ def _cell(v) -> str:
 def insights_export(frm: str = Query("", alias="from"), to: str = "", model: str = "", user: str = "",
                     group: str = "", activity: str = "all", sort: str = "tokens", order: str = "",
                     org: str = "", source: str = "all", format: str = "csv", partner: str = "",
-                    who: dict = Depends(insights_auth)):
+                    client: str = "", surface: str = "", who: dict = Depends(insights_auth)):
     if (format or "csv").lower() != "csv":
         raise HTTPException(422, "format must be csv")
     activity, sort, order, _, _ = _params(activity, sort, order, 1, 0)
     source = _source(source)
     with db() as con:
-        out = _payload(con, who, frm, to, model, user, group, activity, sort, order, 10 ** 9, 0, org, source, partner)
+        out = _payload(con, who, frm, to, model, user, group, activity, sort, order, 10 ** 9, 0, org, source, partner,
+                       client, surface)
     buf = io.StringIO()
     w = csv.writer(buf, lineterminator="\n")
     w.writerow([label for _, label in CSV_COLUMNS])

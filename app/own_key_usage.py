@@ -163,19 +163,25 @@ def report_own_key_usage(body: dict, user: dict = Depends(license_user)):
             rows.append(r)
         accepted = 0
         if rows:
+            # Which app reported them (desktop app or web machine, from the licence): migration 086,
+            # app/client_filter.py. Before the migration, the row is stored exactly as it always was.
+            from . import client_filter as _cf
+            with_client = _cf.has_column(con, "own_key_usage", "client")
             ins = con.run(
-                """insert into kryex.own_key_usage
+                f"""insert into kryex.own_key_usage
                        (user_id, org_id, client_call_id, ts, model, provider, tokens_in, tokens_cached,
-                        tokens_cache_write, tokens_out, duration_ms, status, cost_usd, cost_source)
+                        tokens_cache_write, tokens_out, duration_ms, status, cost_usd, cost_source
+                        {", client" if with_client else ""})
                    select cast(:u as uuid), cast(:o as uuid), r.id, r.ts, r.model, r.provider, r.tokens_in,
                           r.tokens_cached, r.tokens_cache_write, r.tokens_out, r.duration_ms, r.status,
-                          r.cost_usd, r.cost_source
+                          r.cost_usd, r.cost_source {", cast(:cl as text)" if with_client else ""}
                      from jsonb_to_recordset(cast(:rows as jsonb)) as r(
                           id text, ts timestamptz, model text, provider text, tokens_in int, tokens_cached int,
                           tokens_cache_write int, tokens_out int, duration_ms int, status text,
                           cost_usd numeric, cost_source text)
                    on conflict (user_id, client_call_id) do nothing
-                   returning 1""", u=uid, o=org, rows=json.dumps(rows))
+                   returning 1""", u=uid, o=org, rows=json.dumps(rows),
+                **({"cl": _cf.client_of_claims(user)} if with_client else {}))
             accepted = len(ins)
     return {"reporting": True, "accepted": accepted, "duplicates": len(calls) - rejected - accepted,
             "rejected": rejected}

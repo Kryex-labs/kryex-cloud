@@ -2923,7 +2923,7 @@ def _au_day(v: str, name: str):
 
 def _au_filters(org: str, q: str = "", kind: str = "", group: str = "", actor_kind: str = "",
                 actor: str = "", outcome: str = "", session_id: str = "", date_from: str = "",
-                date_to: str = "", team: str = "") -> dict:
+                date_to: str = "", team: str = "", client: str = "") -> dict:
     """Validated filters -> {'shared': [sql], 'dims': {dimension: sql}, 'args': {...}, 'team': bool}.
     'shared' always applies (org, text, session, date range); each 'dims' entry is one facet
     dimension, left out when computing that dimension's own facet."""
@@ -2951,6 +2951,10 @@ def _au_filters(org: str, q: str = "", kind: str = "", group: str = "", actor_ki
         shared.append("e.ts >= cast(:dfrom as timestamptz)"); args["dfrom"] = f"{d_from.isoformat()}T00:00:00+00:00"
     if d_to:
         shared.append("e.ts < cast(:dto as timestamptz)"); args["dto"] = f"{(d_to + _td(days=1)).isoformat()}T00:00:00+00:00"
+    # client: events from the desktop app or from web machines (app/client_filter.py; fixed SQL, no input in it).
+    from . import client_filter as _cf
+    if _cf.audit_scope(client):
+        shared.append(_cf.audit_scope(client))
     dims = {}
     if kind:
         dims["group"] = "e.kind = :kind"; args["kind"] = kind
@@ -3104,7 +3108,7 @@ class _au_timeout:
 def audit_search(q: str = "", kind: str = "", group: str = "", actor_kind: str = "", actor: str = "",
                  outcome: str = "", session_id: str = "", date_from: str = "", date_to: str = "",
                  team: str = "", cursor: int = 0, since_id: int = 0, limit: int = 100,
-                 facets: bool = True, admin: dict = Depends(admin_auth)):
+                 facets: bool = True, client: str = "", admin: dict = Depends(admin_auth)):
     """Search the caller's whole audit history. Newest first; `cursor` (an event id) returns
     the page after it, `since_id` only events newer than it (the console's live poll).
     Totals and facets cover every page (skip them with facets=false when only paging)."""
@@ -3112,7 +3116,7 @@ def audit_search(q: str = "", kind: str = "", group: str = "", actor_kind: str =
     _seal_now()
     with db() as con:
         org = _caller_org(con, admin)
-        f = _au_filters(org, q, kind, group, actor_kind, actor, outcome, session_id, date_from, date_to, team)
+        f = _au_filters(org, q, kind, group, actor_kind, actor, outcome, session_id, date_from, date_to, team, client)
         with _au_timeout(con, "q" in f["args"]):
             events, next_cursor = _au_page(con, f, limit, max(0, int(cursor or 0)), max(0, int(since_id or 0)))
             out = {"events": events, "next_cursor": next_cursor}
@@ -3233,7 +3237,7 @@ def audit_csv_rows(con, f: dict, batch: int = 2000):
 @router.get("/audit/search/export")
 def audit_search_export(q: str = "", kind: str = "", group: str = "", actor_kind: str = "", actor: str = "",
                         outcome: str = "", session_id: str = "", date_from: str = "", date_to: str = "",
-                        team: str = "", format: str = "csv", admin: dict = Depends(admin_auth)):
+                        team: str = "", format: str = "csv", client: str = "", admin: dict = Depends(admin_auth)):
     """Every event matching the search filters as CSV, streamed (the signed, verifiable
     export is /audit/export -- this one is for spreadsheets)."""
     import csv as _csv
@@ -3244,7 +3248,7 @@ def audit_search_export(q: str = "", kind: str = "", group: str = "", actor_kind
         raise HTTPException(422, "format must be csv")
     with db() as con:
         org = _caller_org(con, admin)
-        f = _au_filters(org, q, kind, group, actor_kind, actor, outcome, session_id, date_from, date_to, team)
+        f = _au_filters(org, q, kind, group, actor_kind, actor, outcome, session_id, date_from, date_to, team, client)
         try:
             policy.audit_event(con, "admin", get_current_admin_email(admin), "audit.exported_csv",
                                {"filters": {k: v for k, v in (

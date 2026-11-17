@@ -201,8 +201,10 @@ def my_ratings(days: int = 365, user: dict = Depends(license_user)):
 
 # ── Kryex Labs staff ───────────────────────────────────────────────────────────────────────────────────────────────
 @platform_router.get("/ratings", dependencies=[Depends(platform_admin_auth)])
-def list_ratings(days: int = 30, rating: str = "", q: str = "", model: str = "", limit: int = 200):
+def list_ratings(days: int = 30, rating: str = "", q: str = "", model: str = "", limit: int = 200, client: str = ""):
     days = max(1, min(int(days or 30), 3650))
+    from . import client_filter as _cf
+    client = _cf.norm_client(client)
     limit = max(1, min(int(limit or 200), 500))
     where, args = ["r.created_at > now() - make_interval(days => :d)"], {"d": days}
     if rating in RATINGS:
@@ -212,9 +214,15 @@ def list_ratings(days: int = 30, rating: str = "", q: str = "", model: str = "",
     if q:
         where.append("(r.email ilike :q or r.comment ilike :q or r.device_label ilike :q or r.conv_id = :qe)")
         args["q"] = f"%{q[:120]}%"; args["qe"] = q[:120]
+    # client: the app the rated session ran in -- exactly, from the rating's device (app/client_filter.py).
+    rclient = _cf.device_client_sql("r")
+    if client:
+        where.append(f"{rclient} = :cf_client"); args["cf_client"] = client
     w = " and ".join(where)
     with db() as con:
         rows = con.run(f"select {_COLS} from kryex.session_ratings r where {w} order by r.created_at desc limit {limit}", **args)
+        row_client = dict(con.run(f"select r.id, {rclient} from kryex.session_ratings r where r.id = any(:ids)",
+                                  ids=[r[0] for r in rows])) if rows else {}
         counts = dict(con.run(f"select r.rating, count(*) from kryex.session_ratings r where {w} group by r.rating", **args))
         by_day = con.run(f"""select to_char(date_trunc('day', r.created_at), 'YYYY-MM-DD'),
                                     count(*) filter (where r.rating = 'good'), count(*) filter (where r.rating = 'fine'),
@@ -235,7 +243,8 @@ def list_ratings(days: int = 30, rating: str = "", q: str = "", model: str = "",
                         "bad_pct": round(100 * bad / total) if total else None},
             "by_day": [{"day": r[0], "good": int(r[1]), "fine": int(r[2]), "bad": int(r[3])} for r in by_day],
             "by_model": split(by_model), "by_version": split(by_version),
-            "items": [_row_json(r, full=True) for r in rows], "settings": cfg}
+            "items": [{**_row_json(r, full=True), "client": row_client.get(r[0])} for r in rows], "settings": cfg,
+            "client": {"client": client}}
 
 
 @platform_router.get("/ratings/settings", dependencies=[Depends(platform_admin_auth)])

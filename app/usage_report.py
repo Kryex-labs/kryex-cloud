@@ -8,6 +8,9 @@ Both read kryex.gateway_usage (one row per model call Kryex Server made) under t
     model       a gateway model key
     provider    the provider the model is configured with (gateway_models.provider)
     status      "ok" | "failed" | ""
+    client      "desktop" | "web" | "" -- which Kryex app made the call (app/client_filter.py; calls from before
+                migration 086 are placed by the person's devices)
+    surface     "chat" | "code" | "" -- Web only, and only calls that said which mode they came from
 
 Model health  calls, failures, response time, prompt-cache reads AND writes, per model and per day,
               plus a per-model drill-down (which orgs and people drive it).
@@ -30,6 +33,7 @@ import io
 from datetime import date, datetime, time as dtime, timedelta, timezone
 
 from . import provider_costs as _pc
+from . import client_filter as _cf
 
 MAX_DAYS = 366
 DEFAULT_DAYS = 7
@@ -46,7 +50,8 @@ def _parse_day(v):
         return None
 
 
-def parse_filters(frm=None, to=None, hours=None, org="", user="", model="", provider="", status="") -> dict:
+def parse_filters(frm=None, to=None, hours=None, org="", user="", model="", provider="", status="",
+                  client="", surface="") -> dict:
     now = datetime.now(timezone.utc)
     f, t = _parse_day(frm), _parse_day(to)
     clamped = False
@@ -72,7 +77,9 @@ def parse_filters(frm=None, to=None, hours=None, org="", user="", model="", prov
     return {"start": start, "end": end, "from": f.isoformat(), "to": t.isoformat(), "hours": rolling,
             "clamped": clamped, "org": (org or "").strip(), "user": (user or "").strip()[:200],
             "model": (model or "").strip()[:300], "provider": (provider or "").strip()[:100],
-            "status": st if st in ("ok", "failed") else ""}
+            "status": st if st in ("ok", "failed") else "",
+            "client": _cf.norm_client(client), "surface": _cf.norm_surface(surface, _cf.norm_client(client)),
+            "client_col": True}
 
 
 def _where(fl: dict, alias="g") -> tuple[str, dict]:
@@ -92,6 +99,15 @@ def _where(fl: dict, alias="g") -> tuple[str, dict]:
         w.append(f"{alias}.status = 'ok'")
     elif fl["status"] == "failed":
         w.append(f"{alias}.status <> 'ok'")
+    if fl.get("client"):
+        # Before migration 086 is applied (client_col False) every call is placed by the person's devices.
+        expr = (_cf.row_client_sql(alias) if fl.get("client_col", True)
+                else _cf.estimated_client_sql(f"{alias}.user_id"))
+        w.append(f"{expr} = :cf_client"); a["cf_client"] = fl["client"]
+        if fl.get("surface") and fl.get("client_col", True):
+            w.append(f"{alias}.surface = :cf_surface"); a["cf_surface"] = fl["surface"]
+        elif fl.get("surface"):
+            w.append("false")              # nothing has recorded Chat/Code yet
     return " and ".join(w), a
 
 
@@ -333,7 +349,8 @@ def spend(con, fl: dict, payer: str = "kryex") -> dict:
     # Anthropic's whole bill (Kryex's account). Exact per day and model; it includes usage on the same
     # account that didn't come through Kryex Server, which the reconciliation shows separately.
     bill = {"total": 0.0, "by_model": [], "by_day": {}, "shown": True, "reason": ""}
-    narrowed = bool(fl["org"] or fl["user"] or fl["status"] == "failed")
+    # A provider's daily bill can't be split by org, person or app: narrowed views show only what calls carry.
+    narrowed = bool(fl["org"] or fl["user"] or fl["status"] == "failed" or fl.get("client"))
     if payer == "org":
         bill.update(shown=False, reason="not_kryex")
     elif narrowed:
