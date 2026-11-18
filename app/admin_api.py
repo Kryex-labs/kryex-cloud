@@ -1333,6 +1333,11 @@ class CodePolicyBody(BaseModel):
     # Report usage of people's own model keys (metadata only; app/own_key_usage.py). None = not
     # sent (an older console): leave it as it is. Never on for the free-users org.
     own_key_usage_reporting: bool | None = None
+    # Tamper-proofing (docs/POLICY-ENFORCEMENT.md). None = not sent (an older console): leave it as it is.
+    # revoke_on_tamper: a Kryex Code whose signed policy check-in fails also loses this device's sign-in.
+    # require_current_app: refuse Kryex Code older than 0.2.45 (it can't prove which rules it enforces).
+    revoke_on_tamper: bool | None = None
+    require_current_app: bool | None = None
 
 
 def _validate_effort_levels(raw, field: str = "effort_levels", allowed=None):
@@ -1396,7 +1401,13 @@ def get_code_policy(org_id: str = "", admin: dict = Depends(admin_auth)):
             "effort_level_options": list(_effort_caps.LEVELS),
             # Usage of people's own model keys (metadata only). Absent = on; never for the free org.
             "own_key_usage_reporting": _own_key_reporting(oid, kc),
-            "own_key_usage_reporting_available": oid != _model_policy.FREE_ORG}
+            "own_key_usage_reporting_available": oid != _model_policy.FREE_ORG,
+            "revoke_on_tamper": bool(kc.get("revoke_on_tamper")),
+            "require_current_app": bool(kc.get("require_current_app")),
+            # Rules are checked on Kryex Cloud for Kryex models and the org's own; people's own keys and local models
+            # never reach it -- the console recommends "Kryex models only" when anything is restricted.
+            "rules_enforced_server_side": bool(kc.get("denied_tools") or kc.get("deny_destructive_tools")
+                                               or isinstance(kc.get("command_rules"), dict))}
 
 
 def _own_key_reporting(oid: str, kc: dict) -> bool:
@@ -1450,6 +1461,10 @@ def set_code_policy(body: CodePolicyBody, admin: dict = Depends(admin_auth)):
         _apply_effort_levels(kc, effort_levels)
         if own_key is not None and oid != _model_policy.FREE_ORG:
             kc["own_key_usage_reporting"] = bool(own_key)
+        if body.revoke_on_tamper is not None:
+            kc["revoke_on_tamper"] = bool(body.revoke_on_tamper)
+        if body.require_current_app is not None:
+            kc["require_current_app"] = bool(body.require_current_app)
 
         con.run("""update kryex.orgs
                       set settings = jsonb_set(
@@ -1465,7 +1480,9 @@ def set_code_policy(body: CodePolicyBody, admin: dict = Depends(admin_auth)):
                                  "deny_destructive_tools": deny_destructive,
                                  **({"command_rules": rules} if rules is not None else {}),
                                  **({"effort_levels": effort_levels} if effort_levels is not None else {}),
-                                 **({"own_key_usage_reporting": bool(own_key)} if own_key is not None else {})})
+                                 **({"own_key_usage_reporting": bool(own_key)} if own_key is not None else {}),
+                                 **({"revoke_on_tamper": bool(body.revoke_on_tamper)} if body.revoke_on_tamper is not None else {}),
+                                 **({"require_current_app": bool(body.require_current_app)} if body.require_current_app is not None else {})})
             # Every user's manifest must re-render, or an admin's change sits
             # invisible until each client's TTL happens to lapse.
             # (Profiles with no org belong to the default org: _ORG_SCOPE.)

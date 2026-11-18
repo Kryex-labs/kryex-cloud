@@ -98,18 +98,57 @@ def decode_license(token: str) -> dict:
         kid = jwt.get_unverified_header(token).get("kid")
     except jwt.PyJWTError:
         raise jwt.InvalidTokenError("malformed license")
+    try:
+        typ = str(jwt.get_unverified_header(token).get("typ") or "")
+    except jwt.PyJWTError:
+        typ = ""
+    if typ == POLICY_TYP:
+        # A signed policy (same key, different purpose) is never a licence: it would otherwise unlock the gateway.
+        raise jwt.InvalidTokenError("not a license")
     candidates = [pem for k, pem in keys if k == kid] if kid else [pem for _, pem in keys]
     if not candidates:
         raise jwt.InvalidTokenError("license signed with a key that is no longer accepted")
     last = None
     for pem in candidates:
         try:
-            return jwt.decode(token, pem, algorithms=["RS256"])
+            claims = jwt.decode(token, pem, algorithms=["RS256"], options={"verify_aud": False})
+            if "aud" in claims or "policy" in claims:
+                raise jwt.InvalidTokenError("not a license")
+            return claims
         except jwt.ExpiredSignatureError:
             raise
         except jwt.PyJWTError as e:
             last = e
     raise last or jwt.InvalidTokenError("invalid license")
+
+# ── Signed Kryex Code policy (the "brain check" work: app/brain.py, docs/POLICY-ENFORCEMENT.md) ────────────────
+# The policy part of the manifest is signed with the LICENSE key (already pinned in every desktop, with its rotation
+# path) for a DIFFERENT purpose: header typ "kx-policy", audience "kryex-policy". decode_license refuses anything with
+# that typ or an audience, and decode_policy refuses anything without both -- so neither token can stand in for the
+# other. The desktop checks it against its pinned keys and stops trusting an edited or missing copy.
+POLICY_TYP = "kx-policy"
+POLICY_AUD = "kryex-policy"
+POLICY_TTL_S = 24 * 3600
+
+
+def sign_policy(claims: dict) -> str:
+    now = int(time.time())
+    body = dict(claims, iss="kryex-cloud", aud=POLICY_AUD, iat=now, exp=now + POLICY_TTL_S)
+    return jwt.encode(body, PRIV_KEY_PEM, algorithm="RS256", headers={"kid": LICENSE_KID, "typ": POLICY_TYP})
+
+
+def decode_policy(token: str) -> dict:
+    """Verify a signed policy (tests and the admin console's check). Raises jwt errors."""
+    hdr = jwt.get_unverified_header(token)
+    if str(hdr.get("typ") or "") != POLICY_TYP:
+        raise jwt.InvalidTokenError("not a signed policy")
+    keys = license_verification_keys()
+    kid = hdr.get("kid")
+    candidates = [pem for k, pem in keys if k == kid] if kid else []
+    if not candidates:
+        raise jwt.InvalidTokenError("policy signed with a key that is not accepted")
+    return jwt.decode(token, candidates[0], algorithms=["RS256"], audience=POLICY_AUD)
+
 
 LICENSE_TTL_HOURS = 24          # extension refreshes daily; 72 h offline grace is client-side
 DEFAULT_TIER      = "free"

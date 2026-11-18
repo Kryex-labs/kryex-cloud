@@ -36,6 +36,7 @@ from . import effort_caps as _effort
 from . import free_access as _free_access
 from . import free_guard as _free_guard
 from . import client_filter as _client_filter
+from . import brain as _brain
 
 log = logging.getLogger("kryex.gateway")
 
@@ -570,6 +571,8 @@ def _chat_completions(request: Request, body: dict, user: dict):
     model_key = str(body.get("model") or "")
     user_id   = user["sub"]
     surface   = _client_filter.surface_of_body(body)    # read before kryex_* fields are dropped below
+    call_kind = str(body.get("kryex_call") or "")        # read before _strip_effort drops every kryex_* field
+    brain_ctx = None
 
     with db() as con:
         allowed = _allowed_models(con, user_id)
@@ -594,6 +597,7 @@ def _chat_completions(request: Request, body: dict, user: dict):
             })
         (_, _, kind, base_url, upstream_model, api_key, api_version, extra_headers, _inputs,
          provider, model_org) = rows[0]
+        _policy_check_in(con, user, request.headers.get("x-kryex-policy") or "")
         # Kryex's own free models: not for an account whose free models are off, nor from a blocked IP
         # (app/free_access.py). Org members and the person's own models are never affected.
         if _is_free_model(model_org):
@@ -639,6 +643,14 @@ def _chat_completions(request: Request, body: dict, user: dict):
         # (Claude summaries, Gemini thought summaries) streamed as reasoning_content. Older apps
         # never send it, so their requests are exactly what they were.
         show_thinking = str(body.get("kryex_thinking") or "") == "show"
+        # The organization's Kryex Code rules, enforced here (app/brain.py): denied tools hidden, the rules block first
+        # in the system prompt, and every tool call in the answer checked before any app can act on it.
+        if not blocked:
+            try:
+                body, brain_ctx = _brain.prepare(con, body, user, model_key)
+            except Exception as e:
+                log.warning("brain check prepare failed (call passes unchanged): %s", e)
+                brain_ctx = None
         body, requested = _strip_effort(body)
         effort = None
         if not blocked:
@@ -653,17 +665,19 @@ def _chat_completions(request: Request, body: dict, user: dict):
     bd = {**(bd or {}), "client": _client_filter.client_of_claims(user), "surface": surface}
     try:
         if kind == "anthropic":
-            return _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
+            resp = _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
                                     user_id, model_key, t0, quota_info, extra_headers=extra_headers, breakdown=bd,
-                                    effort=effort, show_thinking=show_thinking)
-        if kind == "gemini":
-            return _proxy_gemini(body, base_url, upstream_model, api_key,
+                                    effort=effort, show_thinking=show_thinking, call_kind=call_kind)
+        elif kind == "gemini":
+            resp = _proxy_gemini(body, base_url, upstream_model, api_key,
                                  user_id, model_key, t0, quota_info, extra_headers=extra_headers, breakdown=bd,
                                  effort=effort, show_thinking=show_thinking)
-        return _proxy_openai(body, base_url, upstream_model, api_key,
-                             user_id, model_key, t0, quota_info, extra_headers=extra_headers,
-                             azure=(kind == "azure-openai"), api_version=api_version, breakdown=bd,
-                             effort=effort, kryex_paid=_is_free_model(model_org))
+        else:
+            resp = _proxy_openai(body, base_url, upstream_model, api_key,
+                                 user_id, model_key, t0, quota_info, extra_headers=extra_headers,
+                                 azure=(kind == "azure-openai"), api_version=api_version, breakdown=bd,
+                                 effort=effort, kryex_paid=_is_free_model(model_org))
+        return _brain_gate(resp, brain_ctx)
     except HTTPException as e:
         # Claude (Kryex's own) couldn't take the call at all -- nothing has been sent to the app yet: answer it with the
         # free fallback model instead of an error (2026-11-19: two whole hours of failed first messages).
@@ -760,6 +774,34 @@ _OPENROUTER_URL = "https://openrouter.ai/api/v1/models"
 _OPENROUTER_TTL = 6 * 3600
 _OPENROUTER = {"data": {}, "at": 0.0, "busy": False}    # {id: entry} from OpenRouter's public list
 _OPENROUTER_LOCK = threading.Lock()
+
+
+def _policy_check_in(con, user: dict, header: str) -> None:
+    """Kryex Code 0.2.45+ says which signed policy it enforces (X-Kryex-Policy); a changed, stale or missing one stops
+    Kryex models and company connections for that app (403 policy_check_failed), tells the org's admins and, when the
+    org says so, revokes the device. A tripwire on top of the brain check -- see policy.check_in."""
+    try:
+        failure = _policy.check_in(con, user, header)
+    except Exception as e:
+        log.warning("policy check-in skipped: %s", e)
+        return
+    if failure:
+        raise HTTPException(403, detail=_policy.check_in_failed(con, user, failure))
+
+
+def _brain_gate(resp, ctx):
+    """The answer, checked by the brain (app/brain.py) when this person's policy restricts anything."""
+    if ctx is None:
+        return resp
+    if isinstance(resp, dict):
+        try:
+            out = _brain.gate_json(resp, ctx)
+        finally:
+            _brain.record(ctx)
+        return out
+    if isinstance(resp, StreamingResponse):
+        resp.body_iterator = _brain.agate_stream(resp.body_iterator, ctx)
+    return resp
 
 
 def _strip_effort(body: dict):
@@ -1949,7 +1991,7 @@ def _post_with_backoff(url, headers, payload, stream):
 
 def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
                      user_id, model_key, t0, quota_info=None, extra_headers=None, breakdown=None,
-                     effort=None, show_thinking=False):
+                     effort=None, show_thinking=False, call_kind=""):
     msgs, system = _openai_messages_to_anthropic(body.get("messages"))
     up = {"model": upstream_model,
           "max_tokens": int(body.get("max_tokens") or 4096),
@@ -2011,7 +2053,7 @@ def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
     # Kryex Code's one-off background calls (compression, titles, suggestions: kryex_call "side") are never continued,
     # so their conversation part is not cached: a compression request carries the whole conversation, and writing it at
     # the 1h rate (2x) was paid on every compression and never read. Tools and system keep their breakpoints.
-    tail_ttl = "off" if str(body.get("kryex_call") or "") == "side" else ANTHROPIC_TAIL_TTL
+    tail_ttl = "off" if (call_kind or str(body.get("kryex_call") or "")) == "side" else ANTHROPIC_TAIL_TTL
 
     def send(up):
         payload = _with_prompt_cache(up, prefix_ttl, tail_ttl) if ANTHROPIC_PROMPT_CACHE else up
@@ -3265,7 +3307,9 @@ def _generic_mcp_tool_call(con, user: dict, cid: str, cname: str, tool: str,
 
 
 @router.post("/v1/tools/call")
-def tool_call(body: dict, user: dict = Depends(license_user)):
+def tool_call(body: dict, request: Request, user: dict = Depends(license_user)):
+    with db() as con:
+        _policy_check_in(con, user, request.headers.get("x-kryex-policy") or "")
     ref = str(body.get("connection") or "")
     tool = str(body.get("tool") or "")
     args = body.get("arguments") or {}

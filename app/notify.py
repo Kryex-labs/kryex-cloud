@@ -43,7 +43,8 @@ CAPS = {"status_confirm": 3, "status_update": 40, "welcome": 1, "new_device": 5,
         "feedback_reply": 30, "connector_incident": 50, "license_tamper": 20, "new_signup": 300, "signup_digest": 48, "model_incident": 50,
         "limit_reached": 6, "budget_alert": 4, "device_blocked": 3, "device_rule_block": 100,
         "artifact_shared": 40, "session_shared": 40, "free_models_off": 3, "free_models_on": 3, "staff_message": 5, "free_circuit": 10, "network_blocked": 100,
-        "connector_linked": 20, "connector_linked_elsewhere": 5}
+        "connector_linked": 20, "connector_linked_elsewhere": 5,
+        "policy_repeated_blocks": 20, "policy_tamper": 20}
 
 SENT, SKIPPED, FAILED = "sent", "skipped", "failed"
 

@@ -20,11 +20,15 @@ Design invariants (see migrations/006):
 import contextvars
 import hashlib
 import json
+import logging
 import re
+import time
 
 import pg8000.native
 
 from . import crypto_vault as _crypto_vault
+
+log = logging.getLogger("kryex.policy")
 from . import mcp_client as _mcp_client
 
 CAP = {"none": 0, "read": 1, "write": 2, "admin": 3}
@@ -1097,11 +1101,12 @@ def build_manifest(con, user_id: str) -> dict:
         """insert into kryex.manifest_versions (user_id) values (:uid)
            on conflict (user_id) do update set user_id = excluded.user_id
            returning version""", uid=user_id)
-    return {"version": ver[0][0], "granted": granted, "no_access": stubs,
+    eff_policy = effective_code_policy(con, org_id, user_id)
+    manifest = {"version": ver[0][0], "granted": granted, "no_access": stubs,
             # The manifest is already per-user, so this is the natural place to
             # resolve org + individual policy into the ONE answer that applies
             # to this person. The client never has to combine tiers itself.
-            "org_policy": effective_code_policy(con, org_id, user_id),
+            "org_policy": eff_policy,
             # Own-key usage reporting + the org's web search key (migration 057).
             **own_key_and_search_flags(con, org_id),
             # Org instructions + the org skills that apply to this person (migration 050).
@@ -1110,6 +1115,168 @@ def build_manifest(con, user_id: str) -> dict:
             "client_reset": _client_reset_stamp(con, user_id),
             # Individual (self-serve) or enterprise (governed): app/editions.py, docs/EDITIONS.md.
             "edition": _edition_block(con, org_id)}
+    # The policy part, signed (app/main.py sign_policy): Kryex Code 0.2.45+ trusts nothing else. Older apps ignore it.
+    manifest.update(_signed_policy_fields(con, user_id, org_id, manifest))
+    return manifest
+
+
+# ── Signed policy + check-in (docs/POLICY-ENFORCEMENT.md) ──────────────────────────────────────────────────────
+POLICY_CHECKIN_GRACE_S = 600            # a policy replaced less than this ago is still accepted on a call
+POLICY_CHECKIN_FROM = (0, 2, 45)        # apps from this version send the check-in (older: the brain check covers them)
+_POLICY_HASH_CACHE: dict = {}           # user -> (time, hash)
+_POLICY_HASH_TTL_S = 30
+
+
+def policy_core(org_policy_: dict, edition: dict, plugins: list) -> dict:
+    """What the signature covers: everything an app enforces on its own."""
+    return {"org_policy": org_policy_ or {},
+            "features": (edition or {}).get("features") or {},
+            "edition": (edition or {}).get("name") or "",
+            "plugins": sorted([{"id": str(p.get("id") or ""), "content_hash": str(p.get("content_hash") or ""),
+                                "allow_hooks": bool(p.get("allow_hooks")), "allow_local_mcp": bool(p.get("allow_local_mcp"))}
+                               for p in plugins or []], key=lambda x: x["id"])}
+
+
+def policy_hash(core: dict) -> str:
+    import hashlib as _hl
+    return _hl.sha256(json.dumps(core, sort_keys=True, separators=(",", ":"), default=str).encode()).hexdigest()
+
+
+def _signed_policy_fields(con, user_id: str, org_id: str, manifest: dict) -> dict:
+    """{"org_policy_sig", "org_policy_hash"} -- or {} when signing isn't possible. Never raises, and never runs a
+    statement that can fail inside the manifest's transaction (before migration 090 there's no table)."""
+    try:
+        core = policy_core(manifest.get("org_policy"), manifest.get("edition"), manifest.get("org_plugins"))
+        h = policy_hash(core)
+        from .main import sign_policy
+        token = sign_policy({"sub": user_id, "org": org_id, "v": manifest.get("version"), "h": h, "policy": core})
+    except Exception as e:
+        log.warning("signed policy skipped: %s", e)
+        return {}
+    try:
+        if con.run("select to_regclass('kryex.policy_issued') is not null")[0][0]:
+            con.run("""insert into kryex.policy_issued (user_id, hash) values (cast(:u as uuid), :h)
+                       on conflict (user_id, hash) do update set issued_at = now()""", u=user_id, h=h)
+    except Exception as e:
+        log.warning("policy_issued not recorded: %s", e)
+    _POLICY_HASH_CACHE[user_id] = (time.time(), h)
+    return {"org_policy_sig": token, "org_policy_hash": h}
+
+
+def current_policy_hash(con, user_id: str) -> str:
+    hit = _POLICY_HASH_CACHE.get(user_id)
+    if hit and time.time() - hit[0] < _POLICY_HASH_TTL_S:
+        return hit[1]
+    org = con.run("select org_id from kryex.profiles where user_id = cast(:uid as uuid)", uid=user_id)
+    org_id = str(org[0][0]) if org and org[0][0] else DEFAULT_ORG
+    # Plugins: the manifest carries none on this branch (org plugins, migration 078, aren't merged), so none are signed.
+    h = policy_hash(policy_core(effective_code_policy(con, org_id, user_id), _edition_block(con, org_id), []))
+    _POLICY_HASH_CACHE[user_id] = (time.time(), h)
+    return h
+
+
+def _version_tuple(v: str) -> tuple:
+    import re as _re
+    m = _re.match(r"\s*(\d+)\.(\d+)\.(\d+)", str(v or ""))
+    return tuple(int(x) for x in m.groups()) if m else ()
+
+
+def parse_checkin(header: str) -> dict:
+    out = {}
+    for part in str(header or "").split(";"):
+        if "=" in part:
+            k, v = part.split("=", 1)
+            out[k.strip().lower()] = v.strip()[:200]
+    return out
+
+
+def _org_code_settings(con, user_id: str) -> dict:
+    try:
+        r = con.run("""select coalesce(o.settings->'kryex_code', '{}'::jsonb) from kryex.profiles p
+                        join kryex.orgs o on o.id = p.org_id where p.user_id = cast(:u as uuid)""", u=user_id)
+        v = r[0][0] if r else {}
+        return v if isinstance(v, dict) else (json.loads(v) if isinstance(v, str) else {})
+    except Exception:
+        return {}
+
+
+def check_in(con, user: dict, header: str) -> dict | None:
+    """None when this app's policy check-in passes (or doesn't apply); else {"reason", "detail"}.
+
+    Applies to Kryex Code 0.2.45+ (by the check-in's own app= or the device's recorded version). It is a tripwire: a
+    rebuilt app can send whatever it likes -- what makes that pointless is the brain check (app/brain.py) on every
+    call. An org can refuse older apps outright (kryex_code.require_current_app)."""
+    user_id = user["sub"]
+    ci = parse_checkin(header)
+    dev_app = ""
+    try:
+        if user.get("device_id"):
+            r = con.run("""select app_version from kryex.devices
+                            where user_id = cast(:u as uuid) and device_id = :d""", u=user_id, d=user["device_id"])
+            dev_app = str(r[0][0] or "") if r else ""
+    except Exception:
+        dev_app = ""
+    app = ci.get("app") or dev_app
+    new_app = bool(_version_tuple(app)) and _version_tuple(app) >= POLICY_CHECKIN_FROM
+    settings = _org_code_settings(con, user_id)
+    if not new_app:
+        if settings.get("require_current_app") and app:
+            return {"reason": "old_app", "detail": f"this organization requires Kryex Code 0.2.45 or later (this is {app})"}
+        return None
+    if not header:
+        return {"reason": "missing", "detail": "the app sent no policy check-in"}
+    if ci.get("t"):
+        return {"reason": "tamper", "detail": f"the app reported: {ci['t']}"}
+    h = ci.get("h") or ""
+    cur = current_policy_hash(con, user_id)
+    if h and h == cur:
+        return None
+    try:
+        rows = con.run("""select hash, extract(epoch from now() - first_at) from kryex.policy_issued
+                           where user_id = cast(:u as uuid) and hash in (:h, :c)""", u=user_id, h=h or "-", c=cur)
+    except Exception:
+        return None                                     # no table yet: don't refuse anyone over our own gap
+    issued = {r[0]: r for r in rows}
+    if h in issued and cur in issued and float(issued[cur][1] or 0) < POLICY_CHECKIN_GRACE_S:
+        return None                                     # the policy changed moments ago: the app catches up
+    if h in issued:
+        return {"reason": "stale", "detail": "the app is enforcing an older policy"}
+    return {"reason": "unknown", "detail": "the app's policy wasn't issued by Kryex"}
+
+
+def check_in_failed(con, user: dict, failure: dict) -> dict:
+    """Audit, tell the org's admins (once a day per person), revoke the device when the org says so; returns the
+    error body for the app (code policy_check_failed)."""
+    user_id = user["sub"]
+    org = con.run("select org_id from kryex.profiles where user_id = cast(:uid as uuid)", uid=user_id)
+    org_id = str(org[0][0]) if org and org[0][0] else DEFAULT_ORG
+    settings = _org_code_settings(con, user_id)
+    revoked = False
+    try:
+        audit_event(con, "system", "policy_checkin", "policy.check_failed",
+                    {"user_id": user_id, "device_id": user.get("device_id"), "reason": failure["reason"],
+                     "detail": failure.get("detail", "")[:200]}, org_id=org_id)
+        if settings.get("revoke_on_tamper") and failure["reason"] in ("tamper", "unknown", "missing") and user.get("device_id"):
+            con.run("""update kryex.devices set revoked_at = now(), revoked_by = 'policy'
+                        where user_id = cast(:u as uuid) and device_id = :d and revoked_at is null""",
+                    u=user_id, d=user["device_id"])
+            revoked = True
+    except Exception as e:
+        log.warning("policy check-in failure not fully recorded: %s", e)
+    try:
+        from . import notify as _notify
+        for addr in _notify.admins_of(con, org_id):
+            _notify.send_async("policy_tamper", addr, {"person": user.get("email") or user_id, "reason": failure["reason"],
+                                                       "detail": failure.get("detail", ""), "device_revoked": revoked},
+                               ref=f"{user_id}:{int(time.time() // 86400)}")
+    except Exception as e:
+        log.warning("policy tamper alert skipped: %s", e)
+    return {"code": "policy_check_failed", "reason": failure["reason"],
+            "message": ("This copy of Kryex Code was changed or its company rules were removed. Your admin has been "
+                        "notified. Kryex models and company connections are paused on this computer until you "
+                        "reinstall or sign in again."),
+            "device_revoked": revoked}
+
 
 
 def _edition_block(con, org_id: str) -> dict:
