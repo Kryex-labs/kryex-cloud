@@ -16,6 +16,11 @@ Both sides use the same capability map, `app/tool_caps.py`, byte-identical in th
 ## Capabilities
 
 `tool_caps.capability(name, args)` maps a call to `exec`, `write`, `read`, `network`, `browser`, `subagent` or `ui`.
+A name outside the catalogue (`KNOWN_TOOLS`) counts as **exec**: a tampered app could offer its own shell under any
+new name (`my_shell`, or `browser_exec` to borrow a family's prefix), so anything we don't know is hidden and refused
+whenever running programs is off. Everything Kryex Code really offers is in the catalogue; dynamic things (company and
+personal connections, local servers, plugin agents) go through `call_mcp_tool` / `delegate_task`.
+
 Turning the terminal off (`run_command` in `denied_tools`) denies the whole **exec family**:
 
 - `run_command`, and `call_mcp_tool` on a `local:` server (a local process);
@@ -43,6 +48,12 @@ Applies only when the org has a strict rule (`tool_caps.is_strict`). For each `/
    (`agent.tool_blocked_server`: tool, capability, rule id, a preview of at most 200 characters, never the
    conversation). At 10 blocks an hour for one person the org's admins get `policy_repeated_blocks` (once per hour).
    Counters are keyed per user + session (`blk:{uid}:s:{session}`, falling back to the turn, then the user).
+
+5. **Fails closed.** A failed org lookup or policy read means the lockdown rules (running programs off) for that call;
+   only the free-users org, which has no company rules, stays open. If applying the rules to a request fails, the
+   lockdown rules are applied instead; if even that can't be done the gateway answers **503 `rules_unavailable`** and
+   nothing is sent upstream. If the stream or JSON check breaks mid-answer, no tool call is passed on and the answer
+   ends with a plain notice.
 
 What it can't see: calls to a model the person reaches with **their own key** (they go straight to the provider).
 The admin console recommends allowing only Kryex models when that matters.
@@ -83,10 +94,10 @@ layer 1; the check-in catches casual tampering and tells the admin. **Require Kr
 
 ## Tests
 
-- `kryex-dev-tools/test_brain_check.py` (BC1–BC12): the gate on all three provider formats, text-leaked calls,
-  holdback caps, the end-of-turn rule, the side-call TTL fix.
+- `kryex-dev-tools/test_brain_check.py` (BC1–BC14): the gate on all three provider formats, text-leaked calls,
+  holdback caps, the end-of-turn rule, the side-call TTL fix, renamed tools, and failing closed.
 - `kryex-dev-tools/test_policy_server.py` (PS1–PS9, TEST DB): signing, verification both ways, check-in grace,
   refusal, revoke, admin alerts, the full `/v1/chat/completions` path.
-- `kryex-dev-tools/test_policy_desktop.py` (PD1–PD26): signed policy states, lockdown, every exec path, rerun,
+- `kryex-dev-tools/test_policy_desktop.py` (PD1–PD26, 91 checks): signed policy states, lockdown, every exec path, rerun,
   hooks, local MCP, and a scripted adversarial model through the real agent loop (incl. a sub-agent).
 - `kryex-dev-tools/test_policy_ui_electron.js` (PU1–PU6): Run button hidden, read-only strip, the refusal sheet.
