@@ -261,6 +261,9 @@ def check_call(name: str, raw_args, policy: dict, offered=None, command_decide=N
             if dec.get("action") == "block":
                 return {"rule": f"command_rule:{dec.get('kind') or ''}:{dec.get('id') or ''}", "capability": "exec",
                         "message": MESSAGES["command_rule"], "preview": preview}
-        if "run_command" in ((policy or {}).get("deny_destructive_tools") or []) and DESTRUCTIVE_CMD_RX.search(cmd):
+        # The older single switch decides only while no command rules exist: once an admin saved rules (even all
+        # "allow"), they replace it -- same as Kryex Code's own dispatch (kryex_gateway.command_rules is None).
+        if (not isinstance(rules, dict)
+                and "run_command" in ((policy or {}).get("deny_destructive_tools") or []) and DESTRUCTIVE_CMD_RX.search(cmd)):
             return {"rule": "destructive", "capability": "exec", "message": MESSAGES["destructive"], "preview": preview}
     return None
