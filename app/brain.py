@@ -125,7 +125,9 @@ def policy_prompt(policy: dict, strong: bool = False) -> str:
 
 
 def _session_key(body: dict) -> tuple[str, str]:
-    sid = str(body.get("session_id") or "").strip()[:80]
+    # Kryex Code 0.2.45+ sends kryex_session (one per conversation; dropped with every kryex_* field before the call
+    # goes upstream); OpenRouter-style clients send session_id.
+    sid = str(body.get("kryex_session") or body.get("session_id") or "").strip()[:80]
     if sid:
         return "s:" + sid, "session"
     turn = str(body.get("kryex_turn") or "").strip()[:80]
@@ -158,12 +160,16 @@ def _prepare(con, body: dict, user: dict, model_key: str, pol: dict, org_id: str
         raise ValueError("request body is not an object")
     key, kind = _session_key(body)
     prior = 0
-    try:
-        r = con.run(f"select n from kryex.rate_counters where key = :k and bucket = {_TEN}",
-                    k=f"blk:{user['sub']}:{key}")
-        prior = int(r[0][0]) if r else 0
-    except Exception:
-        prior = 0
+    # Earlier blocks count only within one conversation. With no conversation to tie them to (an app that sends no
+    # session) they're never carried over: one bad conversation would otherwise hold back every tool call this person
+    # makes, anywhere, for ten minutes.
+    if kind != "user":
+        try:
+            r = con.run(f"select n from kryex.rate_counters where key = :k and bucket = {_TEN}",
+                        k=f"blk:{user['sub']}:{key}")
+            prior = int(r[0][0]) if r else 0
+        except Exception:
+            prior = 0
     out = dict(body)
     tools = out.get("tools")
     offered = set()
