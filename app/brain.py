@@ -70,15 +70,33 @@ class Ctx:
 
 
 # ── before the call ─────────────────────────────────────────────────────────────────────────────────────────────
+# What applies when the rules can't be read or checked: running programs off (which also covers local tool servers and
+# files that run by themselves), with the rules block in the prompt. Never "unchecked" for a company with rules.
+LOCKDOWN = {"denied_tools": ["run_command"], "_lockdown": "rules_unavailable"}
+
+
+class RulesUnavailable(Exception):
+    """The company's rules couldn't be applied to this call at all: the gateway answers 503 instead of sending it."""
+
+
 def load_policy(con, user_id: str) -> tuple[dict, str]:
+    """(this person's effective Kryex Code policy, their org). Fails CLOSED: a read error is the LOCKDOWN policy --
+    except in the free-users org, which has no company rules to protect."""
     from . import policy as _policy
-    org = con.run("select org_id from kryex.profiles where user_id = cast(:u as uuid)", u=user_id)
-    org_id = str(org[0][0]) if org and org[0][0] else _policy.DEFAULT_ORG
+    try:
+        org = con.run("select org_id from kryex.profiles where user_id = cast(:u as uuid)", u=user_id)
+        org_id = str(org[0][0]) if org and org[0][0] else _policy.DEFAULT_ORG
+    except Exception as e:
+        log.warning("brain: org lookup failed for %s (rules locked down for this call): %s", str(user_id)[:8], e)
+        return dict(LOCKDOWN), ""
     try:
         pol = _policy.effective_code_policy(con, org_id, user_id) or {}
-    except Exception as e:                       # never let a policy read error take a model down ...
-        log.warning("brain: policy read failed for %s: %s", user_id[:8], e)
-        pol = {}
+    except Exception as e:
+        if org_id == getattr(_policy, "FREE_ORG", ""):
+            log.warning("brain: policy read failed for %s (free org: no company rules): %s", str(user_id)[:8], e)
+            return {}, org_id
+        log.warning("brain: policy read failed for %s (rules locked down for this call): %s", str(user_id)[:8], e)
+        pol = dict(LOCKDOWN)
     return pol, org_id
 
 
@@ -118,10 +136,26 @@ def _session_key(body: dict) -> tuple[str, str]:
 
 def prepare(con, body: dict, user: dict, model_key: str) -> tuple[dict, "Ctx | None"]:
     """The body to send upstream (denied tools removed, the rules block first) and the check's state -- or (body, None)
-    when this person's policy restricts nothing (the call is untouched)."""
+    when this person's policy restricts nothing (the call is untouched).
+
+    Fails CLOSED: if applying the rules goes wrong, the LOCKDOWN rules are applied instead; if even that can't be done
+    (a body we can't work with), RulesUnavailable -- the gateway answers 503 and nothing is sent upstream."""
     pol, org_id = load_policy(con, user["sub"])
     if not _tc.is_strict(pol):
         return body, None
+    try:
+        return _prepare(con, body, user, model_key, pol, org_id)
+    except Exception as e:
+        log.warning("brain: applying the rules failed (locked down for this call): %s", e)
+    try:
+        return _prepare(None, body, user, model_key, dict(LOCKDOWN), org_id)
+    except Exception as e:
+        raise RulesUnavailable(str(e)) from e
+
+
+def _prepare(con, body: dict, user: dict, model_key: str, pol: dict, org_id: str) -> tuple[dict, "Ctx"]:
+    if not isinstance(body, dict):
+        raise ValueError("request body is not an object")
     key, kind = _session_key(body)
     prior = 0
     try:
@@ -133,6 +167,8 @@ def prepare(con, body: dict, user: dict, model_key: str) -> tuple[dict, "Ctx | N
     out = dict(body)
     tools = out.get("tools")
     offered = set()
+    if tools is not None and not isinstance(tools, list):
+        raise ValueError("tools is not a list")
     if isinstance(tools, list):
         kept = []
         for t in tools:
@@ -149,6 +185,8 @@ def prepare(con, body: dict, user: dict, model_key: str) -> tuple[dict, "Ctx | N
             out.pop("tools", None)
             out.pop("tool_choice", None)
     block = policy_prompt(pol, strong=prior >= BLOCK_LIMIT)
+    if not isinstance(out.get("messages") or [], list):
+        raise ValueError("messages is not a list")
     msgs = list(out.get("messages") or [])
     if msgs and isinstance(msgs[0], dict) and msgs[0].get("role") == "system":
         first = dict(msgs[0])
@@ -440,6 +478,25 @@ class _Stream:
         return out
 
 
+_GATE_ERROR = ("Kryex couldn't check the rest of this answer against your organization's rules, so it was stopped. "
+               "Nothing more from it was passed on. Try again.")
+
+
+def _error_end() -> list:
+    """The stream's end after the check itself failed: a notice, a stop, the terminator -- never what was held."""
+    ch = {"object": "chat.completion.chunk",
+          "choices": [{"index": 0, "delta": {"content": "\n\n" + _GATE_ERROR}, "finish_reason": "stop"}]}
+    return [b"data: " + json.dumps(ch).encode() + b"\n\n", b"data: [DONE]\n\n"]
+
+
+def safe_json(data) -> dict:
+    """A non-streamed answer whose check failed: the text notice only, no tool calls."""
+    base = data if isinstance(data, dict) else {}
+    return {"id": base.get("id") or "", "object": "chat.completion", "model": base.get("model") or "",
+            "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": _GATE_ERROR}}],
+            "usage": base.get("usage") or {}}
+
+
 def gate_stream(chunks, ctx: Ctx):
     """Wraps an OpenAI-format SSE byte stream; yields the checked stream. Records what was blocked at the end."""
     st = _Stream(ctx)
@@ -465,6 +522,11 @@ def gate_stream(chunks, ctx: Ctx):
                 yield out
         if not done:
             for b in st.tail():
+                yield b
+    except Exception as e:
+        log.warning("brain: stream check failed (stream ended, nothing unchecked passed on): %s", e)
+        if not done:
+            for b in _error_end():
                 yield b
     finally:
         record(ctx)
@@ -535,6 +597,11 @@ async def agate_stream(chunks, ctx: Ctx):
                 yield out
         if not done:
             for b in st.tail():
+                yield b
+    except Exception as e:
+        log.warning("brain: stream check failed (stream ended, nothing unchecked passed on): %s", e)
+        if not done:
+            for b in _error_end():
                 yield b
     finally:
         threading.Thread(target=record, args=(ctx,), daemon=True, name="kryex-brain-record").start()

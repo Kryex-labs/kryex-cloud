@@ -649,8 +649,12 @@ def _chat_completions(request: Request, body: dict, user: dict):
             try:
                 body, brain_ctx = _brain.prepare(con, body, user, model_key)
             except Exception as e:
-                log.warning("brain check prepare failed (call passes unchanged): %s", e)
-                brain_ctx = None
+                # Fail CLOSED: prepare already falls back to the lockdown rules; reaching here means even that couldn't
+                # be applied, so nothing is sent upstream unchecked.
+                log.warning("brain check couldn't apply the rules (call refused): %s", e)
+                raise HTTPException(status_code=503, detail={
+                    "code": "rules_unavailable",
+                    "message": "Your organization's rules couldn't be checked, so this request wasn't sent. Try again."})
         body, requested = _strip_effort(body)
         effort = None
         if not blocked:
@@ -796,6 +800,9 @@ def _brain_gate(resp, ctx):
     if isinstance(resp, dict):
         try:
             out = _brain.gate_json(resp, ctx)
+        except Exception as e:
+            log.warning("brain check failed on an answer (tool calls withheld): %s", e)
+            out = _brain.safe_json(resp)
         finally:
             _brain.record(ctx)
         return out

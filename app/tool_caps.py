@@ -58,8 +58,15 @@ MESSAGES = {
 
 
 def capability(name: str, args: dict | None = None) -> str:
-    """The capability family of one call (the arguments matter for call_mcp_tool: a local server runs a program)."""
+    """The capability family of one call (the arguments matter for call_mcp_tool: a local server runs a program).
+
+    A name outside KNOWN_TOOLS is "exec": a tampered app could offer its own shell under any new name (my_shell, or
+    browser_exec to borrow a family's prefix), so anything we don't know is treated as able to run programs -- hidden and
+    refused whenever running programs is off. Every tool Kryex Code really offers is in KNOWN_TOOLS (dynamic things --
+    personal and company connections, local servers, plugin agents -- go through call_mcp_tool / delegate_task)."""
     n = str(name or "")
+    if n not in KNOWN_TOOLS:
+        return "exec"
     if n in _EXEC:
         return "exec"
     if n == "call_mcp_tool":
