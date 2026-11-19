@@ -131,10 +131,11 @@ def list_tenants():
 def list_signups():
     """Every account across every org (Supabase auth.users), with what Kryex
     knows about each: devices, activity, org, stage. See app/signups.py."""
-    from . import signups
+    from . import signups, signup_sources as _ss
     with db() as con:
         rows = signups.list_signups(con)
-    return {"signups": rows, "generated_at": __import__("time").time()}
+    # Where people came from and roughly where they are (migration 088): totals for the page's summary.
+    return {"signups": rows, "sources": _ss.summary(rows), "generated_at": __import__("time").time()}
 
 
 @router.get("/clients/people", dependencies=[Depends(platform_admin_auth)])

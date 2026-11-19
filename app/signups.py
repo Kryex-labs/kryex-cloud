@@ -238,10 +238,36 @@ def list_signups(con) -> list:
         r["stage"] = _stage(r)
         r.pop("last_active_ts")
         out.append(r)
+    srcs = sources_for(con, [r["user_id"] for r in out])
+    for r in out:
+        r["source"] = srcs.get(r["user_id"])
     return out
 
 
+_SRC_COLS = "source, referrer, utm_source, utm_medium, utm_campaign, landing, place, app, first_visit_at"
+
+
+def sources_for(con, uids: list) -> dict:
+    """{user_id: where they came from} (migration 088, app/signup_sources.py); {} before it's applied."""
+    from . import client_filter as _cf, signup_sources as _ss
+    if not uids or not _cf.has_column(con, "signup_sources", "source"):
+        return {}
+    try:
+        rows = con.run(f"select user_id::text, {_SRC_COLS} from kryex.signup_sources where user_id = any(cast(:u as uuid[]))",
+                       u=list(uids))
+    except Exception:
+        return {}
+    return {r[0]: _ss.view(r[1:]) for r in rows}
+
+
 def signup_detail(con, user_id: str) -> dict | None:
+    d = _signup_detail(con, user_id)
+    if d is not None:
+        d["source"] = sources_for(con, [user_id]).get(user_id)
+    return d
+
+
+def _signup_detail(con, user_id: str) -> dict | None:
     from . import signin_apps as _signin_apps
     rows = con.run("""select id::text, email, created_at, email_confirmed_at, last_sign_in_at, deleted_at,
                              raw_app_meta_data, raw_user_meta_data
@@ -392,8 +418,11 @@ def notify_new_signups(con) -> int:
     # whatever the attacker does -- and mark each account announced so no individual email follows later.
     if len(cands) <= SIGNUP_DIGEST_THRESHOLD:
         for uid, email, created, method, user_meta, came in cands:
+            src = sources_for(con, [uid]).get(uid) or {}
             data = {"email": email or "", "name": _name(user_meta), "method": method, "confirmed": True,
                     "came_from": came, "web_machine": _has_web_machine(con, uid),
+                    "source": src.get("label") or "", "referrer": src.get("referrer") or "",
+                    "campaign": src.get("utm_campaign") or "", "place": src.get("place") or "",
                     "created_at": _iso(created), "user_id": uid,
                     "today": int(totals[0] or 0), "week": int(totals[1] or 0), "total": int(totals[2] or 0)}
             for addr in recips:

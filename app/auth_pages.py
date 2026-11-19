@@ -467,6 +467,12 @@ def auth_login(state: str = Query(default=""), mode: str = Query(default=""), re
     with db() as con:
         exists = con.run("select 1 from kryex.pending_auth_sessions where state = :s", s=state) if state else []
         needs_confirm = bool(exists) and request is not None and not _network_ok(con, state, _request_ip(request))
+        if exists and request is not None:
+            # Where this person came from (migration 088, app/signup_sources.py): the website's first-visit note and the
+            # approximate place, kept on the pending sign-in for staff views. Never raises, never decides anything.
+            from . import client_filter as _cf, signup_sources as _ss
+            if _cf.has_column(con, "pending_auth_sessions", "source"):
+                _ss.capture(con, state, request)
     if needs_confirm:
         q = urlencode({"state": state, **({"mode": mode} if mode else {}), **({"provider": pv} if pv else {})})
         return _confirm_page(state, f"{KRYEX_CLOUD_URL}/auth/login?{q}")
@@ -1586,14 +1592,20 @@ def _store_completed_session(state: str, access_token: str, refresh_token: str, 
             return False
         from . import client_filter as _cf
         with_app = _cf.has_column(con, "pending_auth_sessions", "app")
+        with_src = with_app and _cf.has_column(con, "pending_auth_sessions", "source")
         row = con.run("update kryex.pending_auth_sessions set tokens = :t "
-                      f"where state = :s and tokens is null returning state{', app' if with_app else ''}",
+                      f"where state = :s and tokens is null returning state{', app' if with_app else ''}"
+                      f"{', source' if with_src else ''}",
                       t=json.dumps(tokens), s=state)
     if row and with_app:
         # Which app this person signed in from (migration 087): recorded in the background, after Supabase Auth has
         # vouched for the token. The sign-in itself never waits for it.
         from . import signin_apps as _sa
         _sa.note(row[0][1], access_token)
+    if row and with_src:
+        # Where a NEW person came from (migration 088): the same way, in the background, never waited for.
+        from . import signup_sources as _ss
+        _ss.note(row[0][2], row[0][1], access_token)
     return bool(row)
 
 
