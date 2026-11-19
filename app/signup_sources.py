@@ -215,6 +215,7 @@ def view(row) -> dict | None:
     if not row:
         return None
     src, ref, us, um, uc, land, place, app, fv = row
-    return {"source": src, "label": LABELS.get(src, src), "referrer": ref, "utm_source": us, "utm_medium": um,
+    label = ref if src == "other" and ref else LABELS.get(src, src)       # a site we don't know yet: its own domain
+    return {"source": src, "label": label, "referrer": ref, "utm_source": us, "utm_medium": um,
             "utm_campaign": uc, "landing": land, "place": place, "app": app,
             "first_visit_at": fv.isoformat() if hasattr(fv, "isoformat") else None}

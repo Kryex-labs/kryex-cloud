@@ -145,7 +145,7 @@ def _where(f: dict) -> tuple[str, dict]:
     if f.get("country"):
         parts.append("e.country = :cc"); p["cc"] = f["country"].upper()[:2]
     if f.get("source"):
-        parts.append("e.source = :src"); p["src"] = f["source"][:40]
+        parts.append(f"{_SRC} = :src"); p["src"] = f["source"][:120]
     if f.get("page"):
         parts.append("e.path ilike :pg"); p["pg"] = "%" + f["page"].replace("%", "").replace("_", "\\_")[:100] + "%"
     if f.get("kind") in ("view", "download"):
@@ -154,6 +154,15 @@ def _where(f: dict) -> tuple[str, dict]:
 
 
 _VKEY = "coalesce(nullif(e.vid, ''), e.visitor)"
+# A source is a known name (google, chatgpt, reddit, ...) -- or, for any site we don't know yet, that site's own domain,
+# so a new site sending visitors shows up as its own row instead of disappearing into "Other".
+_SRC = "(case when e.source = 'other' and e.referrer <> '' then e.referrer else e.source end)"
+_SU_SRC = "(case when s.source = 'other' and s.referrer <> '' then s.referrer else s.source end)"
+
+
+def label_of(key: str) -> str:
+    from . import signup_sources as _ss
+    return _ss.LABELS.get(key, key)
 
 
 def _accounts(con, vids: list) -> dict:
@@ -184,7 +193,7 @@ def report(con, f: dict) -> dict:
         sw += " and u.created_at < cast(:to as timestamptz) + interval '1 day'"; sp["to"] = p["to"]
     signups = int(con.run(f"select count(*) from auth.users u where u.deleted_at is null and {sw}", **sp)[0][0] or 0)
     try:
-        su_src = dict(con.run(f"""select s.source, count(*) from kryex.signup_sources s join auth.users u on u.id = s.user_id
+        su_src = dict(con.run(f"""select {_SU_SRC}, count(*) from kryex.signup_sources s join auth.users u on u.id = s.user_id
                                    where {sw} group by 1""", **sp))
     except Exception:
         su_src = {}
@@ -193,12 +202,12 @@ def report(con, f: dict) -> dict:
     start = "now() - make_interval(hours => :h)" if "h" in p else "cast(:fr as timestamptz)"
     src_rows = con.run(f"""with firsts as (select coalesce(nullif(vid, ''), visitor) as k, min(ts) as first_ts
                                              from kryex.site_events group by 1)
-                           select e.source, count(*), count(distinct {_VKEY}),
+                           select {_SRC}, count(*), count(distinct {_VKEY}),
                                   count(distinct {_VKEY}) filter (where f.first_ts >= {start})
                              from kryex.site_events e join firsts f on f.k = {_VKEY}
                             where {w} and e.kind = 'view' group by 1 order by 2 desc""", **p)
     total_views = sum(int(r[1]) for r in src_rows) or 1
-    sources = [{"source": s, "label": _ss.LABELS.get(s, s), "visits": int(n), "visitors": int(v), "new_visitors": int(nv),
+    sources = [{"source": s, "label": label_of(s), "known": s in _ss.LABELS, "visits": int(n), "visitors": int(v), "new_visitors": int(nv),
                 "share": round(100 * int(n) / total_views, 1), "signups": int(su_src.get(s, 0)),
                 "conversion": round(100 * int(su_src.get(s, 0)) / int(v), 1) if int(v) else 0.0}
                for s, n, v, nv in src_rows]
@@ -225,17 +234,17 @@ def report(con, f: dict) -> dict:
         f"""select date_trunc('day', e.ts)::date, count(distinct {_VKEY}) filter (where e.kind = 'view'),
                    count(*) filter (where e.kind = 'view'), count(*) filter (where e.kind = 'download')
               from kryex.site_events e where {w} group by 1 order by 1""", **p)]
-    recent_rows = con.run(f"""select e.ts, e.kind, e.path, e.source, e.country, e.city, e.device, e.platform, e.vid, e.visitor
+    recent_rows = con.run(f"""select e.ts, e.kind, e.path, {_SRC}, e.country, e.city, e.device, e.platform, e.vid, e.visitor
                                 from kryex.site_events e where {w} order by e.ts desc limit 100""", **p)
     acc = _accounts(con, [r[8] for r in recent_rows])
-    recent = [{"ts": ts.isoformat(), "kind": k, "path": pth, "source": s, "label": _ss.LABELS.get(s, s), "country": cc,
+    recent = [{"ts": ts.isoformat(), "kind": k, "path": pth, "source": s, "label": label_of(s), "country": cc,
                "name": country_name(cc), "city": city, "device": dev, "platform": pl,
                "visitor": (vid or vis)[:8], "account": acc.get(vid, "")}
               for ts, k, pth, s, cc, city, dev, pl, vid, vis in recent_rows]
     filters = {"countries": [[cc, country_name(cc)] for (cc,) in con.run(
                    "select distinct country from kryex.site_events where country <> '' order by 1")],
-               "sources": [[s, _ss.LABELS.get(s, s)] for (s,) in con.run(
-                   "select distinct source from kryex.site_events order by 1")]}
+               "sources": [[s, label_of(s)] for (s,) in con.run(
+                   f"select distinct {_SRC} from kryex.site_events e order by 1")]}
     return {"totals": {"views": views, "visitors": visitors, "downloads": downloads, "downloaders": downloaders,
                        "signups": signups, "converted_visitors": converted,
                        "conversion": round(100 * signups / visitors, 1) if visitors else 0.0},
@@ -246,12 +255,12 @@ def report(con, f: dict) -> dict:
 def live(con, f: dict | None = None) -> dict:
     """Who's on kryexlabs.com now: visitors with a page view in the last 5 minutes, their latest page; countries now."""
     from . import signup_sources as _ss
-    rows = con.run(f"""select distinct on ({_VKEY}) {_VKEY}, e.ts, e.path, e.source, e.country, e.city, e.device, e.vid
+    rows = con.run(f"""select distinct on ({_VKEY}) {_VKEY}, e.ts, e.path, {_SRC}, e.country, e.city, e.device, e.vid
                         from kryex.site_events e
                        where e.ts > now() - make_interval(secs => :s) and e.kind = 'view'
                        order by {_VKEY}, e.ts desc""", s=LIVE_S)
     acc = _accounts(con, [r[7] for r in rows])
-    people = sorted([{"visitor": k[:8], "last_seen": ts.isoformat(), "path": pth, "source": s, "label": _ss.LABELS.get(s, s),
+    people = sorted([{"visitor": k[:8], "last_seen": ts.isoformat(), "path": pth, "source": s, "label": label_of(s),
                       "country": cc, "name": country_name(cc) or "Unknown", "city": city, "device": dev,
                       "account": acc.get(vid, "")}
                      for k, ts, pth, s, cc, city, dev, vid in rows], key=lambda x: x["last_seen"], reverse=True)
