@@ -938,6 +938,12 @@ def _limit_reached_extras(con, user: dict, model_key: str, model_org, st: dict, 
             blocked["topups"] = tu
         if not _is_free_model(model_org):
             return
+        # A personal account on Kryex's models: their own API key keeps them going with no Kryex limit.
+        from . import editions as _editions
+        own_key = _editions.for_org(con, org_id) == _editions.INDIVIDUAL
+        if own_key:
+            blocked["own_key"] = {k: v for k, v in _quota.OWN_KEY.items() if k != "detail"}
+            blocked["detail"] = f'{(blocked.get("detail") or "").rstrip()} {_quota.OWN_KEY["detail"]}'.strip()
         guide = []
         for k, s2 in _quota.states(con, uid, list(names)).items():
             lim = int(s2.get("limit") or 0)
@@ -949,7 +955,7 @@ def _limit_reached_extras(con, user: dict, model_key: str, model_org, st: dict, 
             "reset_at": st["reset_at"].isoformat() if hasattr(st.get("reset_at"), "isoformat") else str(st.get("reset_at") or ""),
             "alternatives": [{"name": a["display_name"], "left": a.get("remaining"), "unlimited": bool(a.get("unlimited"))}
                              for a in (blocked.get("alternatives") or [])],
-            "topups": tu, "models": guide[:6]},
+            "topups": tu, "models": guide[:6], "own_key": own_key},
             ref=f"limit-{model_key}-{str(st.get('reset_at'))[:13]}")
     except Exception as e:
         log.info("limit-reached extras for %s skipped: %s", model_key, e)

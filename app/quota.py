@@ -239,6 +239,17 @@ def charge(con, user_id, model_key, tokens, now=None):
         _add(con, "kryex.user_pool_usage", ["user_id"], [user_id], tokens, st["mode"], st["hours"], now)
 
 
+# A spent limit on Kryex's models, for someone on a personal (individual) account: their own API key keeps them going
+# with no Kryex limit at all. The 429 carries it (gateway._limit_reached_extras) and the limit email says it too.
+OWN_KEY = {
+    "title": "Use your own API key",
+    "text": ("Add a key from Anthropic, OpenAI, Google or OpenRouter in Settings > Models and keep working with no "
+             "Kryex limit. You pay your provider directly for what you use."),
+    "where": "settings/models",
+    "detail": "Or add your own API key in Settings > Models to keep working with no Kryex limit.",
+}
+
+
 def fmt_tokens(n):
     n = int(n)
     if n >= 1_000_000:

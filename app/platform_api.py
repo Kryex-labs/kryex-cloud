@@ -186,6 +186,33 @@ def signup_detail(user_id: str):
 
 
 # ── Account control (app/user_admin.py) ────────────────────────────────────
+class EveryoneLimitsBody(BaseModel):
+    limits: dict                       # {"opus": tokens, "sonnet": tokens, "haiku": tokens, "<model key>": tokens}
+    hours: int = 24                    # every limit restores this long after a person's first use
+    keep_extras: bool = False          # leave extra tokens staff already gave running until they end
+
+
+@router.get("/limits/everyone", dependencies=[Depends(platform_admin_auth)])
+def everyone_limits_get():
+    """Kryex's own models: what everyone gets, and every exception to it (app/everyone_limits.py)."""
+    from . import everyone_limits as _el
+    with db() as con:
+        return _el.snapshot(con)
+
+
+@router.post("/limits/everyone")
+def everyone_limits_set(body: EveryoneLimitsBody, admin: dict = Depends(platform_admin_auth)):
+    """Same limits for everyone: set the numbers and remove every personal limit, running extra, partner plan and
+    automatic top-up, in one transaction. Returns what changed and what was removed (also in the audit log)."""
+    from . import everyone_limits as _el
+    with db() as con:
+        try:
+            done = _el.apply(con, body.limits, body.hours, (admin or {}).get("email", ""), body.keep_extras)
+        except ValueError as e:
+            raise HTTPException(422, str(e))
+        return {**done, "now": _el.snapshot(con)}
+
+
 class AccountActionBody(BaseModel):
     reason: str = ""
     block_ip: bool = False           # block: also block the last IP they used
