@@ -685,7 +685,9 @@ def _chat_completions(request: Request, body: dict, user: dict):
     except HTTPException as e:
         # Claude (Kryex's own) couldn't take the call at all -- nothing has been sent to the app yet: answer it with the
         # free fallback model instead of an error (2026-11-19: two whole hours of failed first messages).
-        fb = _free_fallback(request, body, user, user_id, model_key, model_org, kind, e, requested, bd, show_thinking)
+        # The fallback answer goes through the same brain check as any answer (its tool calls are judged too).
+        fb = _free_fallback(request, body, user, user_id, model_key, model_org, kind, e, requested, bd, show_thinking,
+                            brain_ctx=brain_ctx)
         if fb is not None:
             return fb
         # The provider refused for Kryex's own account (usage / credit limits): the person can't fix that, so the error
@@ -794,8 +796,20 @@ def _policy_check_in(con, user: dict, header: str) -> None:
 
 
 def _brain_gate(resp, ctx):
-    """The answer, checked by the brain (app/brain.py) when this person's policy restricts anything."""
+    """The answer, checked by the brain (app/brain.py) when this person's policy restricts anything. A dict, a
+    StreamingResponse, or an answer already wrapped as a JSONResponse (checked inside, status and headers kept). A
+    JSONResponse whose body isn't an answer object (an error body) carries no tool calls and passes as it is."""
     if ctx is None:
+        return resp
+    if isinstance(resp, JSONResponse):
+        try:
+            data = json.loads(bytes(resp.body or b"{}"))
+        except Exception:
+            data = None
+        if isinstance(data, dict):
+            out = _brain_gate(data, ctx)
+            hdrs = {k: v for k, v in resp.headers.items() if k.lower() not in ("content-length", "content-type")}
+            return JSONResponse(content=out, status_code=resp.status_code, headers=hdrs)
         return resp
     if isinstance(resp, dict):
         try:
@@ -1409,7 +1423,7 @@ def _provider_side(err: HTTPException) -> bool:
 
 
 def _free_fallback(request, body: dict, user: dict, user_id: str, model_key: str, model_org, kind: str,
-                   err: HTTPException, requested, bd: dict, show_thinking: bool):
+                   err: HTTPException, requested, bd: dict, show_thinking: bool, brain_ctx=None):
     """The call answered by FREE_FALLBACK, or None (then the original error goes back exactly as before).
 
     Only for Kryex's own Claude models (never an org's or the person's own models: those are theirs to run), only for
@@ -1460,6 +1474,8 @@ def _free_fallback(request, body: dict, user: dict, user_id: str, model_key: str
             resp = _proxy_openai(fbody, fbase, fup, fkey, user_id, FREE_FALLBACK, t0, quota_info, extra_headers=fextra,
                                  azure=(fkind == "azure-openai"), api_version=fver, breakdown=fbd, effort=feffort,
                                  kryex_paid=True)
+        # The brain check BEFORE wrapping: a smaller model is exactly where a stripped or made-up tool name shows up.
+        resp = _brain_gate(resp, brain_ctx)
         mark = {FALLBACK_HEADER: f"{model_key} -> {FREE_FALLBACK}"}
         if isinstance(resp, (dict, list)):                # a non-streamed answer is returned as data: give it a header
             return JSONResponse(content=resp, headers=mark)
