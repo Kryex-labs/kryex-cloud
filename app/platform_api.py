@@ -138,6 +138,29 @@ def list_signups():
     return {"signups": rows, "sources": _ss.summary(rows), "generated_at": __import__("time").time()}
 
 
+@router.get("/analytics", dependencies=[Depends(platform_admin_auth)])
+def site_analytics_report(range: str = "24h", start: str = "", end: str = "", country: str = "", source: str = "",
+                          page: str = "", kind: str = ""):
+    """kryexlabs.com analytics for Kryex Labs staff (app/site_analytics.py, migration 089): visitors, sources,
+    countries, pages, downloads, sign-ups and conversion for a range, with filters. Read-only."""
+    from . import site_analytics as _sa
+    import re as _re
+    day = _re.compile(r"^\d{4}-\d{2}-\d{2}$")
+    f = {"range": range if range in _sa.RANGES else "24h", "from": start if day.match(start or "") else "",
+         "to": end if day.match(end or "") else "", "country": country[:2], "source": source[:40], "page": page[:100],
+         "kind": kind}
+    with db() as con:
+        return {**_sa.report(con, f), "filters": f, "generated_at": __import__("time").time()}
+
+
+@router.get("/analytics/live", dependencies=[Depends(platform_admin_auth)])
+def site_analytics_live():
+    """Who's on kryexlabs.com right now (last 5 minutes). Read-only."""
+    from . import site_analytics as _sa
+    with db() as con:
+        return {**_sa.live(con), "generated_at": __import__("time").time()}
+
+
 @router.get("/clients/people", dependencies=[Depends(platform_admin_auth)])
 def client_people():
     """Desktop | Web for Kryex Labs staff (app/client_filter.py): which app every person uses, across every org, and

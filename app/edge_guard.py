@@ -211,3 +211,32 @@ def guard(body: GuardIn, x_kryex_edge_key: str = Header(default="")):
         return {"ok": True, "skipped": True}
     finally:
         _SLOTS.release()
+
+
+# ── Website analytics (migration 089, app/site_analytics.py) ────────────────────────────────────────────────────
+class VisitIn(BaseModel):
+    kind: str = "view"
+    path: str = ""
+    ref: str = ""
+    s: str = ""
+    m: str = ""
+    c: str = ""
+    country: str = ""
+    region: str = ""
+    city: str = ""
+    ua: str = ""
+    ip: str = ""
+    vid: str = ""
+    platform: str = ""
+
+
+@router.post("/v1/edge/visit")
+def visit(body: VisitIn, x_kryex_edge_key: str = Header(default="")):
+    """A page view or Download click on kryexlabs.com, from the website (same shared key as /v1/edge/guard)."""
+    key = os.environ.get("KRYEX_EDGE_KEY", "")
+    if not key:
+        return {"ok": True, "off": True}
+    if not hmac.compare_digest(x_kryex_edge_key.encode(), key.encode()):
+        raise HTTPException(401, "Not allowed.")
+    from . import site_analytics as _sa
+    return _sa.ingest(db, body.model_dump())

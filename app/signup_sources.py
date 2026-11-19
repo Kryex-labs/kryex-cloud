@@ -134,6 +134,9 @@ def capture(con, state: str, request) -> None:
         place = _place(request)
         if place:
             src["place"] = place
+        vid = str(request.cookies.get("kx_vid", "") if hasattr(request, "cookies") else "")[:64]
+        if re.match(r"^[A-Za-z0-9_-]{16,64}$", vid):
+            src["visitor"] = vid                     # the website's analytics cookie (migration 089): visits -> sign-up
         src["seen"] = bool(request.cookies.get(COOKIE)) if hasattr(request, "cookies") else False
         con.run("update kryex.pending_auth_sessions set source = cast(:j as jsonb) where state = :s and source is null",
                 j=json.dumps(src), s=state)
@@ -148,6 +151,13 @@ def record(con, user_id: str, source, app: str = "") -> bool:
     s = source if isinstance(source, dict) else (json.loads(source) if source else {})
     s = s or {}
     first = s.get("first_visit")
+    if s.get("visitor"):
+        try:
+            from . import client_filter as _cf
+            if not _cf.has_column(con, "signup_sources", "visitor"):
+                s = {k: v for k, v in s.items() if k != "visitor"}
+        except Exception:
+            s = {k: v for k, v in s.items() if k != "visitor"}
     rows = con.run(
         """insert into kryex.signup_sources (user_id, source, referrer, utm_source, utm_medium, utm_campaign, landing,
                                              place, app, first_visit_at)
@@ -160,6 +170,8 @@ def record(con, user_id: str, source, app: str = "") -> bool:
         u=user_id, src=classify(s.get("referrer", ""), s.get("utm_source", "")) if s.get("seen") else "unknown",
         ref=s.get("referrer", ""), us=s.get("utm_source", ""), um=s.get("utm_medium", ""), uc=s.get("utm_campaign", ""),
         land=s.get("landing", ""), place=s.get("place", ""), app=app or "", fv=int(first or 0), new_s=NEW_ACCOUNT_S)
+    if rows and s.get("visitor"):
+        con.run("update kryex.signup_sources set visitor = :v where user_id = cast(:u as uuid)", v=s["visitor"], u=user_id)
     return bool(rows)
 
 
