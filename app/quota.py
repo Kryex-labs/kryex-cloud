@@ -243,8 +243,9 @@ def charge(con, user_id, model_key, tokens, now=None):
 # with no Kryex limit at all. The 429 carries it (gateway._limit_reached_extras) and the limit email says it too.
 OWN_KEY = {
     "title": "Use your own API key",
-    "text": ("Add a key from Anthropic, OpenAI, Google or OpenRouter in Settings > Models and keep working with no "
-             "Kryex limit. You pay your provider directly for what you use."),
+    "text": ("Add a key from any provider Kryex Code works with (Anthropic, OpenAI, Google, OpenRouter, Azure, AWS Bedrock, "
+             "Mistral, DeepSeek, xAI, Groq and more, or a local model with Ollama or LM Studio) in Settings > Models and keep "
+             "working with no Kryex limit. You pay your provider directly for what you use."),
     "where": "settings/models",
     "detail": "Or add your own API key in Settings > Models to keep working with no Kryex limit.",
 }
