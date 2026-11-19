@@ -156,8 +156,18 @@ def _where(f: dict) -> tuple[str, dict]:
 _VKEY = "coalesce(nullif(e.vid, ''), e.visitor)"
 # A source is a known name (google, chatgpt, reddit, ...) -- or, for any site we don't know yet, that site's own domain,
 # so a new site sending visitors shows up as its own row instead of disappearing into "Other".
-_SRC = "(case when e.source = 'other' and e.referrer <> '' then e.referrer else e.source end)"
-_SU_SRC = "(case when s.source = 'other' and s.referrer <> '' then s.referrer else s.source end)"
+def _src_expr(t: str) -> str:
+    # A site we don't know yet shows as its own domain; a campaign tag we don't know (utm_source=..., no referring
+    # site) shows as the tag itself, lowercased so "Newsletter" and "newsletter" are one row. Never "Other" when
+    # there is anything better to show.
+    return (f"(case when {t}.source = 'other' and {t}.referrer <> '' then {t}.referrer"
+            f" when {t}.source = 'other' and btrim({t}.utm_source) <> ''"
+            f" and lower(btrim({t}.utm_source)) not in ('direct', 'other', 'unknown')"
+            f" then left(lower(btrim({t}.utm_source)), 80) else {t}.source end)")
+
+
+_SRC = _src_expr("e")
+_SU_SRC = _src_expr("s")
 
 
 def label_of(key: str) -> str:

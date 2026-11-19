@@ -215,7 +215,13 @@ def view(row) -> dict | None:
     if not row:
         return None
     src, ref, us, um, uc, land, place, app, fv = row
-    label = ref if src == "other" and ref else LABELS.get(src, src)       # a site we don't know yet: its own domain
+    tag = (us or "").strip().lower()[:80]
+    if src == "other" and ref:
+        label = ref                                    # a site we don't know yet: its own domain
+    elif src == "other" and tag and tag not in ("direct", "other", "unknown"):
+        label = tag                                    # a campaign tag we don't know yet: the tag itself
+    else:
+        label = LABELS.get(src, src)
     return {"source": src, "label": label, "referrer": ref, "utm_source": us, "utm_medium": um,
             "utm_campaign": uc, "landing": land, "place": place, "app": app,
             "first_visit_at": fv.isoformat() if hasattr(fv, "isoformat") else None}
