@@ -295,6 +295,13 @@ def _clean_import_message(m: dict) -> dict | None:
     return out
 
 
+@router.get("/v1/chat/imported")
+def imported_refs(user: dict = Depends(chat_user)):
+    """Which earlier machine chats are already here (the web broker imports the rest, once each)."""
+    with _db() as con:
+        return {"refs": _index.legacy_refs(con, user["sub"])}
+
+
 @router.post("/v1/chat/import")
 def import_chat(body: dict, user: dict = Depends(chat_user)):
     """An earlier chat from the person's cloud machine, brought into Chat so it can be continued with its context.

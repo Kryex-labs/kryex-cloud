@@ -158,6 +158,7 @@ def _wire(uid: str, conv: dict) -> list:
             out[-1]["content"] = prev + cur
         else:
             out.append(msg)
+    out = _fit(out)
     # every tool call answered (a crash between a call and its result would make the next request invalid)
     fixed: list = []
     for i, w in enumerate(out):
@@ -171,6 +172,44 @@ def _wire(uid: str, conv: dict) -> list:
                 if t["id"] not in answered:
                     fixed.append({"role": "tool", "tool_call_id": t["id"], "content": "[Not run.]"})
     return fixed
+
+
+CONTEXT_MAX_CHARS = 400_000            # what one request carries at most (a long chat brought over from a machine)
+_CUT_NOTE = ("[Earlier messages of this conversation are not included here because it is very long. If something "
+             "from early on matters, ask the person.]")
+
+
+def _size(m: dict) -> int:
+    c = m.get("content")
+    if isinstance(c, list):
+        n = sum(len(str(p.get("text") or "")) + (2000 if p.get("type") != "text" else 0) for p in c)
+    else:
+        n = len(str(c or ""))
+    return n + sum(len(str((t.get("function") or {}).get("arguments") or "")) for t in m.get("tool_calls") or [])
+
+
+def _fit(out: list) -> list:
+    """Keep the newest part of a very long conversation, starting at one of the person's messages (never in the middle
+    of a tool call and its result), with a note that the start was left out."""
+    total = sum(_size(m) for m in out)
+    if total <= CONTEXT_MAX_CHARS:
+        return out
+    keep, budget = [], CONTEXT_MAX_CHARS
+    for m in reversed(out):
+        budget -= _size(m)
+        if budget < 0 and keep:
+            break
+        keep.append(m)
+    keep.reverse()
+    while keep and not (keep[0]["role"] == "user"):
+        keep.pop(0)
+    if not keep:
+        keep = out[-1:]
+    first = keep[0]
+    note = {"type": "text", "text": _CUT_NOTE}
+    c = first["content"]
+    keep[0] = {**first, "content": [note] + (c if isinstance(c, list) else [{"type": "text", "text": str(c or "")}])}
+    return keep
 
 
 def _system(uid: str, cid: str, ui_language: str) -> str:

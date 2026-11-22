@@ -94,6 +94,13 @@ def create(con, uid: str, org_id: str | None, title: str = "", model: str = "", 
     return get(con, uid, cid) or {}
 
 
+def legacy_refs(con, uid: str) -> list:
+    """Every earlier machine chat already brought over -- deleted ones too, so a chat the person deleted never comes
+    back on the next import."""
+    rows = con.run("select legacy_ref from kryex.chat_conversations where user_id = cast(:u as uuid) and legacy_ref <> ''", u=uid)
+    return [r[0] for r in rows]
+
+
 def find_legacy(con, uid: str, ref: str) -> str:
     """The chat an earlier machine conversation already became (import runs once per conversation)."""
     rows = con.run("select id from kryex.chat_conversations where user_id = cast(:u as uuid) and legacy_ref = :r "
