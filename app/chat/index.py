@@ -4,20 +4,32 @@ Every query is scoped to the caller's own user id: a chat id alone never reaches
 """
 from __future__ import annotations
 
+import json
 import uuid
 from datetime import date
 
 LEASE_S = 1800        # a turn holds its chat (another one waits / is refused) for at most this long; renewed while it runs
 
 _COLS = ("id, title, model_key, created_at, updated_at, pinned, archived, message_count, origin, legacy_ref, "
-         "running_until is not null and running_until > now()")
+         "running_until is not null and running_until > now(), title_source, forked_from, nest_parent")
 
 
 def _row(r) -> dict:
     return {"id": str(r[0]), "title": r[1] or "", "model": r[2] or "",
             "created_at": r[3].isoformat() if r[3] else None, "updated_at": r[4].isoformat() if r[4] else None,
             "pinned": bool(r[5]), "archived": bool(r[6]), "message_count": int(r[7] or 0),
-            "origin": r[8] or "chat", "legacy_ref": r[9] or "", "running": bool(r[10])}
+            "origin": r[8] or "chat", "legacy_ref": r[9] or "", "running": bool(r[10]),
+            "title_source": r[11] or "", "forked_from": _json(r[12]), "nest_parent": r[13] or "",
+            "timestamp": r[4].timestamp() if r[4] else 0}
+
+
+def _json(v):
+    if v is None or isinstance(v, (dict, list)):
+        return v
+    try:
+        return json.loads(v)
+    except Exception:
+        return None
 
 
 def valid_id(cid: str) -> bool:
@@ -27,18 +39,31 @@ def valid_id(cid: str) -> bool:
         return False
 
 
-def list_convs(con, uid: str, limit: int = 50, before: str = "", archived: bool | None = None, q: str = "") -> list:
-    limit = max(1, min(200, int(limit or 50)))
+def count_convs(con, uid: str) -> int:
+    rows = con.run("select count(*) from kryex.chat_conversations where user_id = cast(:u as uuid) and deleted_at is null", u=uid)
+    return int(rows[0][0]) if rows else 0
+
+
+def pinned_archived(con, uid: str) -> list:
+    rows = con.run(f"select {_COLS} from kryex.chat_conversations where user_id = cast(:u as uuid) and deleted_at is null "
+                   f"and (pinned or archived) order by updated_at desc limit 500", u=uid)
+    return [_row(r) for r in rows]
+
+
+def list_convs(con, uid: str, limit: int = 50, before: str = "", archived: bool | None = None, q: str = "",
+               offset: int = 0, order: str = "pinned") -> list:
+    limit = max(1, min(500, int(limit or 50)))
     where = ["user_id = cast(:u as uuid)", "deleted_at is null"]
-    params = {"u": uid, "n": limit}
+    params = {"u": uid, "n": limit, "o": max(0, int(offset or 0))}
     if archived is not None:
         where.append("archived = :a"); params["a"] = bool(archived)
     if before:
         where.append("updated_at < cast(:b as timestamptz)"); params["b"] = before
     if q:
         where.append("title ilike :q"); params["q"] = "%" + q.replace("%", r"\%").replace("_", r"\_")[:100] + "%"
+    by = "updated_at desc, id desc" if order == "recent" else "pinned desc, updated_at desc"
     rows = con.run(f"select {_COLS} from kryex.chat_conversations where {' and '.join(where)} "
-                   f"order by pinned desc, updated_at desc limit :n", **params)
+                   f"order by {by} limit :n offset :o", **params)
     return [_row(r) for r in rows]
 
 
@@ -51,18 +76,28 @@ def get(con, uid: str, cid: str) -> dict | None:
 
 
 def create(con, uid: str, org_id: str | None, title: str = "", model: str = "", origin: str = "chat",
-           legacy_ref: str = "", cid: str | None = None) -> dict:
+           legacy_ref: str = "", cid: str | None = None, title_source: str = "", forked_from: dict | None = None) -> dict:
+    """A new chat for this person. An id that already belongs to someone else is never taken over: the insert does
+    nothing and get() (scoped to this person) finds nothing."""
     cid = cid if (cid and valid_id(cid)) else str(uuid.uuid4())
-    con.run("insert into kryex.chat_conversations (id, user_id, org_id, title, model_key, origin, legacy_ref) "
-            "values (cast(:c as uuid), cast(:u as uuid), cast(nullif(:o, '') as uuid), :t, :m, :g, :l) "
-            "on conflict (id) do nothing",
-            c=cid, u=uid, o=org_id or "", t=(title or "")[:200], m=(model or "")[:200], g=origin, l=legacy_ref or "")
-    return get(con, uid, cid) or {"id": cid}
+    con.run("insert into kryex.chat_conversations (id, user_id, org_id, title, model_key, origin, legacy_ref, "
+            "title_source, forked_from) values (cast(:c as uuid), cast(:u as uuid), cast(nullif(:o, '') as uuid), :t, "
+            ":m, :g, :l, :ts, cast(nullif(:ff, '') as jsonb)) on conflict (id) do nothing",
+            c=cid, u=uid, o=org_id or "", t=(title or "")[:200], m=(model or "")[:200], g=origin, l=legacy_ref or "",
+            ts=title_source or "", ff=json.dumps(forked_from) if forked_from else "")
+    return get(con, uid, cid) or {}
+
+
+def find_legacy(con, uid: str, ref: str) -> str:
+    """The chat an earlier machine conversation already became (import runs once per conversation)."""
+    rows = con.run("select id from kryex.chat_conversations where user_id = cast(:u as uuid) and legacy_ref = :r "
+                   "and deleted_at is null", u=uid, r=ref)
+    return str(rows[0][0]) if rows else ""
 
 
 def update(con, uid: str, cid: str, **fields) -> bool:
     sets, params = [], {"c": cid, "u": uid}
-    for k in ("title", "pinned", "archived", "model_key", "message_count"):
+    for k in ("title", "pinned", "archived", "model_key", "message_count", "title_source", "nest_parent"):
         if k in fields and fields[k] is not None:
             v = fields[k]
             if k == "title":
@@ -114,6 +149,44 @@ def stop_requested(con, uid: str, cid: str) -> bool:
     rows = con.run("select stop_requested_at is not null from kryex.chat_conversations where id = cast(:c as uuid) "
                    "and user_id = cast(:u as uuid)", c=cid, u=uid)
     return bool(rows and rows[0][0])
+
+
+# ── "Send now": messages sent while a turn runs, read by that turn before its next model call ─────────────────────
+STEER_MAX = 20
+
+
+def add_steer(con, uid: str, cid: str, sid: str, text: str) -> bool:
+    """Only while a turn runs (False otherwise: the app queues it instead)."""
+    item = json.dumps([{"id": sid, "text": text}])
+    rows = con.run("update kryex.chat_conversations set steer = steer || cast(:i as jsonb) where id = cast(:c as uuid) "
+                   "and user_id = cast(:u as uuid) and running_until > now() and jsonb_array_length(steer) < :n "
+                   "returning id", i=item, c=cid, u=uid, n=STEER_MAX)
+    return bool(rows)
+
+
+def take_steers(con, uid: str, cid: str) -> list:
+    rows = con.run("update kryex.chat_conversations c set steer = '[]'::jsonb from (select id, steer as old from "
+                   "kryex.chat_conversations where id = cast(:c as uuid) and user_id = cast(:u as uuid) for update) o "
+                   "where c.id = o.id and jsonb_array_length(o.old) > 0 returning o.old", c=cid, u=uid)
+    if not rows:
+        return []
+    v = _json(rows[0][0]) or []
+    return [x for x in v if isinstance(x, dict) and x.get("id") and isinstance(x.get("text"), str)]
+
+
+def steer_pending(con, uid: str, cid: str) -> bool:
+    rows = con.run("select jsonb_array_length(steer) > 0 from kryex.chat_conversations where id = cast(:c as uuid) "
+                   "and user_id = cast(:u as uuid)", c=cid, u=uid)
+    return bool(rows and rows[0][0])
+
+
+def cancel_steer(con, uid: str, cid: str, sid: str) -> bool:
+    """Take back a "Send now" message the turn hasn't read yet."""
+    rows = con.run("update kryex.chat_conversations set steer = coalesce((select jsonb_agg(x) from "
+                   "jsonb_array_elements(steer) x where x->>'id' <> :s), '[]'::jsonb) where id = cast(:c as uuid) "
+                   "and user_id = cast(:u as uuid) and steer @> cast(:m as jsonb) returning id",
+                   s=sid, m=json.dumps([{"id": sid}]), c=cid, u=uid)
+    return bool(rows)
 
 
 # ── the daily web-search allowance on Kryex's own search key ───────────────────────────────────────────────────────

@@ -1,9 +1,12 @@
 """Where a chat's content lives: Cloud Storage in production, a folder on disk for tests and development.
 
 Layout, per person (their folder is a hash of their user id, never the id or email itself):
-    u/<hash>/c/<conversation id>.json     the conversation (messages, its artifacts' and files' metadata)
-    u/<hash>/a/<artifact id>/v<n>          each version of an artifact (text)
-    u/<hash>/f/<file id>                   a file the person attached (bytes)
+    u/<hash>/c/<conversation id>.json                 the conversation (messages in Kryex Code's own format, meta)
+    u/<hash>/k/<conversation id>/a/<art_id>/meta.json an artifact's versions (artifacts.py, like Kryex Code's)
+    u/<hash>/k/<conversation id>/a/<art_id>/v<n>.html each version of it
+    u/<hash>/k/<conversation id>/f/<file id>          a file or image the person attached (bytes)
+    u/<hash>/k/<conversation id>/w/<key>              a file the reply wrote (write_file)
+Everything a chat made or was given is under its own k/<conversation id>/, so deleting a chat deletes all of it.
 
 KRYEX_CHAT_STORE:
     gcs:<bucket>      Cloud Storage, through its JSON API with the service's own identity (Cloud Run's metadata
@@ -54,6 +57,14 @@ class LocalBackend:
         tmp = p.with_suffix(p.suffix + ".tmp")
         tmp.write_bytes(data)
         os.replace(tmp, p)
+
+    def list_prefix(self, prefix: str) -> list:
+        base = self._p(prefix)
+        if not base.is_dir():
+            return []
+        root = self.root.resolve()
+        return sorted(str(f.resolve().relative_to(root)).replace("\\", "/") for f in base.rglob("*")
+                      if f.is_file() and not f.name.endswith(".tmp"))
 
     def delete_prefix(self, prefix: str) -> int:
         n = 0
@@ -111,6 +122,20 @@ class GCSBackend:
                           headers={**self._h(), "Content-Type": content_type}, data=data, timeout=60)
         r.raise_for_status()
 
+    def list_prefix(self, prefix: str) -> list:
+        out, token = [], ""
+        while True:
+            q = f"{self.API}/storage/v1/b/{self.bucket}/o?prefix={quote(prefix, safe='')}&fields=items(name),nextPageToken"
+            if token:
+                q += f"&pageToken={quote(token, safe='')}"
+            r = requests.get(q, headers=self._h(), timeout=30)
+            r.raise_for_status()
+            j = r.json()
+            out += [it["name"] for it in j.get("items") or []]
+            token = j.get("nextPageToken") or ""
+            if not token:
+                return sorted(out)
+
     def delete_prefix(self, prefix: str) -> int:
         n, token = 0, ""
         while True:
@@ -154,17 +179,23 @@ def set_backend(b) -> None:          # tests
         _BACKEND = b
 
 
-# ── conversations, artifacts, files ─────────────────────────────────────────────────────────────────────────────────
+# ── conversations and what belongs to them ─────────────────────────────────────────────────────────────────────────
 def _conv_path(uid: str, cid: str) -> str:
     return f"{user_folder(uid)}/c/{cid}.json"
+
+
+def kpath(uid: str, cid: str, rel: str) -> str:
+    """An object that belongs to one conversation (its artifacts, attached files, written files)."""
+    return f"{user_folder(uid)}/k/{cid}/{rel}"
 
 
 def load_conv(uid: str, cid: str) -> dict:
     raw = backend().get(_conv_path(uid, cid))
     if not raw:
-        return {"v": 1, "id": cid, "messages": [], "artifacts": {}, "files": {}}
+        return {"v": 2, "id": cid, "messages": [], "turn_meta": [], "attachments": [], "files": {}, "written": {}}
     d = json.loads(raw.decode("utf-8"))
-    d.setdefault("messages", []); d.setdefault("artifacts", {}); d.setdefault("files", {})
+    for k, v in (("messages", []), ("turn_meta", []), ("attachments", []), ("files", {}), ("written", {})):
+        d.setdefault(k, v)
     return d
 
 
@@ -172,28 +203,33 @@ def save_conv(uid: str, cid: str, conv: dict) -> None:
     backend().put(_conv_path(uid, cid), json.dumps(conv, ensure_ascii=False).encode("utf-8"), "application/json")
 
 
-def put_artifact(uid: str, aid: str, version: int, text: str) -> None:
-    backend().put(f"{user_folder(uid)}/a/{aid}/v{int(version)}", text.encode("utf-8"), "text/plain; charset=utf-8")
+def put_obj(uid: str, cid: str, rel: str, data: bytes, mime: str = "application/octet-stream") -> None:
+    backend().put(kpath(uid, cid, rel), data, mime or "application/octet-stream")
 
 
-def get_artifact(uid: str, aid: str, version: int) -> str | None:
-    raw = backend().get(f"{user_folder(uid)}/a/{aid}/v{int(version)}")
-    return raw.decode("utf-8") if raw is not None else None
+def get_obj(uid: str, cid: str, rel: str) -> bytes | None:
+    return backend().get(kpath(uid, cid, rel))
 
 
-def put_file(uid: str, fid: str, data: bytes, mime: str) -> None:
-    backend().put(f"{user_folder(uid)}/f/{fid}", data, mime or "application/octet-stream")
+def list_objs(uid: str, cid: str, rel_prefix: str) -> list:
+    """Paths relative to the conversation's own folder."""
+    base = kpath(uid, cid, "")
+    return [p[len(base):] for p in backend().list_prefix(kpath(uid, cid, rel_prefix)) if p.startswith(base)]
 
 
-def get_file(uid: str, fid: str) -> bytes | None:
-    return backend().get(f"{user_folder(uid)}/f/{fid}")
+def copy_conv_objs(uid: str, src: str, dst: str, rel_prefix: str = "") -> int:
+    """A fork keeps what the original chat made (artifacts, files) as its own copies."""
+    n = 0
+    for rel in list_objs(uid, src, rel_prefix):
+        raw = get_obj(uid, src, rel)
+        if raw is not None:
+            put_obj(uid, dst, rel, raw)
+            n += 1
+    return n
 
 
-def delete_conv(uid: str, conv: dict) -> None:
+def delete_conv(uid: str, cid: str) -> None:
     """A deleted chat goes with everything it made and everything attached to it."""
     b = backend()
-    for aid in (conv.get("artifacts") or {}):
-        b.delete_prefix(f"{user_folder(uid)}/a/{aid}/")
-    for fid in (conv.get("files") or {}):
-        b.delete_prefix(f"{user_folder(uid)}/f/{fid}")
-    b.delete_prefix(_conv_path(uid, conv.get("id") or ""))
+    b.delete_prefix(f"{user_folder(uid)}/k/{cid}/")
+    b.delete_prefix(_conv_path(uid, cid))

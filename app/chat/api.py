@@ -1,42 +1,41 @@
-"""/v1/chat/*: Kryex Chat v2 routes. Signed in with the Kryex licence (the desktop's own; on the web, the one the web
-broker holds for the person). Every route is scoped to the caller: another person's chat id is simply "not found".
+"""/v1/chat/*: chats without a machine. Signed in as the person (app/chat/auth.py: the desktop's licence, or the web
+broker's signature for them). Every route is scoped to the caller: another person's chat id is simply "not found".
 
-    GET    /v1/chat/conversations                      the person's chats (pinned first, newest first; ?q= search titles)
-    POST   /v1/chat/conversations                      a new chat {title?, id?}
-    GET    /v1/chat/conversations/{id}                 one chat: messages as shown, its artifacts and files
-    PATCH  /v1/chat/conversations/{id}                 rename / pin / archive {title?, pinned?, archived?}
-    DELETE /v1/chat/conversations/{id}                 delete it, with everything it made and everything attached
-    POST   /v1/chat/conversations/{id}/messages        send {text, model, attachments?, ui_language?} -> server-sent events
-    POST   /v1/chat/conversations/{id}/stop            stop the running answer
-    POST   /v1/chat/conversations/{id}/files           attach a file {name, mime, data (base64)} -> {id, name, kind, size}
-    GET    /v1/chat/conversations/{id}/files/{fid}     download an attached file
-    GET    /v1/chat/conversations/{id}/artifacts/{aid} an artifact's content (?version=)
-Sharing an artifact uses the existing PUT /v1/artifacts/share (the organization's sharing policy applies).
+    POST   /v1/chat/rpc/<path>                   the app's own Chat request to its backend, answered by the cloud
+                                                 (rpc.py: sessions, a turn as server-sent events, stop, send now,
+                                                 titles, artifacts, files) -- same body, same answer
+    POST   /v1/chat/files/{cid}                  attach a file {name, mime, data (base64)} -> {id, name, kind, size, path}
+    GET    /v1/chat/raw/{cid}?path=              download a file of the chat (one it was given, or one it wrote)
+    GET    /v1/chat/models                       Kryex models and the person's saved own-key models
+    GET|POST /v1/chat/keys, POST /v1/chat/keys/models, PATCH|DELETE /v1/chat/keys/{id}
+                                                 the person's own API keys saved to the account (encrypted)
+    POST   /v1/chat/import                       an earlier chat from the person's cloud machine, continued here
 """
 from __future__ import annotations
 
 import base64
 import binascii
+import json
 import re
+import time
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import Response, StreamingResponse
-from starlette.concurrency import run_in_threadpool
+from fastapi.responses import Response
 
 from .auth import chat_user
-from . import engine as _engine
 from . import index as _index
 from . import ownkey as _ownkey
+from . import rpc as _rpc
 from . import store as _store
+from . import tools as _tools
 
 router = APIRouter()
 
-TEXT_MAX = 100_000
 FILE_MAX = 10 * 1024 * 1024
 _TEXT_EXT = {".txt", ".md", ".csv", ".json", ".py", ".js", ".ts", ".tsx", ".jsx", ".html", ".css", ".java", ".c", ".cpp",
              ".h", ".cs", ".go", ".rs", ".rb", ".php", ".sh", ".yml", ".yaml", ".toml", ".xml", ".sql", ".kt", ".swift",
-             ".ini", ".log", ".tex"}
+             ".ini", ".log", ".tex", ".r", ".m", ".dart", ".vue", ".svelte", ".scss", ".env.example", ".bat", ".ps1"}
 _IMAGE = {"image/png", "image/jpeg", "image/gif", "image/webp"}
 
 
@@ -45,89 +44,84 @@ def _db():
     return db()
 
 
-def _meta_or_404(uid: str, cid: str) -> dict:
-    with _db() as con:
-        m = _index.get(con, uid, cid)
-    if not m:
-        raise HTTPException(404, "Chat not found")
-    return m
-
-
-@router.get("/v1/chat/conversations")
-def list_conversations(limit: int = 50, before: str = "", archived: bool | None = None, q: str = "",
-                       user: dict = Depends(chat_user)):
-    with _db() as con:
-        return {"conversations": _index.list_convs(con, user["sub"], limit, before, archived, q)}
-
-
-@router.post("/v1/chat/conversations")
-def create_conversation(body: dict | None = None, user: dict = Depends(chat_user)):
-    body = body or {}
-    with _db() as con:
-        return _index.create(con, user["sub"], user.get("org_id"), title=str(body.get("title") or ""),
-                             cid=str(body.get("id") or "") or None)
-
-
-@router.get("/v1/chat/conversations/{cid}")
-def get_conversation(cid: str, user: dict = Depends(chat_user)):
-    meta = _meta_or_404(user["sub"], cid)
-    conv = _store.load_conv(user["sub"], cid)
-    return {**meta, "messages": _engine.display_messages(conv),
-            "artifacts": list((conv.get("artifacts") or {}).values()), "files": list((conv.get("files") or {}).values())}
-
-
-@router.patch("/v1/chat/conversations/{cid}")
-def patch_conversation(cid: str, body: dict, user: dict = Depends(chat_user)):
-    fields = {k: body[k] for k in ("title", "pinned", "archived") if k in (body or {})}
-    for k in ("pinned", "archived"):
-        if k in fields and not isinstance(fields[k], bool):
-            raise HTTPException(400, f"{k} must be true or false")
-    with _db() as con:
-        if not _index.update(con, user["sub"], cid, **fields):
-            raise HTTPException(404, "Chat not found")
-        return _index.get(con, user["sub"], cid)
-
-
-@router.delete("/v1/chat/conversations/{cid}")
-def delete_conversation(cid: str, user: dict = Depends(chat_user)):
-    uid = user["sub"]
-    _meta_or_404(uid, cid)
-    conv = _store.load_conv(uid, cid)
-    with _db() as con:
-        _index.soft_delete(con, uid, cid)
+@router.post("/v1/chat/rpc/{path:path}")
+async def chat_rpc(path: str, request: Request, user: dict = Depends(chat_user)):
     try:
-        _store.delete_conv(uid, conv)
+        payload = await request.json()
     except Exception:
-        pass                                    # the index already hides it; storage is cleaned on the next try
-    return {"ok": True}
-
-
-@router.post("/v1/chat/conversations/{cid}/messages")
-async def send_message(cid: str, request: Request, user: dict = Depends(chat_user)):
-    body = await request.json()
-    if not isinstance(body, dict):
+        payload = {}
+    if not isinstance(payload, dict):
         raise HTTPException(400, "The request body must be a JSON object.")
-    text = str(body.get("text") or "")
-    if len(text) > TEXT_MAX:
-        raise HTTPException(413, f"That message is too long ({len(text)} characters; the limit is {TEXT_MAX}).")
-    attachments = [str(a) for a in (body.get("attachments") or []) if isinstance(a, str)][:20]
-    if not text.strip() and not attachments:
-        raise HTTPException(400, "Type a message or attach a file.")
-    model = str(body.get("model") or "").strip()
-    if not model:
-        raise HTTPException(400, "Pick a model.")
+    return await _rpc.dispatch(request, user, path, payload)
+
+
+# ── files ───────────────────────────────────────────────────────────────────────────────────────────────────────────
+def _kind(name: str, mime: str) -> str:
+    low = name.lower()
+    if mime in _IMAGE:
+        return "image"
+    if mime == "application/pdf" or low.endswith(".pdf"):
+        return "pdf"
+    if mime.startswith("text/") or any(low.endswith(e) for e in _TEXT_EXT) or mime in ("application/json", "application/xml"):
+        return "text"
+    return ""
+
+
+@router.post("/v1/chat/files/{cid}")
+def attach_file(cid: str, body: dict, user: dict = Depends(chat_user)):
+    uid = user["sub"]
     if not _index.valid_id(cid):
         raise HTTPException(400, "Bad chat id")
-    uid = user["sub"]
+    name = re.sub(r"[\\/:*?\"<>|\x00-\x1f]", "_", str((body or {}).get("name") or "file"))[:160] or "file"
+    mime = str((body or {}).get("mime") or "").lower()[:100]
+    try:
+        data = base64.b64decode(str((body or {}).get("data") or ""), validate=True)
+    except (binascii.Error, ValueError):
+        raise HTTPException(400, "The file data must be base64.")
+    if not data:
+        raise HTTPException(400, "The file is empty.")
+    if len(data) > FILE_MAX:
+        raise HTTPException(413, f"That file is too big ({len(data) // 1024 // 1024} MB; the limit is {FILE_MAX // 1024 // 1024} MB).")
+    kind = _kind(name, mime)
+    if not kind:
+        raise HTTPException(415, "Chat can read images, PDFs and text or code files. For other files, use the Code tab.")
+    if kind == "text":
+        try:
+            data.decode("utf-8")
+        except UnicodeDecodeError:
+            raise HTTPException(415, "That file isn't text Chat can read.")
+    with _db() as con:
+        if not (_index.get(con, uid, cid) or _index.create(con, uid, user.get("org_id"), cid=cid)):
+            raise HTTPException(404, "Chat not found")
+    fid = "f" + uuid.uuid4().hex[:16]
+    _store.put_obj(uid, cid, f"f/{fid}", data, mime or "application/octet-stream")
+    conv = _store.load_conv(uid, cid)
+    meta = {"id": fid, "name": name, "mime": mime, "kind": kind, "size": len(data)}
+    conv.setdefault("files", {})[fid] = meta
+    _store.save_conv(uid, cid, conv)
+    return {**meta, "path": _tools.upload_name(meta)}
 
-    def ensure():
-        with _db() as con:
-            return _index.get(con, uid, cid) or _index.create(con, uid, user.get("org_id"), model=model, cid=cid)
-    await run_in_threadpool(ensure)
-    own = body.get("own_key") if isinstance(body.get("own_key"), dict) else None    # kept on the person's computer: this turn only
-    gen = _engine.turn(request, user, cid, text, model, attachments, str(body.get("ui_language") or ""), own)
-    return StreamingResponse(gen, media_type="text/event-stream",
-                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+@router.get("/v1/chat/raw/{cid}")
+def download_file(cid: str, path: str = "", user: dict = Depends(chat_user)):
+    uid = user["sub"]
+    with _db() as con:
+        if not _index.get(con, uid, cid):
+            raise HTTPException(404, "File not found")
+    conv = _store.load_conv(uid, cid)
+    conv["id"] = cid
+    f = _tools.find_upload(conv, path)
+    if f:
+        raw, name, mime = _store.get_obj(uid, cid, f"f/{f['id']}"), f["name"], f.get("mime") or "application/octet-stream"
+    else:
+        text = _tools.read_written(uid, conv, path)
+        raw = text.encode("utf-8") if text is not None else None
+        name, mime = path.rsplit("/", 1)[-1] or "file", "text/plain; charset=utf-8"
+    if raw is None:
+        raise HTTPException(404, "File not found")
+    safe = re.sub(r"[^\w.\- ]", "_", name)[:120] or "file"
+    return Response(raw, media_type=mime, headers={"Content-Disposition": f'attachment; filename="{safe}"',
+                                                   "X-Content-Type-Options": "nosniff"})
 
 
 # ── models and the person's own keys ────────────────────────────────────────────────────────────────────────────────
@@ -185,112 +179,82 @@ def delete_key(kid: str, user: dict = Depends(chat_user)):
         return {"ok": True}
 
 
+# ── an earlier chat from the person's cloud machine ─────────────────────────────────────────────────────────────────
+_IMPORT_BLOCKS = ("text", "tool_use", "tool_result")
+
+
+def _clean_import_message(m: dict) -> dict | None:
+    """One message from the machine's conversation (the desktop's own format), kept as it was minus anything that
+    could only work on that machine. Text, tool calls and their results stay, so the chat reads the same and continues
+    with its context."""
+    role = (m or {}).get("role")
+    if role not in ("user", "assistant"):
+        return None
+    content = m.get("content")
+    if isinstance(content, str):
+        blocks = [{"type": "text", "text": content[:50_000]}] if content.strip() else []
+    else:
+        blocks = []
+        for b in content or []:
+            if not isinstance(b, dict) or b.get("type") not in _IMPORT_BLOCKS:
+                continue
+            if b["type"] == "text":
+                blocks.append({"type": "text", "text": str(b.get("text") or "")[:50_000]})
+            elif b["type"] == "tool_use":
+                blocks.append({"type": "tool_use", "id": str(b.get("id") or "")[:80], "name": str(b.get("name") or "")[:80],
+                               "input": b.get("input") if isinstance(b.get("input"), dict) else {}})
+            else:
+                c = b.get("content")
+                c = c if isinstance(c, str) else json.dumps(c)[:20_000] if c is not None else ""
+                blocks.append({"type": "tool_result", "tool_use_id": str(b.get("tool_use_id") or "")[:80],
+                               "content": c[:20_000], "is_error": bool(b.get("is_error"))})
+    if not blocks:
+        return None
+    out = {"role": role, "content": blocks, "_id": str(m.get("_id") or ("m" + uuid.uuid4().hex[:16]))[:40],
+           "_ts": m.get("_ts") if isinstance(m.get("_ts"), (int, float)) else time.time(), "_imported": True}
+    for k in ("_nudge", "_steer", "_display_only", "_display_kind"):
+        if m.get(k):
+            out[k] = m[k] if k == "_display_kind" else True
+    return out
+
+
 @router.post("/v1/chat/import")
 def import_chat(body: dict, user: dict = Depends(chat_user)):
     """An earlier chat from the person's cloud machine, brought into Chat so it can be continued with its context.
-    The web broker reads it from the machine's own copy (only the broker can) and sends {legacy_ref, title,
-    messages: [{role: user|assistant, text}]}. Importing the same one again returns the chat it already became."""
+    The web broker reads it from the machine's own copy (only the broker can) and sends {legacy_ref, title, messages}
+    (messages in the desktop's own format, or plain {role, text}). Importing the same one again returns the chat it
+    already became."""
     body = body or {}
     ref = re.sub(r"[^A-Za-z0-9_-]", "", str(body.get("legacy_ref") or ""))[:64]
     if not ref:
         raise HTTPException(400, "legacy_ref is required")
     msgs = []
-    for m in (body.get("messages") or [])[:600]:
-        role = (m or {}).get("role")
-        text = str((m or {}).get("text") or "")[:50_000]
-        if role in ("user", "assistant") and text.strip():
-            msgs.append((role, text))
-    if not msgs:
+    for m in (body.get("messages") or [])[:2000]:
+        if isinstance(m, dict) and "text" in m and "content" not in m:
+            m = {"role": m.get("role"), "content": str(m.get("text") or "")}
+        c = _clean_import_message(m)
+        if c:
+            msgs.append(c)
+    if not any(m["role"] == "user" and not m.get("_nudge") for m in msgs):
         raise HTTPException(400, "Nothing to import")
     uid = user["sub"]
     with _db() as con:
-        hit = con.run("select id from kryex.chat_conversations where user_id = cast(:u as uuid) and legacy_ref = :r "
-                      "and deleted_at is null", u=uid, r=ref)
+        hit = _index.find_legacy(con, uid, ref)
         if hit:
-            return {**_index.get(con, uid, str(hit[0][0])), "imported": False}
+            return {**_rpc.row_view(_index.get(con, uid, hit)), "imported": False}
         meta = _index.create(con, uid, user.get("org_id"), title=str(body.get("title") or "Earlier chat")[:200],
-                             origin="web_machine", legacy_ref=ref)
-    conv = _store.load_conv(uid, meta["id"])
-    for role, text in msgs:
-        conv["messages"].append({"role": role, "content": text, "_id": "m" + uuid.uuid4().hex[:16], "_imported": True,
-                                 **({"_shown": text} if role == "user" else {})})
-    _store.save_conv(uid, meta["id"], conv)
-    with _db() as con:
-        _index.update(con, uid, meta["id"], message_count=sum(1 for r, _ in msgs if r == "user"))
-        return {**_index.get(con, uid, meta["id"]), "imported": True}
-
-
-@router.post("/v1/chat/conversations/{cid}/stop")
-def stop(cid: str, user: dict = Depends(chat_user)):
-    with _db() as con:
-        return {"ok": True, "stopping": _index.request_stop(con, user["sub"], cid)}
-
-
-def _kind(name: str, mime: str) -> str:
-    low = name.lower()
-    if mime in _IMAGE:
-        return "image"
-    if mime == "application/pdf" or low.endswith(".pdf"):
-        return "pdf"
-    if mime.startswith("text/") or any(low.endswith(e) for e in _TEXT_EXT) or mime in ("application/json", "application/xml"):
-        return "text"
-    return ""
-
-
-@router.post("/v1/chat/conversations/{cid}/files")
-def attach_file(cid: str, body: dict, user: dict = Depends(chat_user)):
-    uid = user["sub"]
-    if not _index.valid_id(cid):
-        raise HTTPException(400, "Bad chat id")
-    name = re.sub(r"[\\/:*?\"<>|\x00-\x1f]", "_", str((body or {}).get("name") or "file"))[:160]
-    mime = str((body or {}).get("mime") or "").lower()[:100]
-    try:
-        data = base64.b64decode(str((body or {}).get("data") or ""), validate=True)
-    except (binascii.Error, ValueError):
-        raise HTTPException(400, "The file data must be base64.")
-    if not data:
-        raise HTTPException(400, "The file is empty.")
-    if len(data) > FILE_MAX:
-        raise HTTPException(413, f"That file is too big ({len(data) // 1024 // 1024} MB; the limit is {FILE_MAX // 1024 // 1024} MB).")
-    kind = _kind(name, mime)
-    if not kind:
-        raise HTTPException(415, "Chat can read images, PDFs and text or code files. For other files, use the Code tab.")
-    if kind == "text":
-        try:
-            data.decode("utf-8")
-        except UnicodeDecodeError:
-            raise HTTPException(415, "That file isn't text Chat can read.")
-    with _db() as con:
-        if not _index.get(con, uid, cid):
-            _index.create(con, uid, user.get("org_id"), cid=cid)
-    fid = "f" + uuid.uuid4().hex[:16]
-    _store.put_file(uid, fid, data, mime or "application/octet-stream")
+                             origin="web_machine", legacy_ref=ref, title_source="auto")
+    cid = meta["id"]
     conv = _store.load_conv(uid, cid)
-    meta = {"id": fid, "name": name, "mime": mime, "kind": kind, "size": len(data)}
-    conv.setdefault("files", {})[fid] = meta
+    conv["id"] = cid
+    conv["messages"] = msgs
+    conv["model_id"] = str(body.get("model_id") or "")[:200]
+    conv["imported_from"] = {"provider": "kryex-web-machine", "ref": ref}
+    from . import engine as _engine
+    _engine._close_open_calls(conv, "[Not run.]")
     _store.save_conv(uid, cid, conv)
-    return meta
-
-
-@router.get("/v1/chat/conversations/{cid}/files/{fid}")
-def download_file(cid: str, fid: str, user: dict = Depends(chat_user)):
-    uid = user["sub"]
-    _meta_or_404(uid, cid)
-    f = (_store.load_conv(uid, cid).get("files") or {}).get(fid)
-    raw = _store.get_file(uid, fid) if f else None
-    if raw is None:
-        raise HTTPException(404, "File not found")
-    return Response(raw, media_type=f.get("mime") or "application/octet-stream",
-                    headers={"Content-Disposition": f'attachment; filename="{f["name"]}"',
-                             "X-Content-Type-Options": "nosniff"})
-
-
-@router.get("/v1/chat/conversations/{cid}/artifacts/{aid}")
-def get_artifact(cid: str, aid: str, version: int = 0, user: dict = Depends(chat_user)):
-    uid = user["sub"]
-    _meta_or_404(uid, cid)
-    a = (_store.load_conv(uid, cid).get("artifacts") or {}).get(aid)
-    if not a:
-        raise HTTPException(404, "Artifact not found")
-    v = version if 1 <= version <= a["version"] else a["version"]
-    return {**a, "shown_version": v, "content": _store.get_artifact(uid, aid, v) or ""}
+    n = sum(1 for m in msgs if m["role"] == "user" and not m.get("_nudge") and not m.get("_steer")
+            and any(b["type"] == "text" for b in m["content"]))
+    with _db() as con:
+        _index.update(con, uid, cid, message_count=n)
+        return {**_rpc.row_view(_index.get(con, uid, cid)), "imported": True}

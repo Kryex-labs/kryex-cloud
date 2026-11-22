@@ -1,28 +1,27 @@
-"""One chat turn, server-side: the person's message -> the model -> the tools it asks for -> the model ... -> its answer.
+"""One chat turn in the cloud: the person's message -> the model -> the tools it asks for -> the model ... -> its answer.
 
-Every model step goes through the gateway's own `_chat_completions(request, body, user)` -- the same function a
-`POST /v1/chat/completions` runs -- so model access, the free plan's rules (IP blocks, pacing, budget), quotas,
-the organization's rules (app/brain.py, tool calls checked before they're used), effort levels and the Claude ->
-free-model fallback all apply exactly as they do for Kryex Code. Nothing is re-implemented or bypassed here.
+It speaks Kryex Code's own language, so the app's Chat draws a cloud chat exactly as it draws one on a machine:
+  * the live reply is the desktop's /code/chat event stream: session, thinking_block_start / thinking_delta /
+    thinking_block_end, text_chunk, tool_call, tool_result, artifact_start / artifact_delta / artifact_render, usage,
+    notice, steer_applied, error / quota_exceeded, done;
+  * the conversation is stored as the desktop stores it (content blocks: text, image, tool_use, tool_result; _id,
+    _ts, _model, _thinking, _steer, _nudge, display-only notes for errors / Stop), with turn_meta and attachments, so
+    /code/sessions/load returns what the app already replays.
 
-The caller gets server-sent events (one JSON object per `data:` line):
-    {"type": "start", "message_id"}                      the person's message is saved
-    {"type": "text", "text"}                            a piece of the answer
-    {"type": "tool", "id", "name", "summary", "status": "running" | "done" | "error", "error"?}
-    {"type": "artifact", "id", "title", "kind", "filename", "language", "version", "size"}
-    {"type": "sources", "results"} / {"type": "source", "url", "title"}
-    {"type": "notice", "text"}                          e.g. another model answered (Claude couldn't)
-    {"type": "error", "code", "message", ...}
-    {"type": "title", "title"}                          the chat got its name (first turn)
-    {"type": "done", "message_id", "stopped"?}
-One turn per chat at a time, across every instance (index.take_lease); Stop is seen by any instance.
-No limit on steps: a turn ends when the model answers, the person stops it, or the SAME tool calls repeat (runaway).
+Every model step goes through the gateway's own `_chat_completions(request, body, user)` (or the person's own key,
+ownkey.py), so model access, the free plan's rules, quotas, the organization's rules (app/brain.py), effort levels and
+the Claude -> free-model fallback apply exactly as for Kryex Code. Nothing is re-implemented or bypassed here.
+One turn per chat at a time across every instance (index.take_lease); Stop and "Send now" messages reach the running
+turn through the database, whichever instance runs it. No step limit: a turn ends when the model answers, the person
+stops it, or the SAME tool calls repeat (runaway).
 """
 from __future__ import annotations
 
 import base64
+import copy
 import json
 import logging
+import re
 import time
 import uuid
 
@@ -30,6 +29,7 @@ from fastapi import HTTPException
 from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
+from . import artifacts as _arts
 from . import index as _index
 from . import ownkey as _ownkey
 from . import store as _store
@@ -40,16 +40,22 @@ log = logging.getLogger("kryex.chat")
 SYSTEM = (
     "You are Kryex, a helpful, honest assistant made by Kryex Labs, talking with a person in Kryex Chat.\n"
     "- Answer clearly and directly. Use markdown when it helps (headings, lists, tables, code blocks).\n"
-    "- For anything recent, specific or checkable, use web_research (search, or read a link the person gives) and "
-    "cite the links you used. Never invent sources.\n"
-    "- When you write something the person will want to keep or reuse -- a document, a web page or demo, a diagram, or "
-    "a code file longer than a short snippet -- make it an artifact (create_artifact; kind code with a filename for "
-    "code files) and refer to it, instead of pasting it all into the answer. Edit it with edit_artifact when asked.\n"
-    "- Files the person attaches are described in their message; read text ones with read_file when needed.\n"
-    "- You can't run code, open a terminal or browse interactively here. If the person needs that, suggest Kryex "
-    "Code (the Code tab), which works in a real project folder.\n"
+    "- For anything recent, specific or checkable, use web_research and cite the sources you used. Never invent "
+    "sources. To read a link the person gives, call web_research with that url.\n"
+    "- For a report, dashboard, one-page tool or a document to keep or share, make an artifact (create_artifact) and "
+    "change it with edit_artifact. For a code file, script or data file they will want to keep or download, save it "
+    "with write_file instead of pasting all of it. Keep short snippets in your answer.\n"
+    "- Files the person attached are named in their message; images and PDFs are shown to you directly, read the "
+    "others with read_file.\n"
+    "- Here you can't run code, open a terminal, browse interactively or change files on a computer. If the person "
+    "needs that, suggest Kryex Code (the Code tab), which works in a real project.\n"
 )
-_LANG = {"en-US": ""}
+STEER_NOTE = ("[The person sent the message below while you were working on their request. Read it now: if it changes "
+              "what they want, adjust; if it is a question, answer it; otherwise carry on. Mention briefly that you saw it.]")
+EMPTY_NOTE = ("The model didn't answer this one (it may have declined). Try rephrasing it, or pick another model.")
+FALLBACK_NOTE = "Claude couldn't answer just now, so another Kryex model answered."
+IMAGE_MAX = 8 * 1024 * 1024
+ATTACH_TEXT_MAX = 60_000
 
 
 def _ev(d: dict) -> bytes:
@@ -62,162 +68,279 @@ def _with_db(fn):
         return fn(con)
 
 
+def new_id(prefix: str = "m") -> str:
+    return prefix + uuid.uuid4().hex[:16]
+
+
+def _text_of(blocks) -> str:
+    if isinstance(blocks, str):
+        return blocks
+    return "\n".join(str(b.get("text") or "") for b in (blocks or []) if isinstance(b, dict) and b.get("type") == "text")
+
+
+def session_id_for(cid: str) -> str:
+    return "chat-" + cid
+
+
+# ── what the model receives ─────────────────────────────────────────────────────────────────────────────────────────
+def _image_part(uid: str, cid: str, src: dict) -> dict | None:
+    raw = _store.get_obj(uid, cid, f"f/{src.get('file_id')}")
+    if raw is None:
+        return None
+    return {"type": "image_url", "image_url": {"url": f"data:{src.get('media_type') or 'image/png'};base64,"
+                                                      f"{base64.b64encode(raw).decode('ascii')}"}}
+
+
 def _wire(uid: str, conv: dict) -> list:
-    """The stored messages as the model receives them (attached images / PDFs expanded from storage)."""
-    out = []
+    """The stored conversation as an OpenAI-format message list (the gateway's input). Display-only notes are left out;
+    a tool call left without its answer gets one, so the list is always valid."""
+    cid = conv["id"]
     files = conv.get("files") or {}
+    out: list = []
     for m in conv.get("messages") or []:
-        role = m.get("role")
-        if role == "user":
-            parts = [{"type": "text", "text": m.get("content") or ""}] if (m.get("content") or "") else []
-            for fid in m.get("attachments") or []:
-                f = files.get(fid)
-                if not f:
-                    continue
-                if f.get("kind") in ("image", "pdf"):
-                    raw = _store.get_file(uid, fid)
-                    if raw is None:
-                        parts.append({"type": "text", "text": f"[attached {f['name']}: no longer available]"})
-                        continue
-                    b64 = base64.b64encode(raw).decode("ascii")
-                    if f["kind"] == "image":
-                        parts.append({"type": "image_url", "image_url": {"url": f"data:{f.get('mime') or 'image/png'};base64,{b64}"}})
-                    else:
-                        parts.append({"type": "file", "file": {"filename": f["name"], "file_data": f"data:application/pdf;base64,{b64}"}})
-            out.append({"role": "user", "content": parts if any(p.get("type") != "text" for p in parts) else (m.get("content") or "")})
-        elif role == "assistant":
-            w = {"role": "assistant", "content": m.get("content") or None}
-            if m.get("tool_calls"):
-                w["tool_calls"] = m["tool_calls"]
-            out.append(w)
-        elif role == "tool":
-            out.append({"role": "tool", "tool_call_id": m.get("tool_call_id"), "content": m.get("content") or ""})
-    return out
+        if not isinstance(m, dict) or m.get("_display_only"):
+            continue
+        blocks = m.get("content") if isinstance(m.get("content"), list) else [{"type": "text", "text": str(m.get("content") or "")}]
+        if m.get("role") == "assistant":
+            calls = [{"id": b.get("id"), "type": "function",
+                      "function": {"name": b.get("name") or "", "arguments": json.dumps(b.get("input") or {}, ensure_ascii=False)}}
+                     for b in blocks if b.get("type") == "tool_use"]
+            w = {"role": "assistant", "content": _text_of(blocks) or None}
+            if calls:
+                w["tool_calls"] = calls
+            if w["content"] or calls:
+                out.append(w)
+            continue
+        for b in blocks:
+            if b.get("type") == "tool_result":
+                c = b.get("content")
+                out.append({"role": "tool", "tool_call_id": b.get("tool_use_id"),
+                            "content": c if isinstance(c, str) else _text_of(c)})
+        text = m.get("_task") or _text_of(blocks)
+        if m.get("_extra"):
+            text = (text + "\n\n" + m["_extra"]).strip()
+        parts = [{"type": "text", "text": text}] if text else []
+        for b in blocks:
+            if b.get("type") == "image" and (b.get("source") or {}).get("type") == "kx_file":
+                p = _image_part(uid, cid, b["source"])
+                if p:
+                    parts.append(p)
+        for fid in m.get("_pdf") or []:
+            f = files.get(fid)
+            raw = _store.get_obj(uid, cid, f"f/{fid}") if f else None
+            if raw is not None:
+                parts.append({"type": "file", "file": {"filename": f["name"],
+                              "file_data": "data:application/pdf;base64," + base64.b64encode(raw).decode("ascii")}})
+        if not parts:
+            continue
+        msg = {"role": "user", "content": parts if any(p["type"] != "text" for p in parts) else text}
+        if out and out[-1]["role"] == "user":                 # one user turn (a steer note + its message, etc.)
+            prev = out[-1]["content"]
+            prev = prev if isinstance(prev, list) else [{"type": "text", "text": prev}]
+            cur = msg["content"] if isinstance(msg["content"], list) else [{"type": "text", "text": msg["content"]}]
+            out[-1]["content"] = prev + cur
+        else:
+            out.append(msg)
+    # every tool call answered (a crash between a call and its result would make the next request invalid)
+    fixed: list = []
+    for i, w in enumerate(out):
+        fixed.append(w)
+        if w["role"] == "assistant" and w.get("tool_calls"):
+            answered = set()
+            j = i + 1
+            while j < len(out) and out[j]["role"] == "tool":
+                answered.add(out[j]["tool_call_id"]); j += 1
+            for t in w["tool_calls"]:
+                if t["id"] not in answered:
+                    fixed.append({"role": "tool", "tool_call_id": t["id"], "content": "[Not run.]"})
+    return fixed
 
 
-def _system(ui_language: str) -> str:
-    s = SYSTEM
+def _system(uid: str, cid: str, ui_language: str) -> str:
+    s = SYSTEM + f"\nToday is {time.strftime('%A, %d %B %Y', time.gmtime())} (UTC).\n"
     if ui_language and ui_language != "en-US":
-        s += f"\nThe person reads Kryex in {ui_language}: answer in that language unless they write in another one.\n"
+        s += f"The person reads Kryex in {ui_language}: answer in that language unless they write in another one.\n"
+    note = _arts.summary(uid, cid)
+    if note:
+        s += "\n" + note + "\n"
     return s
 
 
-def _attachment_note(files: dict, ids: list) -> str:
-    lines = []
-    for fid in ids:
-        f = files.get(fid)
-        if f and f.get("kind") == "text":
-            lines.append(f"- {f['name']} (id {fid}, {f.get('size', 0)} bytes): read it with read_file")
-    return ("\n\n[Attached files]\n" + "\n".join(lines)) if lines else ""
-
-
-def _error_from(e: HTTPException) -> dict:
-    d = e.detail
-    if isinstance(d, dict):
-        return {"type": "error", "code": d.get("code") or f"http_{e.status_code}",
-                "message": d.get("message") or json.dumps(d)[:500], "status": e.status_code}
-    return {"type": "error", "code": f"http_{e.status_code}", "message": str(d)[:800], "status": e.status_code}
-
-
-def _error_from_json(resp: JSONResponse) -> dict:
+# ── the person's message ────────────────────────────────────────────────────────────────────────────────────────────
+def _data_url(d) -> tuple[str, bytes] | None:
+    m = re.match(r"^data:([\w/+.-]+);base64,(.+)$", str(d or ""), re.S)
+    if not m:
+        return None
     try:
-        body = json.loads(bytes(resp.body).decode("utf-8"))
+        return m.group(1), base64.b64decode(m.group(2), validate=False)
     except Exception:
-        body = {}
-    if resp.status_code == 429:
-        return {"type": "error", "code": "limit_reached", "status": 429,
-                "message": body.get("message") or body.get("detail") or "This model's limit is reached for now.",
-                "limit": body}
-    return {"type": "error", "code": f"http_{resp.status_code}", "status": resp.status_code,
-            "message": str(body.get("message") or body.get("detail") or body)[:800]}
+        return None
 
 
-def _words_title(text: str) -> str:
-    w = " ".join(str(text or "").split()[:6])
-    return (w[:60] + "...") if len(w) > 60 else w
-
-
-async def _title(request, user, model_key: str, first_text: str, answer: str, own_spec: dict | None = None) -> str:
-    from .. import gateway as _gw
-    body = {"model": model_key, "kryex_call": "side", "stream": False, "max_tokens": 24,
-            "messages": [{"role": "system", "content": "Name this chat in 2 to 6 words. Reply with the name only, no quotes."},
-                         {"role": "user", "content": f"Person: {first_text[:1500]}\n\nAssistant: {answer[:800]}"}]}
-    try:
-        if own_spec:
-            b = {k: v for k, v in body.items() if k != "kryex_call"}
-            resp = await run_in_threadpool(_ownkey.complete, request, b, user, own_spec)
+def build_user_message(uid: str, conv: dict, p: dict) -> dict:
+    """The desktop's /code/chat payload -> the stored user message (what was typed is what's shown; attached text goes
+    to the model in _extra, never into the bubble)."""
+    cid = conv["id"]
+    task = str(p.get("task") or "")
+    display = str(p.get("display_text") or task)
+    mid = new_id("m")
+    blocks = [{"type": "text", "text": display}] if display else []
+    msg = {"role": "user", "_id": mid, "_ts": time.time(), "content": blocks}
+    if task and task != display:
+        msg["_task"] = task
+    extra, pdfs = [], []
+    for im in (p.get("images") or [])[:20]:
+        got = _data_url((im or {}).get("data"))
+        if not got or len(got[1]) > IMAGE_MAX or not got[0].startswith("image/"):
+            continue
+        mime, raw = got
+        fid = new_id("f")
+        _store.put_obj(uid, cid, f"f/{fid}", raw, mime)
+        conv.setdefault("files", {})[fid] = {"id": fid, "name": str((im or {}).get("name") or "image")[:200],
+                                              "mime": mime, "size": len(raw), "kind": "image"}
+        blocks.append({"type": "image", "source": {"type": "kx_file", "file_id": fid, "media_type": mime}})
+    for a in (p.get("attached_files") or [])[:30]:
+        f = _tools.find_upload(conv, (a or {}).get("path"))
+        if not f:
+            extra.append(f"[Attached: {(a or {}).get('name') or 'a file'} — it couldn't be attached; say so if it matters.]")
+            continue
+        if f.get("kind") == "image":
+            blocks.append({"type": "image", "source": {"type": "kx_file", "file_id": f["id"], "media_type": f.get("mime") or "image/png"}})
+        elif f.get("kind") == "pdf":
+            pdfs.append(f["id"])
+            extra.append(f"[Attached PDF: {_tools.upload_name(f)}]")
         else:
-            resp = await run_in_threadpool(_gw._chat_completions, request, body, user)
-        if not isinstance(resp, JSONResponse) or resp.status_code != 200:
-            return ""
-        j = json.loads(bytes(resp.body).decode("utf-8"))
-        t = ((j.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
-        return t.strip().strip('"\'').splitlines()[0][:80] if t.strip() else ""
+            raw = _store.get_obj(uid, cid, f"f/{f['id']}")
+            text = raw.decode("utf-8", errors="replace") if raw is not None else ""
+            cut = len(text) > ATTACH_TEXT_MAX
+            extra.append(f"[Attached file: {_tools.upload_name(f)}]\n{text[:ATTACH_TEXT_MAX]}"
+                         + ("\n[…cut here; read the rest with read_file]" if cut else ""))
+    for sn in (p.get("attached_snippets") or [])[:20]:
+        extra.append(f"[Pasted: {str((sn or {}).get('name') or 'snippet')[:120]}]\n{str((sn or {}).get('text') or '')[:ATTACH_TEXT_MAX]}")
+    if extra:
+        msg["_extra"] = "\n\n".join(extra)
+    if pdfs:
+        msg["_pdf"] = pdfs
+    meta = [dict((k, v) for k, v in (x or {}).items() if k in ("kind", "name", "path", "size", "lines", "mime", "fileCount", "text"))
+            for x in (p.get("attachments_meta") or [])[:40]]
+    if meta:
+        conv.setdefault("attachments", []).append({"msg_id": mid, "items": meta})
+    return msg
+
+
+# ── errors, in the desktop's words ──────────────────────────────────────────────────────────────────────────────────
+def _json_body(resp) -> dict:
+    try:
+        return json.loads(bytes(resp.body).decode("utf-8"))
     except Exception:
-        return ""
+        return {}
 
 
-async def turn(request, user: dict, cid: str, text: str, model_key: str, attach_ids: list, ui_language: str = "",
-               own_key: dict | None = None):
-    """The events of one turn (an async generator of SSE bytes). own_key: a key kept on the person's computer, for this
-    turn only (never stored, never logged)."""
+def error_event(e=None, resp=None, model_id: str = "") -> dict:
+    """An HTTPException or a non-200 gateway answer -> an `error` or `quota_exceeded` event."""
+    if resp is not None:
+        body = _json_body(resp) if isinstance(resp, JSONResponse) else {}
+        status = getattr(resp, "status_code", 500)
+        msg = str(body.get("message") or body.get("detail") or "The model didn't answer.")[:800]
+        if status == 429:
+            return {"type": "quota_exceeded", "message": msg, "model_id": model_id, "quota": body}
+        return {"type": "error", "message": msg, "detail": f"HTTP {status}"}
+    d = getattr(e, "detail", "")
+    status = getattr(e, "status_code", 500)
+    if isinstance(d, dict):
+        if status == 429:
+            return {"type": "quota_exceeded", "message": str(d.get("message") or "This model's limit is reached for now.")[:800],
+                    "model_id": model_id, "quota": d}
+        return {"type": "error", "message": str(d.get("message") or json.dumps(d))[:800], "detail": d.get("code") or f"HTTP {status}"}
+    return {"type": "error", "message": str(d)[:800] or "Something went wrong.", "detail": f"HTTP {status}"}
+
+
+def _display_note(kind: str, text: str, **extra) -> dict:
+    return {"role": "assistant", "_display_only": True, "_display_kind": kind, "_id": new_id("d"), "_ts": time.time(),
+            "content": [{"type": "text", "text": text}], **extra}
+
+
+# ── one turn ────────────────────────────────────────────────────────────────────────────────────────────────────────
+async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = None):
+    """The /code/chat event stream of one turn (an async generator of SSE bytes). `p` is the app's own /code/chat
+    payload. own_key: a key kept on the person's computer, for this turn only (never stored, never logged)."""
     from .. import gateway as _gw
     uid = user["sub"]
+    model_key = str(p.get("model_id") or p.get("default_model") or "").strip()
+    started = time.time()
+    if not model_key:
+        yield _ev({"type": "error", "message": "Pick a model first.", "detail": "no_model"})
+        yield _ev({"type": "done", "aborted": True, "conv_id": cid})
+        return
     own_spec = None
     if _ownkey.is_own(model_key):
         try:
             own_spec = await run_in_threadpool(_with_db, lambda con: _ownkey.resolve(con, user, model_key, own_key))
         except HTTPException as e:
-            yield _ev(_error_from(e))
+            yield _ev(error_event(e, model_id=model_key))
+            yield _ev({"type": "done", "aborted": True, "conv_id": cid})
             return
     if not await run_in_threadpool(_with_db, lambda con: _index.take_lease(con, uid, cid)):
-        yield _ev({"type": "error", "code": "busy", "message": "This chat is still answering. Wait for it, or press Stop."})
+        yield _ev({"type": "error", "message": "This chat is still answering. Wait for it, or press Stop.", "detail": "busy"})
+        yield _ev({"type": "done", "aborted": True, "conv_id": cid})
         return
+    yield _ev({"type": "session", "session_id": session_id_for(cid), "conv_id": cid})
+    effort = str(p.get("effort") or "").strip()
     stopped = False
+    steer_applied: list = []
+    out_tokens = 0
     live = {"conv": None, "partial": "", "saved": False}     # what a closed tab leaves behind is saved in `finally`
     try:
         conv = await run_in_threadpool(_store.load_conv, uid, cid)
+        conv["id"] = cid
         live["conv"] = conv
-        first_turn = not any(m.get("role") == "user" for m in conv["messages"])
-        files = conv.get("files") or {}
-        ids = [i for i in (attach_ids or []) if i in files]
-        mid = "m" + uuid.uuid4().hex[:16]
-        conv["messages"].append({"role": "user", "content": (text or "") + _attachment_note(files, ids), "_id": mid,
-                                 "_ts": time.time(), "attachments": ids, "_shown": text or ""})
-        umsg = conv["messages"][-1]
+        first_turn = not any(m.get("role") == "user" and not m.get("_nudge") for m in conv["messages"])
+        umsg = await run_in_threadpool(build_user_message, uid, conv, p)
+        conv["messages"].append(umsg)
+        conv["model_id"] = model_key
         await run_in_threadpool(_store.save_conv, uid, cid, conv)
-        yield _ev({"type": "start", "message_id": mid})
-        last_sig, repeats, answer_text = None, 0, ""
-        step = 0
+        last_sig, repeats = None, 0
         while True:
-            step += 1
             if await run_in_threadpool(_with_db, lambda con: _index.stop_requested(con, uid, cid)):
                 stopped = True
                 break
+            # "Send now": messages the person sent while this turn ran are read before the next model call.
+            steers = await run_in_threadpool(_with_db, lambda con: _index.take_steers(con, uid, cid))
+            for s in steers:
+                conv["messages"].append({"role": "user", "_nudge": True, "_ts": time.time(),
+                                         "content": [{"type": "text", "text": STEER_NOTE}]})
+                conv["messages"].append({"role": "user", "_steer": True, "_id": s["id"], "_ts": time.time(),
+                                         "content": [{"type": "text", "text": s["text"]}]})
+                steer_applied.append(s["id"])
+                yield _ev({"type": "steer_applied", "id": s["id"], "text": s["text"], "msg_id": s["id"]})
             body = {"model": model_key, "stream": True, "stream_options": {"include_usage": True},
-                    "messages": [{"role": "system", "content": _system(ui_language)}] + _wire(uid, conv),
-                    "tools": _tools.TOOL_DEFS, "kryex_surface": "chat", "kryex_session": cid}
+                    "messages": [{"role": "system", "content": _system(uid, cid, str(p.get("ui_language") or ""))}]
+                    + _wire(uid, conv),
+                    "tools": _tools.TOOL_DEFS, "kryex_surface": "chat", "kryex_session": cid, "kryex_thinking": "show"}
+            if effort:
+                body["reasoning_effort"] = effort
             try:
                 if own_spec:
                     resp = await run_in_threadpool(_ownkey.complete, request, body, user, own_spec)
                 else:
                     resp = await run_in_threadpool(_gw._chat_completions, request, body, user)
             except HTTPException as e:
-                err = _error_from(e)
-                umsg["_failed"] = {"code": err.get("code"), "message": err.get("message")}   # shown again on reopen
-                yield _ev(err)
+                ev = error_event(e, model_id=model_key)
+                conv["messages"].append(_display_note(ev["type"], ev["message"], _model_id=model_key,
+                                                      **({"_quota": ev.get("quota")} if ev["type"] == "quota_exceeded" else {})))
+                yield _ev(ev)
                 break
             if isinstance(resp, JSONResponse) or getattr(resp, "status_code", 200) != 200 or not hasattr(resp, "body_iterator"):
-                err = (_error_from_json(resp) if isinstance(resp, JSONResponse) else
-                       {"type": "error", "code": "upstream", "message": "The model didn't answer."})
-                umsg["_failed"] = {"code": err.get("code"), "message": err.get("message")}
-                yield _ev(err)
+                ev = error_event(resp=resp, model_id=model_key)
+                conv["messages"].append(_display_note(ev["type"], ev["message"], _model_id=model_key,
+                                                      **({"_quota": ev.get("quota")} if ev["type"] == "quota_exceeded" else {})))
+                yield _ev(ev)
                 break
-            fb = (getattr(resp, "headers", {}) or {}).get("x-kryex-fallback")
-            if fb and step == 1:
-                yield _ev({"type": "notice", "code": "fallback",
-                           "text": "Claude couldn't answer just now, so another Kryex model answered."})
+            if (getattr(resp, "headers", {}) or {}).get("x-kryex-fallback"):
+                yield _ev({"type": "notice", "message": FALLBACK_NOTE})
             content, calls, buf, last_check = "", {}, "", time.time()
+            think, think_t0, thinking = None, 0.0, []
+            art_started: set = set()
             async for chunk in resp.body_iterator:
                 buf += chunk.decode("utf-8", "replace") if isinstance(chunk, (bytes, bytearray)) else str(chunk)
                 while "\n" in buf:
@@ -234,15 +357,30 @@ async def turn(request, user: dict, cid: str, text: str, model_key: str, attach_
                         continue
                     if j.get("error"):
                         err = j["error"]
-                        yield _ev({"type": "error", "code": "upstream",
-                                   "message": (err.get("message") if isinstance(err, dict) else str(err))[:800]})
+                        yield _ev({"type": "notice", "message": (err.get("message") if isinstance(err, dict) else str(err))[:800]})
                         continue
+                    u = j.get("usage") or {}
+                    if u:
+                        out_tokens += int(u.get("completion_tokens") or 0)
+                        if u.get("prompt_tokens"):
+                            yield _ev({"type": "usage", "input_tokens": int(u["prompt_tokens"])})
                     for ch in j.get("choices") or []:
                         d = ch.get("delta") or {}
+                        rc = d.get("reasoning_content") or d.get("reasoning")
+                        if isinstance(rc, str) and rc:
+                            if think is None:
+                                think, think_t0 = "", time.time()
+                                yield _ev({"type": "thinking_block_start"})
+                            think += rc
+                            yield _ev({"type": "thinking_delta", "text": rc})
                         if d.get("content"):
+                            if think is not None:
+                                ms = int((time.time() - think_t0) * 1000)
+                                thinking.append({"text": think, "ms": ms}); think = None
+                                yield _ev({"type": "thinking_block_end", "ms": ms})
                             content += d["content"]
-                            yield _ev({"type": "text", "text": d["content"]})
-                        live["partial"] = content
+                            live["partial"] = content
+                            yield _ev({"type": "text_chunk", "text": d["content"]})
                         for tc in d.get("tool_calls") or []:
                             i = tc.get("index", 0)
                             slot = calls.setdefault(i, {"id": "", "name": "", "args": ""})
@@ -251,95 +389,108 @@ async def turn(request, user: dict, cid: str, text: str, model_key: str, attach_
                             fn = tc.get("function") or {}
                             if fn.get("name"):
                                 slot["name"] += fn["name"]
+                            if slot["name"] == "create_artifact" and slot["id"] and i not in art_started:
+                                art_started.add(i)
+                                if think is not None:
+                                    ms = int((time.time() - think_t0) * 1000)
+                                    thinking.append({"text": think, "ms": ms}); think = None
+                                    yield _ev({"type": "thinking_block_end", "ms": ms})
+                                yield _ev({"type": "artifact_start", "tool_id": slot["id"]})
+                                if slot["args"]:
+                                    yield _ev({"type": "artifact_delta", "tool_id": slot["id"], "piece": slot["args"]})
                             if fn.get("arguments"):
                                 slot["args"] += fn["arguments"]
+                                if i in art_started:
+                                    yield _ev({"type": "artifact_delta", "tool_id": slot["id"], "piece": fn["arguments"]})
                 if time.time() - last_check > 3:
                     last_check = time.time()
                     if await run_in_threadpool(_with_db, lambda con: _index.stop_requested(con, uid, cid)):
                         stopped = True
                         break
+            if think is not None:
+                ms = int((time.time() - think_t0) * 1000)
+                thinking.append({"text": think, "ms": ms})
+                yield _ev({"type": "thinking_block_end", "ms": ms})
             # Stop pressed while the model was still writing: nothing it planned is run.
             if not stopped and calls and await run_in_threadpool(_with_db, lambda con: _index.stop_requested(con, uid, cid)):
                 stopped = True
-            tcs = [{"id": c["id"] or ("call_" + uuid.uuid4().hex[:12]), "type": "function",
-                    "function": {"name": c["name"], "arguments": c["args"] or "{}"}}
-                   for _, c in sorted(calls.items()) if c["name"]]
-            msg = {"role": "assistant", "content": content or None, "_id": "m" + uuid.uuid4().hex[:16], "_ts": time.time(),
-                   "_model": model_key}
-            if tcs:
-                msg["tool_calls"] = tcs
-            conv["messages"].append(msg)
+            tcs = []
+            for _, c in sorted(calls.items()):
+                if not c["name"]:
+                    continue
+                try:
+                    args = json.loads(c["args"] or "{}")
+                    if not isinstance(args, dict):
+                        args = {}
+                except Exception:
+                    args = {}
+                tcs.append({"id": c["id"] or ("toolu_" + uuid.uuid4().hex[:20]), "name": c["name"], "input": args})
+            blocks = ([{"type": "text", "text": content}] if content else []) + \
+                     [{"type": "tool_use", "id": t["id"], "name": t["name"], "input": t["input"]} for t in tcs]
             live["partial"] = ""
-            answer_text += content
+            if not blocks and not stopped:
+                # Nothing came back at all (the model declined, or answered empty): say so, never a blank reply.
+                conv["messages"].append(_display_note("soft_message", EMPTY_NOTE))
+                yield _ev({"type": "notice", "message": EMPTY_NOTE})
+                break
+            if blocks:
+                amsg = {"role": "assistant", "_id": new_id("m"), "_ts": time.time(), "_model": model_key, "content": blocks}
+                if thinking:
+                    amsg["_thinking"] = thinking
+                conv["messages"].append(amsg)
             if stopped:
-                # tool calls proposed but never run still get an answer, so the conversation stays valid
-                for t in tcs:
-                    conv["messages"].append({"role": "tool", "tool_call_id": t["id"], "content": "[Stopped by the person.]"})
+                if tcs:   # proposed but never run: still answered, so the conversation stays valid
+                    conv["messages"].append({"role": "user", "_ts": time.time(), "content": [
+                        {"type": "tool_result", "tool_use_id": t["id"], "content": "[Stopped by the person.]", "is_error": True}
+                        for t in tcs]})
                 break
             if not tcs:
-                if not content.strip() and not answer_text.strip():
-                    # Nothing at all came back (the model declined, or answered empty): say so instead of a blank reply.
-                    note = ("The model didn't answer this one (it may have declined). Try rephrasing it, or pick "
-                            "another model.")
-                    msg["content"] = note
-                    msg["_note"] = "empty"
-                    yield _ev({"type": "notice", "code": "empty", "text": note})
                 break
-            sig = json.dumps([(t["function"]["name"], t["function"]["arguments"]) for t in tcs], sort_keys=True)
+            sig = json.dumps([(t["name"], t["input"]) for t in tcs], sort_keys=True, ensure_ascii=False)
             repeats = repeats + 1 if sig == last_sig else 0
             last_sig = sig
+            results = []
             for t in tcs:
-                name = t["function"]["name"]
-                try:
-                    args = json.loads(t["function"]["arguments"] or "{}")
-                    if not isinstance(args, dict):
-                        raise ValueError
-                except Exception:
-                    args = None
-                if args is None:
-                    conv["messages"].append({"role": "tool", "tool_call_id": t["id"],
-                                             "content": "[The arguments weren't valid JSON, so nothing was done.]"})
-                    continue
+                name, args = t["name"], t["input"]
                 if repeats >= 2:
-                    conv["messages"].append({"role": "tool", "tool_call_id": t["id"], "content": (
-                        "[Not run: this is the third identical call in a row. Stop repeating it; answer with what you "
-                        "have, or try something different.]")})
-                    continue
-                if name not in _tools.TOOL_NAMES:
-                    conv["messages"].append({"role": "tool", "tool_call_id": t["id"], "content": f"[{name} isn't available in Chat.]"})
-                    continue
-                summ = _tools.summary(name, args)
-                yield _ev({"type": "tool", "id": t["id"], "name": name, "summary": summ, "status": "running"})
-                try:
-                    result, event = await run_in_threadpool(_tools.run, uid, conv, name, args)
-                    yield _ev({"type": "tool", "id": t["id"], "name": name, "summary": summ, "status": "done"})
-                    if event:
-                        yield _ev(event)
-                except _tools.ToolError as e:
-                    result = f"[{name} couldn't do that: {e}]"
-                    yield _ev({"type": "tool", "id": t["id"], "name": name, "summary": summ, "status": "error", "error": str(e)})
-                except Exception as e:
-                    log.warning("chat tool %s failed: %s", name, type(e).__name__)
-                    result = f"[{name} failed unexpectedly ({type(e).__name__}).]"
-                    yield _ev({"type": "tool", "id": t["id"], "name": name, "summary": summ, "status": "error",
-                               "error": "something went wrong"})
-                conv["messages"].append({"role": "tool", "tool_call_id": t["id"], "content": str(result)})
+                    res, is_err, extra_ev = ("[Not run: this is the third identical call in a row. Stop repeating it; "
+                                             "answer with what you have, or try something different.]"), True, None
+                elif await run_in_threadpool(_with_db, lambda con: _index.steer_pending(con, uid, cid)):
+                    res, is_err, extra_ev = ("[Not run: the person sent a new message while you were working. Read it "
+                                             "first, then decide whether this is still needed.]"), True, None
+                elif name not in _tools.TOOL_NAMES:
+                    res, is_err, extra_ev = f"[Unknown tool] {name} isn't available in Chat.", True, None
+                else:
+                    yield _ev({"type": "tool_call", "id": t["id"], "name": name, "args": args, "repo_root": ""})
+                    try:
+                        res, is_err, extra_ev = await run_in_threadpool(_tools.run, uid, conv, name, args, t["id"])
+                    except Exception as e:
+                        log.warning("chat tool %s failed: %s", name, type(e).__name__)
+                        res, is_err, extra_ev = f"[{name}] something went wrong ({type(e).__name__}).", True, None
+                    if extra_ev:
+                        yield _ev(extra_ev)
+                    yield _ev({"type": "tool_result", "tool_id": t["id"], "result": res, "is_error": bool(is_err)})
+                results.append({"type": "tool_result", "tool_use_id": t["id"], "content": str(res), "is_error": bool(is_err)})
+            conv["messages"].append({"role": "user", "_ts": time.time(), "content": results})
             await run_in_threadpool(_store.save_conv, uid, cid, conv)
             await run_in_threadpool(_with_db, lambda con: _index.renew_lease(con, uid, cid))
+        last_answer = next((m.get("_id") for m in reversed(conv["messages"])
+                            if m.get("role") == "assistant" and not m.get("_display_only")), "")
         if stopped:
-            umsg["_stopped"] = True
+            conv["messages"].append(_display_note("stopped", ""))
+        conv.setdefault("turn_meta", []).append({"msg_id": last_answer or umsg["_id"], "ts": time.time(),
+                                                 "duration_ms": int((time.time() - started) * 1000), "model_id": model_key,
+                                                 "output_tokens": out_tokens, **({"aborted": True} if stopped else {})})
         await run_in_threadpool(_store.save_conv, uid, cid, conv)
-        n_msgs = sum(1 for m in conv["messages"] if m.get("role") == "user")
-        title = ""
-        if first_turn and answer_text.strip():
-            title = await _title(request, user, model_key, text or "", answer_text, own_spec) or _words_title(text)
-        await run_in_threadpool(_with_db, lambda con: _index.update(
-            con, uid, cid, message_count=n_msgs, model_key=model_key, touch=True, **({"title": title} if title else {})))
-        if title:
-            yield _ev({"type": "title", "title": title})
         live["saved"] = True
-        last_answer = next((m.get("_id") for m in reversed(conv["messages"]) if m.get("role") == "assistant"), None)
-        yield _ev({"type": "done", "message_id": last_answer, **({"stopped": True} if stopped else {})})
+        n_msgs = sum(1 for m in conv["messages"] if m.get("role") == "user" and not m.get("_nudge")
+                     and not m.get("_steer") and any(b.get("type") != "tool_result" for b in (m.get("content") or [])))
+        provisional = words_title(_text_of(umsg.get("content"))) if first_turn else ""
+        await run_in_threadpool(_with_db, lambda con: _index.update(
+            con, uid, cid, message_count=n_msgs, model_key=model_key, touch=True,
+            **({"title": provisional, "title_source": "provisional"} if provisional else {})))
+        yield _ev({"type": "done", "aborted": stopped, "conv_id": cid, "model_id": model_key, "msg_id": last_answer,
+                   "output_tokens": out_tokens, "steer_applied": steer_applied, "retries": []})
     finally:
         # Synchronous on purpose: this also runs when the person closed the tab (the request was cancelled), where
         # awaiting isn't reliable. The answer so far is kept, and the chat is released at once (not after the lease).
@@ -347,13 +498,9 @@ async def turn(request, user: dict, cid: str, text: str, model_key: str, attach_
             c = live["conv"]
             if c is not None and not live["saved"]:
                 if live["partial"]:
-                    c["messages"].append({"role": "assistant", "content": live["partial"], "_partial": True,
-                                          "_id": "m" + uuid.uuid4().hex[:16], "_ts": time.time(), "_model": model_key})
-                # a tool call left without its answer would make the next turn invalid: close it
-                calls_open = {t["id"] for m in c["messages"] if m.get("role") == "assistant" for t in (m.get("tool_calls") or [])}
-                answered = {m.get("tool_call_id") for m in c["messages"] if m.get("role") == "tool"}
-                for tid in calls_open - answered:
-                    c["messages"].append({"role": "tool", "tool_call_id": tid, "content": "[Stopped: the chat was closed.]"})
+                    c["messages"].append({"role": "assistant", "_id": new_id("m"), "_ts": time.time(), "_model": model_key,
+                                          "_partial": True, "content": [{"type": "text", "text": live["partial"]}]})
+                _close_open_calls(c, "[Stopped: the chat was closed.]")
                 _store.save_conv(uid, cid, c)
         except Exception:
             pass
@@ -363,86 +510,95 @@ async def turn(request, user: dict, cid: str, text: str, model_key: str, attach_
             pass
 
 
-def _sources_from(name: str, res: str) -> list:
-    """The links a research step read or found (shown under the answer, like while it streamed)."""
-    if name != "web_research" or not res or not res.startswith("{"):
-        return []
+def _close_open_calls(conv: dict, text: str) -> None:
+    called = [b.get("id") for m in conv.get("messages") or [] if m.get("role") == "assistant"
+              for b in (m.get("content") or []) if isinstance(b, dict) and b.get("type") == "tool_use"]
+    answered = {b.get("tool_use_id") for m in conv.get("messages") or [] if m.get("role") == "user"
+                for b in (m.get("content") or []) if isinstance(b, dict) and b.get("type") == "tool_result"}
+    missing = [t for t in called if t not in answered]
+    if missing:
+        conv["messages"].append({"role": "user", "_ts": time.time(), "content": [
+            {"type": "tool_result", "tool_use_id": t, "content": text, "is_error": True} for t in missing]})
+
+
+# ── side calls: a title, a suggested next message ───────────────────────────────────────────────────────────────────
+def words_title(text: str) -> str:
+    w = " ".join(str(text or "").split()[:8])
+    return (w[:60] + "…") if len(w) > 60 else w
+
+
+async def side_call(request, user, model_key: str, system: str, prompt: str, max_tokens: int, own_spec=None) -> str:
+    from .. import gateway as _gw
+    body = {"model": model_key, "kryex_call": "side", "stream": False, "max_tokens": max_tokens,
+            "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}]}
     try:
-        d = json.loads(res)
+        if own_spec:
+            resp = await run_in_threadpool(_ownkey.complete, request, {k: v for k, v in body.items() if k != "kryex_call"},
+                                           user, own_spec)
+        else:
+            resp = await run_in_threadpool(_gw._chat_completions, request, body, user)
+        if not isinstance(resp, JSONResponse) or resp.status_code != 200:
+            return ""
+        j = _json_body(resp)
+        return str(((j.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
     except Exception:
-        return []
-    items = [d] if d.get("url") else (d.get("results") or [])
-    return [{"url": x.get("url"), "title": x.get("title") or ""} for x in items
-            if isinstance(x, dict) and str(x.get("url") or "").startswith(("http://", "https://"))]
+        return ""
 
 
-def display_messages(conv: dict) -> list:
-    """What the chat shows (no system text, attachment notes or raw tool plumbing). One answer per turn: the steps of
-    every model call in the turn, its text, the links it used and the artifacts it made, like it looked while live."""
-    out, tools_by_call = [], {}
-    arts = conv.get("artifacts") or {}
+def transcript(conv: dict, after_msg_id: str = "", limit: int = 6000) -> str:
+    msgs = conv.get("messages") or []
+    if after_msg_id:
+        cut = next((i for i, m in enumerate(msgs) if m.get("_id") == after_msg_id), None)
+        msgs = msgs[cut + 1:] if cut is not None else msgs
+    lines = []
+    for m in msgs:
+        if m.get("_display_only") or m.get("_nudge"):
+            continue
+        t = _text_of(m.get("content"))
+        if t.strip():
+            lines.append(("Person: " if m.get("role") == "user" else "Assistant: ") + t.strip())
+    return "\n\n".join(lines)[-limit:]
+
+
+# ── what the app reads back ─────────────────────────────────────────────────────────────────────────────────────────
+def load_view(uid: str, conv: dict, row: dict) -> dict:
+    """/code/sessions/load's answer, in the desktop's shape. Images come back inline (the app draws their thumbnails
+    from the message's image blocks); what only the model reads (_extra, _task, _pdf) stays out."""
+    cid = conv["id"]
+    msgs = []
     for m in conv.get("messages") or []:
-        if m.get("role") == "tool":
-            tools_by_call[m.get("tool_call_id")] = m.get("content") or ""
-    cur, turn_user = None, None
+        m = copy.deepcopy(m)
+        for k in ("_extra", "_task", "_pdf"):
+            m.pop(k, None)
+        blocks = m.get("content") if isinstance(m.get("content"), list) else None
+        if blocks:
+            for b in blocks:
+                src = b.get("source") if b.get("type") == "image" else None
+                if src and src.get("type") == "kx_file":
+                    raw = _store.get_obj(uid, cid, f"f/{src.get('file_id')}")
+                    b["source"] = ({"type": "base64", "media_type": src.get("media_type") or "image/png",
+                                    "data": base64.b64encode(raw).decode("ascii")} if raw is not None and len(raw) <= IMAGE_MAX
+                                   else {"type": "base64", "media_type": "image/png", "data": ""})
+        msgs.append(m)
+    return {"id": cid, "conv_id": cid, "title": row.get("title") or "", "timestamp": row.get("timestamp") or 0,
+            "repo_path": "", "group_repo_path": "", "model_id": conv.get("model_id") or row.get("model") or "",
+            "messages": msgs, "turn_meta": conv.get("turn_meta") or [], "attachments": conv.get("attachments") or [],
+            "forked_from": conv.get("forked_from") or row.get("forked_from") or None,
+            "title_source": row.get("title_source") or "", "pinned": bool(row.get("pinned")),
+            "archived": bool(row.get("archived")), "cloud_chat": True}
 
-    def finish():
-        # how the turn ended (an error, Stop), on the turn's answer -- an empty one when nothing was said
-        nonlocal cur
-        if not turn_user or not (turn_user.get("_failed") or turn_user.get("_stopped")):
-            return
-        if cur is None:
-            cur = {"role": "assistant", "id": None, "text": "", "steps": [], "sources": [], "model": None, "ts": None}
-            out.append(cur)
-        f = turn_user.get("_failed")
-        if f:
-            cur.setdefault("notices", []).append({"kind": "error", "code": f.get("code") or "", "text": f.get("message") or ""})
-        if turn_user.get("_stopped"):
-            cur["stopped"] = True
 
-    for m in conv.get("messages") or []:
-        r = m.get("role")
-        if r == "user":
-            finish()
-            cur, turn_user = None, m
-            out.append({"role": "user", "id": m.get("_id"), "text": m.get("_shown", m.get("content") or ""),
-                        "attachments": [(conv.get("files") or {}).get(f) for f in m.get("attachments") or []
-                                        if (conv.get("files") or {}).get(f)], "ts": m.get("_ts")})
-        elif r == "assistant":
-            if cur is None:
-                cur = {"role": "assistant", "id": m.get("_id"), "text": "", "steps": [], "sources": [],
-                       "model": m.get("_model"), "ts": m.get("_ts")}
-                out.append(cur)
-            for t in m.get("tool_calls") or []:
-                name = (t.get("function") or {}).get("name") or ""
-                try:
-                    args = json.loads((t.get("function") or {}).get("arguments") or "{}")
-                except Exception:
-                    args = {}
-                if not isinstance(args, dict):
-                    args = {}
-                res = tools_by_call.get(t.get("id"), "")
-                step = {"name": name, "summary": _tools.summary(name, args),
-                        "error": res.startswith("[") and "couldn't" in res[:80]}
-                if name in ("create_artifact", "edit_artifact"):
-                    aid = args.get("id") if name == "edit_artifact" else None
-                    if not aid:
-                        import re as _re
-                        hit = _re.search(r"artifact (a[0-9a-f]{16})", res or "")
-                        aid = hit.group(1) if hit else None
-                    if aid and aid in arts:
-                        step["artifact"] = arts[aid]
-                cur["steps"].append(step)
-                seen = {x["url"] for x in cur["sources"]}
-                cur["sources"] += [x for x in _sources_from(name, res) if x["url"] not in seen]
-            text = m.get("content") or ""
-            if m.get("_note") == "empty":
-                cur.setdefault("notices", []).append({"kind": "warn", "code": "empty", "text": text})
-                text = ""
-            if text:
-                cur["text"] = (cur["text"] + "\n\n" + text) if cur["text"] else text
-            cur["id"] = m.get("_id") or cur["id"]
-            cur["model"] = m.get("_model") or cur["model"]
-            cur["ts"] = m.get("_ts") or cur["ts"]
-    finish()
-    return out
+def fork_messages(conv: dict, msg_id: str) -> list:
+    """The messages up to and including msg_id ("__latest__" = the whole conversation), with the cut message's tool
+    results kept, so the fork is a valid conversation on its own."""
+    msgs = conv.get("messages") or []
+    if msg_id and msg_id != "__latest__":
+        cut = next((i for i, m in enumerate(msgs) if m.get("_id") == msg_id), None)
+        if cut is None:
+            raise ValueError("That message isn't in this conversation.")
+        end = cut + 1
+        while end < len(msgs) and msgs[end].get("role") == "user" and all(
+                b.get("type") == "tool_result" for b in (msgs[end].get("content") or [{"type": "x"}])):
+            end += 1
+        msgs = msgs[:end]
+    return copy.deepcopy(msgs)
