@@ -169,7 +169,7 @@ async def sessions_autotitle(request, user, p):
         text = "Person: " + hint[:1200]
     if not text:
         return {"ok": True, "changed": False, "title": title, "reason": "fork-waiting" if src == "fork" else "empty"}
-    model = conv.get("model_id") or row.get("model") or ""
+    model = conv.get("model_key") or _engine.resolve_model(user, conv.get("model_id") or row.get("model") or "")
     if not model:
         return {"ok": True, "changed": False, "title": title, "reason": "no-model"}
     own_spec = None
@@ -289,7 +289,7 @@ async def next_prompt(request, user, p):
     if not row:
         return {"ok": True, "suggestion": "", "reason": "not-found"}
     conv = await run_in_threadpool(_store.load_conv, uid, cid)
-    model = conv.get("model_id") or row.get("model") or ""
+    model = conv.get("model_key") or await run_in_threadpool(_engine.resolve_model, user, conv.get("model_id") or row.get("model") or "")
     text = _engine.transcript(conv, limit=4000)
     if not model or not text or _ownkey.is_own(model):
         return {"ok": True, "suggestion": "", "reason": "skipped"}

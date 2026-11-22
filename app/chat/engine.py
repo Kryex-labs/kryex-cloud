@@ -82,6 +82,23 @@ def session_id_for(cid: str) -> str:
     return "chat-" + cid
 
 
+def resolve_model(user: dict, mid: str) -> str:
+    """The app's model id -> the gateway's model key. The app names a Kryex model "kryex-<name>" (kryex_account.py's
+    synced entries: "kryex-" + key.split("/", 1)[-1] with "/" -> "-"); keys, own-key ids (own:/byo:) pass through."""
+    mid = str(mid or "").strip()
+    if not mid or _ownkey.is_own(mid) or "/" in mid or not mid.startswith("kryex-"):
+        return mid
+    try:
+        from .. import gateway as _gw
+        for m in ((_gw.list_models(user) or {}).get("data") or []):
+            key = str((m or {}).get("id") or "")
+            if key and "kryex-" + key.split("/", 1)[-1].replace("/", "-") == mid:
+                return key
+    except Exception as e:
+        log.info("chat: couldn't map model %s (%s)", mid, type(e).__name__)
+    return mid
+
+
 # ── what the model receives ─────────────────────────────────────────────────────────────────────────────────────────
 def _image_part(uid: str, cid: str, src: dict) -> dict | None:
     raw = _store.get_obj(uid, cid, f"f/{src.get('file_id')}")
@@ -266,7 +283,8 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
     payload. own_key: a key kept on the person's computer, for this turn only (never stored, never logged)."""
     from .. import gateway as _gw
     uid = user["sub"]
-    model_key = str(p.get("model_id") or p.get("default_model") or "").strip()
+    app_model = str(p.get("model_id") or p.get("default_model") or "").strip()      # the app's own id (kryex-...)
+    model_key = await run_in_threadpool(resolve_model, user, app_model)              # the gateway's key
     started = time.time()
     if not model_key:
         yield _ev({"type": "error", "message": "Pick a model first.", "detail": "no_model"})
@@ -277,7 +295,7 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
         try:
             own_spec = await run_in_threadpool(_with_db, lambda con: _ownkey.resolve(con, user, model_key, own_key))
         except HTTPException as e:
-            yield _ev(error_event(e, model_id=model_key))
+            yield _ev(error_event(e, model_id=app_model))
             yield _ev({"type": "done", "aborted": True, "conv_id": cid})
             return
     if not await run_in_threadpool(_with_db, lambda con: _index.take_lease(con, uid, cid)):
@@ -297,7 +315,7 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
         first_turn = not any(m.get("role") == "user" and not m.get("_nudge") for m in conv["messages"])
         umsg = await run_in_threadpool(build_user_message, uid, conv, p)
         conv["messages"].append(umsg)
-        conv["model_id"] = model_key
+        conv["model_id"], conv["model_key"] = app_model, model_key
         await run_in_threadpool(_store.save_conv, uid, cid, conv)
         last_sig, repeats = None, 0
         while True:
@@ -325,14 +343,14 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
                 else:
                     resp = await run_in_threadpool(_gw._chat_completions, request, body, user)
             except HTTPException as e:
-                ev = error_event(e, model_id=model_key)
-                conv["messages"].append(_display_note(ev["type"], ev["message"], _model_id=model_key,
+                ev = error_event(e, model_id=app_model)
+                conv["messages"].append(_display_note(ev["type"], ev["message"], _model_id=app_model,
                                                       **({"_quota": ev.get("quota")} if ev["type"] == "quota_exceeded" else {})))
                 yield _ev(ev)
                 break
             if isinstance(resp, JSONResponse) or getattr(resp, "status_code", 200) != 200 or not hasattr(resp, "body_iterator"):
-                ev = error_event(resp=resp, model_id=model_key)
-                conv["messages"].append(_display_note(ev["type"], ev["message"], _model_id=model_key,
+                ev = error_event(resp=resp, model_id=app_model)
+                conv["messages"].append(_display_note(ev["type"], ev["message"], _model_id=app_model,
                                                       **({"_quota": ev.get("quota")} if ev["type"] == "quota_exceeded" else {})))
                 yield _ev(ev)
                 break
@@ -434,7 +452,7 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
                 yield _ev({"type": "notice", "message": EMPTY_NOTE})
                 break
             if blocks:
-                amsg = {"role": "assistant", "_id": new_id("m"), "_ts": time.time(), "_model": model_key, "content": blocks}
+                amsg = {"role": "assistant", "_id": new_id("m"), "_ts": time.time(), "_model": app_model, "content": blocks}
                 if thinking:
                     amsg["_thinking"] = thinking
                 conv["messages"].append(amsg)
@@ -479,7 +497,7 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
         if stopped:
             conv["messages"].append(_display_note("stopped", ""))
         conv.setdefault("turn_meta", []).append({"msg_id": last_answer or umsg["_id"], "ts": time.time(),
-                                                 "duration_ms": int((time.time() - started) * 1000), "model_id": model_key,
+                                                 "duration_ms": int((time.time() - started) * 1000), "model_id": app_model,
                                                  "output_tokens": out_tokens, **({"aborted": True} if stopped else {})})
         await run_in_threadpool(_store.save_conv, uid, cid, conv)
         live["saved"] = True
@@ -489,7 +507,7 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
         await run_in_threadpool(_with_db, lambda con: _index.update(
             con, uid, cid, message_count=n_msgs, model_key=model_key, touch=True,
             **({"title": provisional, "title_source": "provisional"} if provisional else {})))
-        yield _ev({"type": "done", "aborted": stopped, "conv_id": cid, "model_id": model_key, "msg_id": last_answer,
+        yield _ev({"type": "done", "aborted": stopped, "conv_id": cid, "model_id": app_model, "msg_id": last_answer,
                    "output_tokens": out_tokens, "steer_applied": steer_applied, "retries": []})
     finally:
         # Synchronous on purpose: this also runs when the person closed the tab (the request was cancelled), where
@@ -498,7 +516,7 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
             c = live["conv"]
             if c is not None and not live["saved"]:
                 if live["partial"]:
-                    c["messages"].append({"role": "assistant", "_id": new_id("m"), "_ts": time.time(), "_model": model_key,
+                    c["messages"].append({"role": "assistant", "_id": new_id("m"), "_ts": time.time(), "_model": app_model,
                                           "_partial": True, "content": [{"type": "text", "text": live["partial"]}]})
                 _close_open_calls(c, "[Stopped: the chat was closed.]")
                 _store.save_conv(uid, cid, c)
