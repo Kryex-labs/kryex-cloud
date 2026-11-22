@@ -24,7 +24,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import Response, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 
-from ..gateway import license_user
+from .auth import chat_user
 from . import engine as _engine
 from . import index as _index
 from . import ownkey as _ownkey
@@ -55,13 +55,13 @@ def _meta_or_404(uid: str, cid: str) -> dict:
 
 @router.get("/v1/chat/conversations")
 def list_conversations(limit: int = 50, before: str = "", archived: bool | None = None, q: str = "",
-                       user: dict = Depends(license_user)):
+                       user: dict = Depends(chat_user)):
     with _db() as con:
         return {"conversations": _index.list_convs(con, user["sub"], limit, before, archived, q)}
 
 
 @router.post("/v1/chat/conversations")
-def create_conversation(body: dict | None = None, user: dict = Depends(license_user)):
+def create_conversation(body: dict | None = None, user: dict = Depends(chat_user)):
     body = body or {}
     with _db() as con:
         return _index.create(con, user["sub"], user.get("org_id"), title=str(body.get("title") or ""),
@@ -69,7 +69,7 @@ def create_conversation(body: dict | None = None, user: dict = Depends(license_u
 
 
 @router.get("/v1/chat/conversations/{cid}")
-def get_conversation(cid: str, user: dict = Depends(license_user)):
+def get_conversation(cid: str, user: dict = Depends(chat_user)):
     meta = _meta_or_404(user["sub"], cid)
     conv = _store.load_conv(user["sub"], cid)
     return {**meta, "messages": _engine.display_messages(conv),
@@ -77,7 +77,7 @@ def get_conversation(cid: str, user: dict = Depends(license_user)):
 
 
 @router.patch("/v1/chat/conversations/{cid}")
-def patch_conversation(cid: str, body: dict, user: dict = Depends(license_user)):
+def patch_conversation(cid: str, body: dict, user: dict = Depends(chat_user)):
     fields = {k: body[k] for k in ("title", "pinned", "archived") if k in (body or {})}
     for k in ("pinned", "archived"):
         if k in fields and not isinstance(fields[k], bool):
@@ -89,7 +89,7 @@ def patch_conversation(cid: str, body: dict, user: dict = Depends(license_user))
 
 
 @router.delete("/v1/chat/conversations/{cid}")
-def delete_conversation(cid: str, user: dict = Depends(license_user)):
+def delete_conversation(cid: str, user: dict = Depends(chat_user)):
     uid = user["sub"]
     _meta_or_404(uid, cid)
     conv = _store.load_conv(uid, cid)
@@ -103,7 +103,7 @@ def delete_conversation(cid: str, user: dict = Depends(license_user)):
 
 
 @router.post("/v1/chat/conversations/{cid}/messages")
-async def send_message(cid: str, request: Request, user: dict = Depends(license_user)):
+async def send_message(cid: str, request: Request, user: dict = Depends(chat_user)):
     body = await request.json()
     if not isinstance(body, dict):
         raise HTTPException(400, "The request body must be a JSON object.")
@@ -132,7 +132,7 @@ async def send_message(cid: str, request: Request, user: dict = Depends(license_
 
 # ── models and the person's own keys ────────────────────────────────────────────────────────────────────────────────
 @router.get("/v1/chat/models")
-def chat_models(user: dict = Depends(license_user)):
+def chat_models(user: dict = Depends(chat_user)):
     """Everything the person can chat with: Kryex models (as GET /v1/models) and their saved own-key models."""
     from .. import gateway as _gw
     kryex = _gw.list_models(user)
@@ -143,13 +143,13 @@ def chat_models(user: dict = Depends(license_user)):
 
 
 @router.get("/v1/chat/keys")
-def list_keys(user: dict = Depends(license_user)):
+def list_keys(user: dict = Depends(chat_user)):
     with _db() as con:
         return {"keys": _ownkey.list_keys(con, user["sub"]), "personal_keys": _ownkey.personal_keys_allowed(user)}
 
 
 @router.post("/v1/chat/keys")
-def save_key(body: dict, user: dict = Depends(license_user)):
+def save_key(body: dict, user: dict = Depends(chat_user)):
     """Save a key to the account {provider, key, models, label?}. The key is never returned again (only its last 4)."""
     with _db() as con:
         return _ownkey.save_key(con, user, (body or {}).get("provider"), (body or {}).get("key"),
@@ -157,7 +157,7 @@ def save_key(body: dict, user: dict = Depends(license_user)):
 
 
 @router.post("/v1/chat/keys/models")
-def provider_models(body: dict, user: dict = Depends(license_user)):
+def provider_models(body: dict, user: dict = Depends(chat_user)):
     """The provider's model list for a key being added (helps picking; the key isn't stored by this call)."""
     if not _ownkey.personal_keys_allowed(user):
         raise HTTPException(403, "Your organization has turned off personal API keys.")
@@ -166,7 +166,7 @@ def provider_models(body: dict, user: dict = Depends(license_user)):
 
 
 @router.patch("/v1/chat/keys/{kid}")
-def update_key(kid: str, body: dict, user: dict = Depends(license_user)):
+def update_key(kid: str, body: dict, user: dict = Depends(chat_user)):
     if not _index.valid_id(kid):
         raise HTTPException(404, "Key not found")
     with _db() as con:
@@ -176,7 +176,7 @@ def update_key(kid: str, body: dict, user: dict = Depends(license_user)):
 
 
 @router.delete("/v1/chat/keys/{kid}")
-def delete_key(kid: str, user: dict = Depends(license_user)):
+def delete_key(kid: str, user: dict = Depends(chat_user)):
     if not _index.valid_id(kid):
         raise HTTPException(404, "Key not found")
     with _db() as con:
@@ -186,7 +186,7 @@ def delete_key(kid: str, user: dict = Depends(license_user)):
 
 
 @router.post("/v1/chat/import")
-def import_chat(body: dict, user: dict = Depends(license_user)):
+def import_chat(body: dict, user: dict = Depends(chat_user)):
     """An earlier chat from the person's cloud machine, brought into Chat so it can be continued with its context.
     The web broker reads it from the machine's own copy (only the broker can) and sends {legacy_ref, title,
     messages: [{role: user|assistant, text}]}. Importing the same one again returns the chat it already became."""
@@ -221,7 +221,7 @@ def import_chat(body: dict, user: dict = Depends(license_user)):
 
 
 @router.post("/v1/chat/conversations/{cid}/stop")
-def stop(cid: str, user: dict = Depends(license_user)):
+def stop(cid: str, user: dict = Depends(chat_user)):
     with _db() as con:
         return {"ok": True, "stopping": _index.request_stop(con, user["sub"], cid)}
 
@@ -238,7 +238,7 @@ def _kind(name: str, mime: str) -> str:
 
 
 @router.post("/v1/chat/conversations/{cid}/files")
-def attach_file(cid: str, body: dict, user: dict = Depends(license_user)):
+def attach_file(cid: str, body: dict, user: dict = Depends(chat_user)):
     uid = user["sub"]
     if not _index.valid_id(cid):
         raise HTTPException(400, "Bad chat id")
@@ -273,7 +273,7 @@ def attach_file(cid: str, body: dict, user: dict = Depends(license_user)):
 
 
 @router.get("/v1/chat/conversations/{cid}/files/{fid}")
-def download_file(cid: str, fid: str, user: dict = Depends(license_user)):
+def download_file(cid: str, fid: str, user: dict = Depends(chat_user)):
     uid = user["sub"]
     _meta_or_404(uid, cid)
     f = (_store.load_conv(uid, cid).get("files") or {}).get(fid)
@@ -286,7 +286,7 @@ def download_file(cid: str, fid: str, user: dict = Depends(license_user)):
 
 
 @router.get("/v1/chat/conversations/{cid}/artifacts/{aid}")
-def get_artifact(cid: str, aid: str, version: int = 0, user: dict = Depends(license_user)):
+def get_artifact(cid: str, aid: str, version: int = 0, user: dict = Depends(chat_user)):
     uid = user["sub"]
     _meta_or_404(uid, cid)
     a = (_store.load_conv(uid, cid).get("artifacts") or {}).get(aid)
