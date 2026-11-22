@@ -124,6 +124,76 @@ def download_file(cid: str, path: str = "", user: dict = Depends(chat_user)):
                                                    "X-Content-Type-Options": "nosniff"})
 
 
+# ── what the web page needs to open Chat, with no machine ───────────────────────────────────────────────────────────
+_MASK = "__MASKED__"                      # the desktop's own mask for a key that exists (http_server._API_KEY_MASK)
+_MODES = ["plan", "manual", "accept_edits", "auto", "bypass"]
+
+
+def app_model_id(key: str) -> str:
+    """The id the app gives a Kryex model (kryex_account.py's synced entries)."""
+    return "kryex-" + str(key).split("/", 1)[-1].replace("/", "-")
+
+
+@router.get("/v1/chat/bootstrap")
+def bootstrap(user: dict = Depends(chat_user)):
+    """The answers a page's startup requests get from a desktop backend, built from the cloud for this person, so the
+    web's Chat opens without a machine: /account/state, /models/list, /app/edition, /secrets/status, /gateway/policy,
+    /code/thinking/get -- each in the desktop's own shape."""
+    from .. import gateway as _gw
+    from .. import editions as _ed
+    kryex = _gw.list_models(user) or {}
+    with _db() as con:
+        own = _ownkey.own_models(con, user)
+        try:
+            edition = _ed.for_user(con, user["sub"]) or "individual"
+        except Exception:
+            edition = "individual"
+    models, default_id = [], None
+    for m in kryex.get("data") or []:
+        key = str((m or {}).get("id") or "")
+        if not key:
+            continue
+        e = {"id": app_model_id(key), "label": f"Kryex · {m.get('display_name') or key}", "provider": "openai",
+             "model_id": key, "api_key": _MASK, "base_url": "", "enabled": True, "kryex_managed": True,
+             "shows_thinking": bool((m.get("thinking") or {}).get("visible")), "tier": "unknown", "small": False,
+             "vision_capable_observed": False, "vision_incapable_observed": False}
+        for k in ("context_window", "max_output_tokens", "inputs", "effort"):
+            if m.get(k):
+                e[k] = m[k]
+        if e.get("context_window"):
+            e["context_window_static"] = e["context_window"]
+            e["context_window_source"] = "kryex"
+        if m.get("default") and not default_id:
+            default_id = e["id"]
+        models.append(e)
+    for o in own:
+        models.append({"id": o["id"], "label": f"{o['name']} · your {o.get('provider_name') or o['provider']} key",
+                       "provider": o["provider"], "model_id": o["name"], "api_key": _MASK, "base_url": "",
+                       "enabled": True, "own_key": True, "shows_thinking": False, "tier": "unknown", "small": False})
+    default_id = default_id or (models[0]["id"] if models else None)
+    tier = str(user.get("tier") or "free")
+    day = int(time.time()) + 86400
+    return {
+        "/account/state": {"ok": True, "signed_in": True, "cloud_url": "", "web": True,
+                           "account": {"email": user.get("email") or "", "tier": tier, "license_exp": day,
+                                       "license_hours_left": 24, "suspended": False,
+                                       "gateway_models": [x["label"] for x in models if x.get("kryex_managed")]},
+                           "signin_progress": {}, "session": {"license_seconds_left": 86400, "offline_grace": False,
+                                                              "renewing": False, "last_renewed_at": int(time.time()),
+                                                              "last_problem": ""}},
+        "/models/list": {"models": models, "active_code_id": default_id, "active_ask_id": default_id,
+                         "effort_by_model": {}, "conv_effort": {}, "revoked_managed": {}, "restore_active": {},
+                         "supported_providers": [], "local_models_enabled": bool(_ownkey.personal_keys_allowed(user)),
+                         "kryex_models_refreshing": False},
+        "/models/version": {"version": int(time.time())},
+        "/app/edition": {"ok": True, "edition": edition, "known": True},
+        "/secrets/status": {"protected": True, "backend": "kryex-cloud", "problem": ""},
+        "/gateway/policy": {"min_permission_mode": "", "source": "", "allowed": list(_MODES), "exec_denied": False,
+                            "rules": {"read_only": False, "refused": False, "message": "", "reason": ""}},
+        "/code/thinking/get": {"show": True},
+    }
+
+
 # ── models and the person's own keys ────────────────────────────────────────────────────────────────────────────────
 @router.get("/v1/chat/models")
 def chat_models(user: dict = Depends(chat_user)):
