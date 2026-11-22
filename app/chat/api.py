@@ -185,6 +185,41 @@ def delete_key(kid: str, user: dict = Depends(license_user)):
         return {"ok": True}
 
 
+@router.post("/v1/chat/import")
+def import_chat(body: dict, user: dict = Depends(license_user)):
+    """An earlier chat from the person's cloud machine, brought into Chat so it can be continued with its context.
+    The web broker reads it from the machine's own copy (only the broker can) and sends {legacy_ref, title,
+    messages: [{role: user|assistant, text}]}. Importing the same one again returns the chat it already became."""
+    body = body or {}
+    ref = re.sub(r"[^A-Za-z0-9_-]", "", str(body.get("legacy_ref") or ""))[:64]
+    if not ref:
+        raise HTTPException(400, "legacy_ref is required")
+    msgs = []
+    for m in (body.get("messages") or [])[:600]:
+        role = (m or {}).get("role")
+        text = str((m or {}).get("text") or "")[:50_000]
+        if role in ("user", "assistant") and text.strip():
+            msgs.append((role, text))
+    if not msgs:
+        raise HTTPException(400, "Nothing to import")
+    uid = user["sub"]
+    with _db() as con:
+        hit = con.run("select id from kryex.chat_conversations where user_id = cast(:u as uuid) and legacy_ref = :r "
+                      "and deleted_at is null", u=uid, r=ref)
+        if hit:
+            return {**_index.get(con, uid, str(hit[0][0])), "imported": False}
+        meta = _index.create(con, uid, user.get("org_id"), title=str(body.get("title") or "Earlier chat")[:200],
+                             origin="web_machine", legacy_ref=ref)
+    conv = _store.load_conv(uid, meta["id"])
+    for role, text in msgs:
+        conv["messages"].append({"role": role, "content": text, "_id": "m" + uuid.uuid4().hex[:16], "_imported": True,
+                                 **({"_shown": text} if role == "user" else {})})
+    _store.save_conv(uid, meta["id"], conv)
+    with _db() as con:
+        _index.update(con, uid, meta["id"], message_count=sum(1 for r, _ in msgs if r == "user"))
+        return {**_index.get(con, uid, meta["id"]), "imported": True}
+
+
 @router.post("/v1/chat/conversations/{cid}/stop")
 def stop(cid: str, user: dict = Depends(license_user)):
     with _db() as con:
