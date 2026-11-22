@@ -1197,6 +1197,8 @@ from . import web_github as _web_github  # noqa: E402
 app.include_router(_web_github.router)        # /web/github/repos, /web/git/github/...: GitHub for web machines (no token on the machine)
 from . import web_desktop as _web_desktop  # noqa: E402
 app.include_router(_web_desktop.router)       # /v1/web/desktop-token, /web/sessions/summary, /v1/web/sessions: cloud sessions in the desktop app
+from .chat import api as _chat_api  # noqa: E402
+app.include_router(_chat_api.router)          # /v1/chat/*: Kryex Chat v2, chats without a machine (migration 091)
 from . import careers as _careers  # noqa: E402
 app.include_router(_careers.router)            # /v1/careers/applications: kryexlabs.com/careers stores applications (migration 084)
 app.include_router(_careers.platform_router)   # /platform/careers/*: Kryex Labs staff read them (Kryex Admin > Applicants)
