@@ -184,6 +184,7 @@ async def turn(request, user: dict, cid: str, text: str, model_key: str, attach_
         mid = "m" + uuid.uuid4().hex[:16]
         conv["messages"].append({"role": "user", "content": (text or "") + _attachment_note(files, ids), "_id": mid,
                                  "_ts": time.time(), "attachments": ids, "_shown": text or ""})
+        umsg = conv["messages"][-1]
         await run_in_threadpool(_store.save_conv, uid, cid, conv)
         yield _ev({"type": "start", "message_id": mid})
         last_sig, repeats, answer_text = None, 0, ""
@@ -202,11 +203,15 @@ async def turn(request, user: dict, cid: str, text: str, model_key: str, attach_
                 else:
                     resp = await run_in_threadpool(_gw._chat_completions, request, body, user)
             except HTTPException as e:
-                yield _ev(_error_from(e))
+                err = _error_from(e)
+                umsg["_failed"] = {"code": err.get("code"), "message": err.get("message")}   # shown again on reopen
+                yield _ev(err)
                 break
             if isinstance(resp, JSONResponse) or getattr(resp, "status_code", 200) != 200 or not hasattr(resp, "body_iterator"):
-                yield _ev(_error_from_json(resp) if isinstance(resp, JSONResponse) else
-                          {"type": "error", "code": "upstream", "message": "The model didn't answer."})
+                err = (_error_from_json(resp) if isinstance(resp, JSONResponse) else
+                       {"type": "error", "code": "upstream", "message": "The model didn't answer."})
+                umsg["_failed"] = {"code": err.get("code"), "message": err.get("message")}
+                yield _ev(err)
                 break
             fb = (getattr(resp, "headers", {}) or {}).get("x-kryex-fallback")
             if fb and step == 1:
@@ -321,6 +326,8 @@ async def turn(request, user: dict, cid: str, text: str, model_key: str, attach_
                 conv["messages"].append({"role": "tool", "tool_call_id": t["id"], "content": str(result)})
             await run_in_threadpool(_store.save_conv, uid, cid, conv)
             await run_in_threadpool(_with_db, lambda con: _index.renew_lease(con, uid, cid))
+        if stopped:
+            umsg["_stopped"] = True
         await run_in_threadpool(_store.save_conv, uid, cid, conv)
         n_msgs = sum(1 for m in conv["messages"] if m.get("role") == "user")
         title = ""
@@ -356,39 +363,86 @@ async def turn(request, user: dict, cid: str, text: str, model_key: str, attach_
             pass
 
 
+def _sources_from(name: str, res: str) -> list:
+    """The links a research step read or found (shown under the answer, like while it streamed)."""
+    if name != "web_research" or not res or not res.startswith("{"):
+        return []
+    try:
+        d = json.loads(res)
+    except Exception:
+        return []
+    items = [d] if d.get("url") else (d.get("results") or [])
+    return [{"url": x.get("url"), "title": x.get("title") or ""} for x in items
+            if isinstance(x, dict) and str(x.get("url") or "").startswith(("http://", "https://"))]
+
+
 def display_messages(conv: dict) -> list:
-    """What the chat shows (no system text, attachment notes or raw tool plumbing)."""
+    """What the chat shows (no system text, attachment notes or raw tool plumbing). One answer per turn: the steps of
+    every model call in the turn, its text, the links it used and the artifacts it made, like it looked while live."""
     out, tools_by_call = [], {}
     arts = conv.get("artifacts") or {}
     for m in conv.get("messages") or []:
         if m.get("role") == "tool":
             tools_by_call[m.get("tool_call_id")] = m.get("content") or ""
+    cur, turn_user = None, None
+
+    def finish():
+        # how the turn ended (an error, Stop), on the turn's answer -- an empty one when nothing was said
+        nonlocal cur
+        if not turn_user or not (turn_user.get("_failed") or turn_user.get("_stopped")):
+            return
+        if cur is None:
+            cur = {"role": "assistant", "id": None, "text": "", "steps": [], "sources": [], "model": None, "ts": None}
+            out.append(cur)
+        f = turn_user.get("_failed")
+        if f:
+            cur.setdefault("notices", []).append({"kind": "error", "code": f.get("code") or "", "text": f.get("message") or ""})
+        if turn_user.get("_stopped"):
+            cur["stopped"] = True
+
     for m in conv.get("messages") or []:
         r = m.get("role")
         if r == "user":
+            finish()
+            cur, turn_user = None, m
             out.append({"role": "user", "id": m.get("_id"), "text": m.get("_shown", m.get("content") or ""),
                         "attachments": [(conv.get("files") or {}).get(f) for f in m.get("attachments") or []
                                         if (conv.get("files") or {}).get(f)], "ts": m.get("_ts")})
         elif r == "assistant":
-            steps = []
+            if cur is None:
+                cur = {"role": "assistant", "id": m.get("_id"), "text": "", "steps": [], "sources": [],
+                       "model": m.get("_model"), "ts": m.get("_ts")}
+                out.append(cur)
             for t in m.get("tool_calls") or []:
                 name = (t.get("function") or {}).get("name") or ""
                 try:
                     args = json.loads((t.get("function") or {}).get("arguments") or "{}")
                 except Exception:
                     args = {}
+                if not isinstance(args, dict):
+                    args = {}
                 res = tools_by_call.get(t.get("id"), "")
-                step = {"name": name, "summary": _tools.summary(name, args if isinstance(args, dict) else {}),
+                step = {"name": name, "summary": _tools.summary(name, args),
                         "error": res.startswith("[") and "couldn't" in res[:80]}
                 if name in ("create_artifact", "edit_artifact"):
-                    aid = (args or {}).get("id") if name == "edit_artifact" else None
+                    aid = args.get("id") if name == "edit_artifact" else None
                     if not aid:
                         import re as _re
                         hit = _re.search(r"artifact (a[0-9a-f]{16})", res or "")
                         aid = hit.group(1) if hit else None
                     if aid and aid in arts:
                         step["artifact"] = arts[aid]
-                steps.append(step)
-            out.append({"role": "assistant", "id": m.get("_id"), "text": m.get("content") or "", "steps": steps,
-                        "model": m.get("_model"), "ts": m.get("_ts")})
+                cur["steps"].append(step)
+                seen = {x["url"] for x in cur["sources"]}
+                cur["sources"] += [x for x in _sources_from(name, res) if x["url"] not in seen]
+            text = m.get("content") or ""
+            if m.get("_note") == "empty":
+                cur.setdefault("notices", []).append({"kind": "warn", "code": "empty", "text": text})
+                text = ""
+            if text:
+                cur["text"] = (cur["text"] + "\n\n" + text) if cur["text"] else text
+            cur["id"] = m.get("_id") or cur["id"]
+            cur["model"] = m.get("_model") or cur["model"]
+            cur["ts"] = m.get("_ts") or cur["ts"]
+    finish()
     return out
