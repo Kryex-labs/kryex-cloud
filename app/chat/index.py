@@ -5,6 +5,7 @@ Every query is scoped to the caller's own user id: a chat id alone never reaches
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from datetime import date
 
@@ -32,11 +33,16 @@ def _json(v):
         return None
 
 
+_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
 def valid_id(cid: str) -> bool:
-    try:
-        return str(uuid.UUID(str(cid))) == str(cid).lower()
-    except (ValueError, TypeError, AttributeError):
-        return False
+    """A chat id: the app's own ("c" + 32 hex, made when the chat is created) or any id of letters, digits, - and _."""
+    return isinstance(cid, str) and bool(_ID_RE.match(cid))
+
+
+def new_chat_id() -> str:
+    return "c" + uuid.uuid4().hex
 
 
 def count_convs(con, uid: str) -> int:
@@ -70,7 +76,7 @@ def list_convs(con, uid: str, limit: int = 50, before: str = "", archived: bool 
 def get(con, uid: str, cid: str) -> dict | None:
     if not valid_id(cid):
         return None
-    rows = con.run(f"select {_COLS} from kryex.chat_conversations where id = cast(:c as uuid) "
+    rows = con.run(f"select {_COLS} from kryex.chat_conversations where id = :c "
                    f"and user_id = cast(:u as uuid) and deleted_at is null", c=cid, u=uid)
     return _row(rows[0]) if rows else None
 
@@ -79,9 +85,9 @@ def create(con, uid: str, org_id: str | None, title: str = "", model: str = "", 
            legacy_ref: str = "", cid: str | None = None, title_source: str = "", forked_from: dict | None = None) -> dict:
     """A new chat for this person. An id that already belongs to someone else is never taken over: the insert does
     nothing and get() (scoped to this person) finds nothing."""
-    cid = cid if (cid and valid_id(cid)) else str(uuid.uuid4())
+    cid = cid if (cid and valid_id(cid)) else new_chat_id()
     con.run("insert into kryex.chat_conversations (id, user_id, org_id, title, model_key, origin, legacy_ref, "
-            "title_source, forked_from) values (cast(:c as uuid), cast(:u as uuid), cast(nullif(:o, '') as uuid), :t, "
+            "title_source, forked_from) values (:c, cast(:u as uuid), cast(nullif(:o, '') as uuid), :t, "
             ":m, :g, :l, :ts, cast(nullif(:ff, '') as jsonb)) on conflict (id) do nothing",
             c=cid, u=uid, o=org_id or "", t=(title or "")[:200], m=(model or "")[:200], g=origin, l=legacy_ref or "",
             ts=title_source or "", ff=json.dumps(forked_from) if forked_from else "")
@@ -107,7 +113,7 @@ def update(con, uid: str, cid: str, **fields) -> bool:
         sets.append("updated_at = now()")
     if not sets or not valid_id(cid):
         return False
-    rows = con.run(f"update kryex.chat_conversations set {', '.join(sets)} where id = cast(:c as uuid) "
+    rows = con.run(f"update kryex.chat_conversations set {', '.join(sets)} where id = :c "
                    f"and user_id = cast(:u as uuid) and deleted_at is null returning id", **params)
     return bool(rows)
 
@@ -115,7 +121,7 @@ def update(con, uid: str, cid: str, **fields) -> bool:
 def soft_delete(con, uid: str, cid: str) -> bool:
     if not valid_id(cid):
         return False
-    rows = con.run("update kryex.chat_conversations set deleted_at = now() where id = cast(:c as uuid) "
+    rows = con.run("update kryex.chat_conversations set deleted_at = now() where id = :c "
                    "and user_id = cast(:u as uuid) and deleted_at is null returning id", c=cid, u=uid)
     return bool(rows)
 
@@ -123,7 +129,7 @@ def soft_delete(con, uid: str, cid: str) -> bool:
 # ── one turn at a time per chat, across every instance of the service ──────────────────────────────────────────────
 def take_lease(con, uid: str, cid: str) -> bool:
     rows = con.run("update kryex.chat_conversations set running_until = now() + make_interval(secs => :s), "
-                   "stop_requested_at = null where id = cast(:c as uuid) and user_id = cast(:u as uuid) "
+                   "stop_requested_at = null where id = :c and user_id = cast(:u as uuid) "
                    "and deleted_at is null and (running_until is null or running_until < now()) returning id",
                    c=cid, u=uid, s=LEASE_S)
     return bool(rows)
@@ -131,22 +137,24 @@ def take_lease(con, uid: str, cid: str) -> bool:
 
 def renew_lease(con, uid: str, cid: str) -> None:
     con.run("update kryex.chat_conversations set running_until = now() + make_interval(secs => :s) "
-            "where id = cast(:c as uuid) and user_id = cast(:u as uuid)", c=cid, u=uid, s=LEASE_S)
+            "where id = :c and user_id = cast(:u as uuid)", c=cid, u=uid, s=LEASE_S)
 
 
 def release_lease(con, uid: str, cid: str) -> None:
-    con.run("update kryex.chat_conversations set running_until = null where id = cast(:c as uuid) "
+    """The turn is over. A "Send now" message it never read is dropped here: the app gets the list of the ones it read
+    (done.steer_applied) and sends the rest as the next message, so none is read twice."""
+    con.run("update kryex.chat_conversations set running_until = null, steer = '[]'::jsonb where id = :c "
             "and user_id = cast(:u as uuid)", c=cid, u=uid)
 
 
 def request_stop(con, uid: str, cid: str) -> bool:
-    rows = con.run("update kryex.chat_conversations set stop_requested_at = now() where id = cast(:c as uuid) "
+    rows = con.run("update kryex.chat_conversations set stop_requested_at = now() where id = :c "
                    "and user_id = cast(:u as uuid) and running_until > now() returning id", c=cid, u=uid)
     return bool(rows)
 
 
 def stop_requested(con, uid: str, cid: str) -> bool:
-    rows = con.run("select stop_requested_at is not null from kryex.chat_conversations where id = cast(:c as uuid) "
+    rows = con.run("select stop_requested_at is not null from kryex.chat_conversations where id = :c "
                    "and user_id = cast(:u as uuid)", c=cid, u=uid)
     return bool(rows and rows[0][0])
 
@@ -158,7 +166,7 @@ STEER_MAX = 20
 def add_steer(con, uid: str, cid: str, sid: str, text: str) -> bool:
     """Only while a turn runs (False otherwise: the app queues it instead)."""
     item = json.dumps([{"id": sid, "text": text}])
-    rows = con.run("update kryex.chat_conversations set steer = steer || cast(:i as jsonb) where id = cast(:c as uuid) "
+    rows = con.run("update kryex.chat_conversations set steer = steer || cast(:i as jsonb) where id = :c "
                    "and user_id = cast(:u as uuid) and running_until > now() and jsonb_array_length(steer) < :n "
                    "returning id", i=item, c=cid, u=uid, n=STEER_MAX)
     return bool(rows)
@@ -166,7 +174,7 @@ def add_steer(con, uid: str, cid: str, sid: str, text: str) -> bool:
 
 def take_steers(con, uid: str, cid: str) -> list:
     rows = con.run("update kryex.chat_conversations c set steer = '[]'::jsonb from (select id, steer as old from "
-                   "kryex.chat_conversations where id = cast(:c as uuid) and user_id = cast(:u as uuid) for update) o "
+                   "kryex.chat_conversations where id = :c and user_id = cast(:u as uuid) for update) o "
                    "where c.id = o.id and jsonb_array_length(o.old) > 0 returning o.old", c=cid, u=uid)
     if not rows:
         return []
@@ -175,7 +183,7 @@ def take_steers(con, uid: str, cid: str) -> list:
 
 
 def steer_pending(con, uid: str, cid: str) -> bool:
-    rows = con.run("select jsonb_array_length(steer) > 0 from kryex.chat_conversations where id = cast(:c as uuid) "
+    rows = con.run("select jsonb_array_length(steer) > 0 from kryex.chat_conversations where id = :c "
                    "and user_id = cast(:u as uuid)", c=cid, u=uid)
     return bool(rows and rows[0][0])
 
@@ -183,7 +191,7 @@ def steer_pending(con, uid: str, cid: str) -> bool:
 def cancel_steer(con, uid: str, cid: str, sid: str) -> bool:
     """Take back a "Send now" message the turn hasn't read yet."""
     rows = con.run("update kryex.chat_conversations set steer = coalesce((select jsonb_agg(x) from "
-                   "jsonb_array_elements(steer) x where x->>'id' <> :s), '[]'::jsonb) where id = cast(:c as uuid) "
+                   "jsonb_array_elements(steer) x where x->>'id' <> :s), '[]'::jsonb) where id = :c "
                    "and user_id = cast(:u as uuid) and steer @> cast(:m as jsonb) returning id",
                    s=sid, m=json.dumps([{"id": sid}]), c=cid, u=uid)
     return bool(rows)

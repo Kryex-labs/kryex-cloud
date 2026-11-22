@@ -2,7 +2,7 @@
 -- content, artifacts and attached files live in Cloud Storage (app/chat/store.py); only this small index is kept in
 -- the database (titles, dates, flags), so the database stays small.
 create table if not exists kryex.chat_conversations (
-    id                uuid        primary key,
+    id                text        primary key check (id ~ '^[A-Za-z0-9_-]{1,64}$'),   -- the app's own id (c + 32 hex)
     user_id           uuid        not null,
     org_id            uuid,
     title             text        not null default '',

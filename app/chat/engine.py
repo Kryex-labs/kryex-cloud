@@ -463,6 +463,10 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
                         for t in tcs]})
                 break
             if not tcs:
+                # A "Send now" message arrived while the answer was being written: the turn carries on and reads it
+                # (like Kryex Code), instead of ending and leaving it unread.
+                if await run_in_threadpool(_with_db, lambda con: _index.steer_pending(con, uid, cid)):
+                    continue
                 break
             sig = json.dumps([(t["name"], t["input"]) for t in tcs], sort_keys=True, ensure_ascii=False)
             repeats = repeats + 1 if sig == last_sig else 0

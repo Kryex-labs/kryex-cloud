@@ -159,9 +159,16 @@ def provider_models(body: dict, user: dict = Depends(chat_user)):
                                                    str((body or {}).get("key") or ""))}
 
 
+def _uuid_ok(v: str) -> bool:
+    try:
+        return str(uuid.UUID(str(v))) == str(v).lower()
+    except (ValueError, TypeError, AttributeError):
+        return False
+
+
 @router.patch("/v1/chat/keys/{kid}")
 def update_key(kid: str, body: dict, user: dict = Depends(chat_user)):
-    if not _index.valid_id(kid):
+    if not _uuid_ok(kid):
         raise HTTPException(404, "Key not found")
     with _db() as con:
         if not _ownkey.update_models(con, user["sub"], kid, (body or {}).get("models")):
@@ -171,7 +178,7 @@ def update_key(kid: str, body: dict, user: dict = Depends(chat_user)):
 
 @router.delete("/v1/chat/keys/{kid}")
 def delete_key(kid: str, user: dict = Depends(chat_user)):
-    if not _index.valid_id(kid):
+    if not _uuid_ok(kid):
         raise HTTPException(404, "Key not found")
     with _db() as con:
         if not _ownkey.delete_key(con, user["sub"], kid):
