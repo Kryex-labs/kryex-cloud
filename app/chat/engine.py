@@ -31,6 +31,7 @@ from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
 from . import index as _index
+from . import ownkey as _ownkey
 from . import store as _store
 from . import tools as _tools
 
@@ -131,13 +132,22 @@ def _error_from_json(resp: JSONResponse) -> dict:
             "message": str(body.get("message") or body.get("detail") or body)[:800]}
 
 
-async def _title(request, user, model_key: str, first_text: str, answer: str) -> str:
+def _words_title(text: str) -> str:
+    w = " ".join(str(text or "").split()[:6])
+    return (w[:60] + "...") if len(w) > 60 else w
+
+
+async def _title(request, user, model_key: str, first_text: str, answer: str, own_spec: dict | None = None) -> str:
     from .. import gateway as _gw
     body = {"model": model_key, "kryex_call": "side", "stream": False, "max_tokens": 24,
             "messages": [{"role": "system", "content": "Name this chat in 2 to 6 words. Reply with the name only, no quotes."},
                          {"role": "user", "content": f"Person: {first_text[:1500]}\n\nAssistant: {answer[:800]}"}]}
     try:
-        resp = await run_in_threadpool(_gw._chat_completions, request, body, user)
+        if own_spec:
+            b = {k: v for k, v in body.items() if k != "kryex_call"}
+            resp = await run_in_threadpool(_ownkey.complete, request, b, user, own_spec)
+        else:
+            resp = await run_in_threadpool(_gw._chat_completions, request, body, user)
         if not isinstance(resp, JSONResponse) or resp.status_code != 200:
             return ""
         j = json.loads(bytes(resp.body).decode("utf-8"))
@@ -147,10 +157,19 @@ async def _title(request, user, model_key: str, first_text: str, answer: str) ->
         return ""
 
 
-async def turn(request, user: dict, cid: str, text: str, model_key: str, attach_ids: list, ui_language: str = ""):
-    """The events of one turn (an async generator of SSE bytes)."""
+async def turn(request, user: dict, cid: str, text: str, model_key: str, attach_ids: list, ui_language: str = "",
+               own_key: dict | None = None):
+    """The events of one turn (an async generator of SSE bytes). own_key: a key kept on the person's computer, for this
+    turn only (never stored, never logged)."""
     from .. import gateway as _gw
     uid = user["sub"]
+    own_spec = None
+    if _ownkey.is_own(model_key):
+        try:
+            own_spec = await run_in_threadpool(_with_db, lambda con: _ownkey.resolve(con, user, model_key, own_key))
+        except HTTPException as e:
+            yield _ev(_error_from(e))
+            return
     if not await run_in_threadpool(_with_db, lambda con: _index.take_lease(con, uid, cid)):
         yield _ev({"type": "error", "code": "busy", "message": "This chat is still answering. Wait for it, or press Stop."})
         return
@@ -178,7 +197,10 @@ async def turn(request, user: dict, cid: str, text: str, model_key: str, attach_
                     "messages": [{"role": "system", "content": _system(ui_language)}] + _wire(uid, conv),
                     "tools": _tools.TOOL_DEFS, "kryex_surface": "chat", "kryex_session": cid}
             try:
-                resp = await run_in_threadpool(_gw._chat_completions, request, body, user)
+                if own_spec:
+                    resp = await run_in_threadpool(_ownkey.complete, request, body, user, own_spec)
+                else:
+                    resp = await run_in_threadpool(_gw._chat_completions, request, body, user)
             except HTTPException as e:
                 yield _ev(_error_from(e))
                 break
@@ -303,7 +325,7 @@ async def turn(request, user: dict, cid: str, text: str, model_key: str, attach_
         n_msgs = sum(1 for m in conv["messages"] if m.get("role") == "user")
         title = ""
         if first_turn and answer_text.strip():
-            title = await _title(request, user, model_key, text or "", answer_text)
+            title = await _title(request, user, model_key, text or "", answer_text, own_spec) or _words_title(text)
         await run_in_threadpool(_with_db, lambda con: _index.update(
             con, uid, cid, message_count=n_msgs, model_key=model_key, touch=True, **({"title": title} if title else {})))
         if title:

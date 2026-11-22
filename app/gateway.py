@@ -1256,6 +1256,10 @@ def _upstream_failed(user_id, model_key, t0, breakdown, status, text):
 
 def _record(user_id, model_key, tin, tout, t0, status="ok", bd=None, cached=None, cache_write=None,
             cost=None, cost_source=None, cache_write_1h=None):
+    # A call with the person's OWN key (Kryex Chat, app/chat/ownkey.py): their provider bills them; nothing is charged
+    # to Kryex limits or counted as Kryex usage.
+    if str(model_key or "").startswith("own:"):
+        return
     try:
         with db() as con:
             ms = int((time.time()-t0)*1000)

@@ -27,6 +27,7 @@ from starlette.concurrency import run_in_threadpool
 from ..gateway import license_user
 from . import engine as _engine
 from . import index as _index
+from . import ownkey as _ownkey
 from . import store as _store
 
 router = APIRouter()
@@ -123,9 +124,65 @@ async def send_message(cid: str, request: Request, user: dict = Depends(license_
         with _db() as con:
             return _index.get(con, uid, cid) or _index.create(con, uid, user.get("org_id"), model=model, cid=cid)
     await run_in_threadpool(ensure)
-    gen = _engine.turn(request, user, cid, text, model, attachments, str(body.get("ui_language") or ""))
+    own = body.get("own_key") if isinstance(body.get("own_key"), dict) else None    # kept on the person's computer: this turn only
+    gen = _engine.turn(request, user, cid, text, model, attachments, str(body.get("ui_language") or ""), own)
     return StreamingResponse(gen, media_type="text/event-stream",
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+# ── models and the person's own keys ────────────────────────────────────────────────────────────────────────────────
+@router.get("/v1/chat/models")
+def chat_models(user: dict = Depends(license_user)):
+    """Everything the person can chat with: Kryex models (as GET /v1/models) and their saved own-key models."""
+    from .. import gateway as _gw
+    kryex = _gw.list_models(user)
+    with _db() as con:
+        own = _ownkey.own_models(con, user)
+    return {"kryex": kryex, "own": own, "personal_keys": _ownkey.personal_keys_allowed(user),
+            "providers": [{"id": k, "name": v[0]} for k, v in _ownkey.PROVIDERS.items()]}
+
+
+@router.get("/v1/chat/keys")
+def list_keys(user: dict = Depends(license_user)):
+    with _db() as con:
+        return {"keys": _ownkey.list_keys(con, user["sub"]), "personal_keys": _ownkey.personal_keys_allowed(user)}
+
+
+@router.post("/v1/chat/keys")
+def save_key(body: dict, user: dict = Depends(license_user)):
+    """Save a key to the account {provider, key, models, label?}. The key is never returned again (only its last 4)."""
+    with _db() as con:
+        return _ownkey.save_key(con, user, (body or {}).get("provider"), (body or {}).get("key"),
+                                (body or {}).get("models"), (body or {}).get("label") or "")
+
+
+@router.post("/v1/chat/keys/models")
+def provider_models(body: dict, user: dict = Depends(license_user)):
+    """The provider's model list for a key being added (helps picking; the key isn't stored by this call)."""
+    if not _ownkey.personal_keys_allowed(user):
+        raise HTTPException(403, "Your organization has turned off personal API keys.")
+    return {"models": _ownkey.list_provider_models(str((body or {}).get("provider") or "").lower(),
+                                                   str((body or {}).get("key") or ""))}
+
+
+@router.patch("/v1/chat/keys/{kid}")
+def update_key(kid: str, body: dict, user: dict = Depends(license_user)):
+    if not _index.valid_id(kid):
+        raise HTTPException(404, "Key not found")
+    with _db() as con:
+        if not _ownkey.update_models(con, user["sub"], kid, (body or {}).get("models")):
+            raise HTTPException(404, "Key not found")
+        return {"ok": True}
+
+
+@router.delete("/v1/chat/keys/{kid}")
+def delete_key(kid: str, user: dict = Depends(license_user)):
+    if not _index.valid_id(kid):
+        raise HTTPException(404, "Key not found")
+    with _db() as con:
+        if not _ownkey.delete_key(con, user["sub"], kid):
+            raise HTTPException(404, "Key not found")
+        return {"ok": True}
 
 
 @router.post("/v1/chat/conversations/{cid}/stop")
