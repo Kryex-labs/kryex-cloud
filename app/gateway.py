@@ -216,7 +216,7 @@ def _model_limits(keys) -> dict:
     return out
 
 
-def _usage_chunk(rid, created, model_key, tin, tout, cached=None) -> bytes:
+def _usage_chunk(rid, created, model_key, tin, tout, cached=None, cache_write=None, cache_write_1h=None) -> bytes:
     """The final OpenAI-style streaming chunk that carries token usage
     (`choices: []` + `usage`). Clients only get it when they ask for it with
     stream_options.include_usage -- the desktop app does, and without it every
@@ -226,7 +226,13 @@ def _usage_chunk(rid, created, model_key, tin, tout, cached=None) -> bytes:
         {"id": rid, "object": "chat.completion.chunk", "created": created,
          "model": model_key, "choices": [],
          "usage": dict({"prompt_tokens": tin, "completion_tokens": tout, "total_tokens": tin + tout},
-                       **({"prompt_tokens_details": {"cached_tokens": cached}} if cached is not None else {}))}
+                       **({"prompt_tokens_details": dict(
+                           {"cached_tokens": cached},
+                           # An own-key call (Kryex Chat, app/chat/prices.py) also gets what was WRITTEN to the cache
+                           # (OpenRouter's field name) and the 1-hour part of it, so its cost can be worked out.
+                           **({"cache_write_tokens": int(cache_write or 0)} if cache_write is not None else {}),
+                           **({"cache_write_1h_tokens": int(cache_write_1h or 0)} if cache_write_1h is not None else {}))}
+                          if cached is not None or cache_write is not None else {}))}
     ) + "\n\n").encode()
 
 
@@ -1242,6 +1248,12 @@ def _openrouter_cache_write(u):
 _PRIVATE_USAGE_KEYS = ("cost", "cost_details", "is_byok")
 
 
+def _is_own_key(model_key) -> bool:
+    """A call with the person's OWN key (Kryex Chat, app/chat/ownkey.py): what the provider charged is THEIR bill, so
+    it stays in the usage the client sees (the app shows each reply's cost)."""
+    return str(model_key or "").startswith("own:")
+
+
 def _client_usage(u: dict) -> dict:
     """The usage object minus what Kryex was charged: that is Kryex's bill, not the person's."""
     return {k: v for k, v in (u or {}).items() if k not in _PRIVATE_USAGE_KEYS}
@@ -1630,7 +1642,7 @@ def _proxy_openai(body, base_url, upstream_model, api_key, user_id, model_key, t
                 int(u.get("prompt_tokens") or _est(body.get("messages"))),
                 int(u.get("completion_tokens") or 0), t0, bd=breakdown, cached=_cached_tokens(u),
                 cache_write=_openrouter_cache_write(u), cost=cost, cost_source=cost_src)
-        if isinstance(data.get("usage"), dict):
+        if isinstance(data.get("usage"), dict) and not _is_own_key(model_key):
             data["usage"] = _client_usage(data["usage"])
         data["model"] = model_key         # clients see the Kryex id, not upstream
         if quota_info:
@@ -1678,7 +1690,8 @@ def _proxy_openai(body, base_url, upstream_model, api_key, user_id, model_key, t
                             cost, cost_src = _cu, _cs
                         if hide:
                             continue
-                        if isinstance(ev.get("usage"), dict) and any(k in ev["usage"] for k in _PRIVATE_USAGE_KEYS):
+                        if isinstance(ev.get("usage"), dict) and any(k in ev["usage"] for k in _PRIVATE_USAGE_KEYS) \
+                                and not _is_own_key(model_key):
                             ev["usage"] = _client_usage(ev["usage"])
                             line = b"data: " + json.dumps(ev).encode()
                     except Exception:
@@ -2247,7 +2260,8 @@ def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
                         stop_reason = sr
             yield chunk({}, finish=_FINISH_MAP.get(stop_reason, "stop"))
             if (body.get("stream_options") or {}).get("include_usage"):
-                yield _usage_chunk(rid, created, model_key, tin, tout, cached)
+                yield _usage_chunk(rid, created, model_key, tin, tout, cached,
+                                   **({"cache_write": wrote, "cache_write_1h": wrote_1h} if _is_own_key(model_key) else {}))
             if quota_info:
                 yield ("data: " + json.dumps({"kryex_quota": quota_info}) + "\n\n").encode()
             if effort:

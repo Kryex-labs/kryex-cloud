@@ -35,6 +35,7 @@ from . import artifacts as _arts
 from . import connect as _connect
 from . import index as _index
 from . import ownkey as _ownkey
+from . import prices as _prices
 from . import store as _store
 from . import tools as _tools
 
@@ -471,6 +472,7 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
     out_tokens = 0
     in_tokens = 0
     cache_read = cache_write = 0                              # prompt tokens served from / written to the cache
+    money = {"billed": None, "calc": None, "llm": 0, "costed": 0, "calc_calls": 0}   # own key: what this reply cost
     live = {"conv": None, "partial": "", "saved": False}     # what a closed tab leaves behind is saved in `finally`
     rec = {"uid": uid, "cid": cid, "model": model_key, "app_model": app_model, "steps": 0, "tools": {}, "approvals": 0,
            "outcome": "ok", "error": "", "resume": bool(p.get("resume")), "files": len(p.get("attached_files") or []),
@@ -599,6 +601,7 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
             if (getattr(resp, "headers", {}) or {}).get("x-kryex-fallback"):
                 yield _ev({"type": "notice", "message": FALLBACK_NOTE})
             content, calls, buf, last_check = "", {}, "", time.time()
+            step_usage = None                                  # this model call's usage (the last one it sent)
             think, think_t0, thinking = None, 0.0, []
             art_started: set = set()
             async for chunk in resp.body_iterator:
@@ -621,6 +624,7 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
                         continue
                     u = j.get("usage") or {}
                     if u:
+                        step_usage = u
                         out_tokens += int(u.get("completion_tokens") or 0)
                         ptd = u.get("prompt_tokens_details") if isinstance(u.get("prompt_tokens_details"), dict) else {}
                         cache_read += int(ptd.get("cached_tokens") or 0)
@@ -671,6 +675,8 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
                     if await run_in_threadpool(_with_db, lambda con: _index.stop_requested(con, uid, cid)):
                         stopped = True
                         break
+            if own_spec:
+                _count_cost(money, own_spec, step_usage)
             if think is not None:
                 ms = int((time.time() - think_t0) * 1000)
                 thinking.append({"text": think, "ms": ms})
@@ -798,6 +804,7 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
         conv.setdefault("turn_meta", []).append({"msg_id": last_answer or umsg["_id"], "ts": time.time(),
                                                  "duration_ms": int((time.time() - started) * 1000), "model_id": app_model,
                                                  "output_tokens": out_tokens, "input_tokens": in_tokens,
+                                                 **_cost_fields(money, own_spec),
                                                  **({"aborted": True} if stopped else {})})
         await run_in_threadpool(_store.save_conv, uid, cid, conv)
         live["saved"] = True
@@ -809,7 +816,8 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
             con, uid, cid, message_count=n_msgs, model_key=model_key, touch=True,
             **({"title": provisional, "title_source": "provisional"} if provisional else {})))
         yield _ev({"type": "done", "aborted": stopped, "conv_id": cid, "model_id": app_model, "msg_id": last_answer,
-                   "output_tokens": out_tokens, "steer_applied": steer_applied, "retries": []})
+                   "output_tokens": out_tokens, "steer_applied": steer_applied, "retries": [],
+                   **_cost_fields(money, own_spec)})
         if stopped and rec["outcome"] == "ok":
             rec["outcome"] = "stopped"
     except Exception as e:
@@ -827,6 +835,7 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
     finally:
         rec.update(ms=int((time.time() - started) * 1000), in_tokens=in_tokens, out_tokens=out_tokens,
                    cache_read_tokens=cache_read, cache_write_tokens=cache_write,
+                   **{k: v for k, v in _cost_fields(money, own_spec).items() if k in ("cost_usd", "calc_cost_usd", "uncosted_calls")},
                    closed_early=not live["saved"] and rec["outcome"] != "crash")
         trace("WARNING" if rec["outcome"] not in ("ok", "stopped") else "INFO", "chat turn", **rec)
         # Synchronous on purpose: this also runs when the person closed the tab (the request was cancelled), where
@@ -859,6 +868,38 @@ def _close_open_calls(conv: dict, text: str) -> None:
 
 
 # ── side calls: a title, a suggested next message ───────────────────────────────────────────────────────────────────
+# ── what a reply with the person's own key cost (app/chat/prices.py) ───────────────────────────────────────────────
+def _count_cost(money: dict, own_spec: dict, usage) -> None:
+    """One model call: OpenRouter's billed cost when it sent one, else the list-price calculation, else unpriced."""
+    money["llm"] += 1
+    b = _prices.billed(usage) if usage else None
+    if b is not None:
+        money["billed"] = (money["billed"] or 0.0) + b
+        money["costed"] += 1
+        return
+    c = _prices.calculated(own_spec.get("provider"), own_spec.get("model"), usage,
+                           base_url=own_spec.get("base_url") or "") if usage else None
+    if c is not None:
+        money["calc"] = (money["calc"] or 0.0) + c
+        money["calc_calls"] += 1
+
+
+def _cost_fields(money: dict, own_spec) -> dict:
+    """The cost line's fields in the desktop's own names (stream.js applyTurnCost): cost_usd = billed by OpenRouter,
+    calc_cost_usd = worked out from the list price ("≈"), the calls counted, and how many had no price. Only for a
+    reply with the person's own key; Kryex's models show none (what Kryex pays isn't the person's bill)."""
+    if not own_spec or not money.get("llm"):
+        return {}
+    out = {"llm_calls": money["llm"], "costed_calls": money["costed"], "calc_calls": money["calc_calls"],
+           "uncosted_calls": max(0, money["llm"] - money["costed"] - money["calc_calls"])}
+    if money["billed"] is not None:
+        out["cost_usd"] = round(money["billed"], 10)
+    if money["calc"] is not None:
+        out["calc_cost_usd"] = round(money["calc"], 10)
+        out["calc_source"] = "list_price"
+    return out
+
+
 def words_title(text: str) -> str:
     w = " ".join(str(text or "").split()[:8])
     return (w[:60] + "…") if len(w) > 60 else w
