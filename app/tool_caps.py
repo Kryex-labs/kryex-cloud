@@ -31,10 +31,12 @@ KNOWN_TOOLS = frozenset({
     # governed connections (kryex_mcp)
     "list_governed_connections", "query_database", "call_mcp_tool", "request_database_access",
     "request_browser_access", "request_web_research_access", "request_mcp_access",
+    # Kryex Chat in the cloud (app/chat/tools.py)
+    "create_document",
 })
 
 _EXEC = {"run_command"}
-_WRITE = {"edit_file", "write_file", "batch_replace", "save_skill", "update_project_instructions"}
+_WRITE = {"edit_file", "write_file", "batch_replace", "save_skill", "update_project_instructions", "create_document"}
 _WRITES_FILES = {"edit_file", "write_file", "batch_replace"}
 _NETWORK = {"web_research", "query_database", "request_database_access", "request_browser_access",
             "request_web_research_access", "request_mcp_access", "list_governed_connections"}

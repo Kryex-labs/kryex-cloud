@@ -127,9 +127,9 @@ def download_file(cid: str, path: str = "", user: dict = Depends(chat_user)):
     if f:
         raw, name, mime = _store.get_obj(uid, cid, f"f/{f['id']}"), f["name"], f.get("mime") or "application/octet-stream"
     else:
-        text = _tools.read_written(uid, conv, path)
-        raw = text.encode("utf-8") if text is not None else None
-        name, mime = path.rsplit("/", 1)[-1] or "file", "text/plain; charset=utf-8"
+        got = _tools.written_bytes(uid, conv, path)
+        raw, mime = (got if got else (None, ""))
+        name = path.rsplit("/", 1)[-1] or "file"
     if raw is None:
         raise HTTPException(404, "File not found")
     safe = re.sub(r"[^\w.\- ]", "_", name)[:120] or "file"

@@ -128,12 +128,30 @@ def _xlsx(z: _Zip) -> str:
                     val = "".join(x.text or "" for x in c.iter(f"{_S}t"))
                 else:
                     val = v.text if v is not None and v.text is not None else ""
+                    f = c.find(f"{_S}f")
+                    if not val and f is not None and f.text:
+                        val = "=" + f.text                 # a formula never worked out yet (no saved value)
                 vals[_col(c.get("r") or "")] = val
             if vals and any(str(x).strip() for x in vals.values()):
                 width = max(vals) + 1
                 out.append("\t".join(str(vals.get(j, "")) for j in range(width)))
         out.append("")
     return "\n".join(out)
+
+
+_R = "{http://schemas.openxmlformats.org/package/2006/relationships}"
+
+
+def _notes_of(z: _Zip, slide: str) -> str:
+    """The notes page of one slide, from the slide's own relationships (notes files aren't numbered like slides)."""
+    base = slide.rsplit("/", 1)[-1]
+    rels = z.xml(f"ppt/slides/_rels/{base}.rels")
+    if rels is not None:
+        for r in rels.iter(f"{_R}Relationship"):
+            if str(r.get("Type") or "").endswith("/notesSlide"):
+                target = str(r.get("Target") or "")
+                return "ppt/" + target.replace("../", "", 1) if target.startswith("../") else target.lstrip("/")
+    return ""
 
 
 def _pptx(z: _Zip) -> str:
@@ -150,7 +168,7 @@ def _pptx(z: _Zip) -> str:
             if t:
                 paras.append(t)
         out.append(f"## Slide {i}\n" + "\n".join(paras))
-        notes = z.xml(f"ppt/notesSlides/notesSlide{re.sub(r'[^0-9]', '', name.rsplit('/', 1)[-1])}.xml")
+        notes = z.xml(_notes_of(z, name))
         if notes is not None:
             nt = [("".join(x.text or "" for x in p.iter(f"{_A}t"))).strip() for p in notes.iter(f"{_A}p")]
             nt = [x for x in nt if x and not x.isdigit()]

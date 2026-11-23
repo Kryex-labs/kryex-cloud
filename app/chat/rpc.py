@@ -366,10 +366,81 @@ def file_read(user, p):
         if raw is None:
             return _err(404, "File not found")
         return {"path": _tools.upload_name(f), "content": raw.decode("utf-8", errors="replace")}
+    meta = _tools.written_meta(conv, path)
+    if meta and meta.get("binary"):
+        return _err(415, "This file can't be shown as text.")
     text = _tools.read_written(uid, conv, path)
     if text is None:
         return _err(404, "File not found")
     return {"path": _tools.clean_path(path), "content": text}
+
+
+def _chat_file_bytes(uid: str, cid: str, conv: dict, path: str):
+    """(bytes, mime, name) of an attached or a written file of this chat, or None."""
+    f = _tools.find_upload(conv, path)
+    if f:
+        raw = _store.get_obj(uid, cid, f"f/{f['id']}")
+        return (raw, f.get("mime") or "", f["name"]) if raw is not None else None
+    got = _tools.written_bytes(uid, conv, path)
+    if got is None:
+        return None
+    return got[0], got[1], path.replace("\\", "/").rsplit("/", 1)[-1]
+
+
+def files_preview(user, p):
+    """The file panel's document view (the desktop's /code/files/preview): PDF pages, Word, Excel, PowerPoint."""
+    from . import doc_preview as _dp
+    uid = user["sub"]
+    cid = _own_conv(uid, p)
+    if not cid:
+        return {"ok": False, "error": "File not found"}
+    conv = _store.load_conv(uid, cid)
+    conv["id"] = cid
+    got = _chat_file_bytes(uid, cid, conv, str(p.get("path") or ""))
+    if got is None:
+        return {"ok": False, "error": "File not found"}
+    page = p.get("page")
+    return _dp.preview_bytes(got[0], got[2], page=int(page) if isinstance(page, (int, float)) and not isinstance(page, bool) else None)
+
+
+IMAGE_MAX = 20 * 1024 * 1024
+_IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif",
+                ".webp": "image/webp", ".bmp": "image/bmp", ".ico": "image/x-icon", ".svg": "image/svg+xml"}
+
+
+def files_image(user, p):
+    """The file panel's image view (the desktop's /code/files/image): an attached picture or a written .svg."""
+    import base64
+    import io
+    import os
+    uid = user["sub"]
+    cid = _own_conv(uid, p)
+    if not cid:
+        return {"ok": False, "error": "File not found"}
+    conv = _store.load_conv(uid, cid)
+    conv["id"] = cid
+    got = _chat_file_bytes(uid, cid, conv, str(p.get("path") or ""))
+    if got is None:
+        return {"ok": False, "error": "File not found"}
+    raw, mime, name = got
+    ext = os.path.splitext(name)[1].lower()
+    mime = _IMAGE_TYPES.get(ext) or (mime if str(mime).startswith("image/") else "")
+    if not mime:
+        return {"ok": False, "error": "This file isn't an image."}
+    if len(raw) > IMAGE_MAX:
+        return {"ok": False, "error": f"File too large to view ({len(raw)} bytes, max {IMAGE_MAX})", "too_large": True}
+    width = height = 0
+    fmt = ext.lstrip(".").upper()
+    if ext != ".svg":
+        try:
+            from PIL import Image
+            with Image.open(io.BytesIO(raw)) as im:
+                width, height = im.size
+                fmt = im.format or fmt
+        except Exception:
+            pass
+    return {"ok": True, "data_url": f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}",
+            "width": width, "height": height, "size": len(raw), "format": fmt}
 
 
 
@@ -449,14 +520,10 @@ def files_raw(user, p):
     conv = _store.load_conv(uid, cid)
     conv["id"] = cid
     path = str(p.get("path") or "")
-    f = _tools.find_upload(conv, path)
-    if f:
-        raw, mime = _store.get_obj(uid, cid, f"f/{f['id']}"), f.get("mime") or ""
-    else:
-        text = _tools.read_written(uid, conv, path)
-        raw, mime = (text.encode("utf-8") if text is not None else None), ""
-    if raw is None:
+    got = _chat_file_bytes(uid, cid, conv, path)
+    if got is None:
         return {"ok": False, "error": "File not found"}
+    raw, mime = got[0], (got[1] if not str(got[1]).startswith("text/plain") else "")
     try:
         offset = max(0, int(p.get("offset") or 0))
         length = max(1, min(int(p.get("length") or RAW_CHUNK), RAW_CHUNK))
@@ -833,6 +900,7 @@ SYNC = {
     "code/artifact/save_user": artifact_save_user, "code/file/read": file_read,
     "code/memory/pin": memory_pin, "code/memory/state": memory_state, "code/memory/compact": memory_compact,
     "code/memory/compact-status": memory_compact_status, "code/files/raw": files_raw, "code/search": search,
+    "code/files/preview": files_preview, "code/files/image": files_image,
     "account/rating-config": account_rating_config, "account/rating-comment": account_rating_comment,
     "account/request-access": account_request_access, "account/limits": account_limits,
     "account/feedback": account_feedback,

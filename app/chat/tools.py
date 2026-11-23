@@ -8,6 +8,8 @@ cards) and an organization's rules (app/tool_caps.py, app/brain.py) judge them t
     write_file / read_file
                       files the reply writes (code, notes, data) and files the person attached -- they live with the
                       chat in cloud storage, never on a computer
+    create_document   a Word, Excel, PowerPoint or PDF file laid out from what the model gives (makedocs.py; no code
+                      runs), kept with the chat like a written file and shown as a file card to open and download
 
 Reading a link is SSRF-safe: http(s) only, ports 80/443, every address the name resolves to must be public, and the
 connection goes to the address that was checked (pinned), so a name that changes its answer can't reach anything
@@ -126,10 +128,38 @@ TOOL_DEFS = [
          "content": {"type": "string", "description": "Complete file content"},
          "reason": {"type": "string", "description": "One line: what this file is"}},
         ["path", "content"]),
+    _fn("create_document",
+        "Make a Word (.docx), Excel (.xlsx), PowerPoint (.pptx) or PDF (.pdf) file for the person -- a report, letter, "
+        "proposal, CV, budget, tracker, table of data, slide deck -- when they ask for one of those files or will want "
+        "to download, edit, print or send it. It shows as a file card they can open and download. The file name's "
+        "ending picks the kind. Give real, complete content from this conversation, never placeholders.\n"
+        "- .docx and .pdf: `content` in markdown -- # headings, paragraphs, **bold**, *italic*, - bullets, 1. numbered "
+        "items, | tables | with a header row, > quotes, and --- for a new page.\n"
+        "- .xlsx: `sheets`, each {name, rows}; the first row is the header; give numbers as numbers; formulas such as "
+        "=SUM(B2:B9) are kept and work in Excel.\n"
+        "- .pptx: `slides`, each {title, bullets, notes}; keep bullets short (3-6 per slide); `title` (and `subtitle`) "
+        "add a title slide first.\n"
+        "Making the same file name again replaces it. For a page to view in the app instead (a dashboard, an "
+        "interactive report), use create_artifact; for code or plain text files, use write_file.",
+        {"path": {"type": "string", "description": "The file name, ending in .docx, .xlsx, .pptx or .pdf, e.g. Q3_report.docx"},
+         "title": {"type": "string", "description": "The document's title (a title line for .docx/.pdf, a title slide for .pptx)"},
+         "subtitle": {"type": "string", "description": ".pptx only: a line under the title on the title slide"},
+         "content": {"type": "string", "description": ".docx and .pdf: the whole document in markdown"},
+         "sheets": {"type": "array", "description": ".xlsx: the workbook's sheets",
+                    "items": {"type": "object", "properties": {
+                        "name": {"type": "string", "description": "The sheet's name (31 characters at most)"},
+                        "rows": {"type": "array", "description": "Rows of cells; the first row is the header",
+                                 "items": {"type": "array", "items": {"type": "string"}}}}}},
+         "slides": {"type": "array", "description": ".pptx: the slides after the title slide",
+                    "items": {"type": "object", "properties": {
+                        "title": {"type": "string"},
+                        "bullets": {"type": "array", "items": {"type": "string"}},
+                        "notes": {"type": "string", "description": "Speaker notes"}}}}},
+        ["path"]),
     _fn("read_file",
         "Read a file in this chat: one the person attached (its path starts with " + UPLOAD_PREFIX + ", as named in "
-        "their message) or one you wrote with write_file. Images and PDFs they attached were already shown to you "
-        "with their message.",
+        "their message) or one you wrote with write_file or create_document. Images and PDFs they attached were "
+        "already shown to you with their message.",
         {"path": {"type": "string", "description": "The file's path as named in the chat"}},
         ["path"]),
 ]
@@ -375,9 +405,12 @@ def _wkey(path: str) -> str:
 
 
 def write_file(uid: str, conv: dict, args: dict) -> str:
+    from . import makedocs as _mk
     path = clean_path(args.get("path") or args.get("file_path") or args.get("filename"))
     if path.startswith(UPLOAD_PREFIX.strip("/") + "/"):
         raise ToolError("that name is for files the person attached; pick another name")
+    if _mk.kind_of(path) in _mk.KINDS:
+        raise ToolError(f"a {_mk.KINDS[_mk.kind_of(path)][0]} isn't plain text; make it with create_document")
     content = args.get("content")
     if not isinstance(content, str):
         raise ToolError("content must be text")
@@ -390,13 +423,45 @@ def write_file(uid: str, conv: dict, args: dict) -> str:
     return f"{'Updated' if existed else 'Created'} {path} ({lines} lines). The person sees it as a file card."
 
 
-def read_written(uid: str, conv: dict, path) -> str | None:
+def create_document(uid: str, conv: dict, args: dict) -> str:
+    from . import makedocs as _mk
+    path = clean_path(args.get("path") or args.get("file_path") or args.get("filename"))
+    if path.startswith(UPLOAD_PREFIX.strip("/") + "/"):
+        raise ToolError("that name is for files the person attached; pick another name")
     try:
-        path = clean_path(path)
+        data, mime, what, note = _mk.make(path, args)
+    except _mk.MakeError as e:
+        raise ToolError(str(e))
+    existed = path in (conv.get("written") or {})
+    _store.put_obj(uid, conv["id"], _wkey(path), data, mime)
+    conv.setdefault("written", {})[path] = {"key": _wkey(path), "size": len(data), "ts": time.time(), "mime": mime,
+                                            "binary": True}
+    return (f"{'Updated' if existed else 'Created'} {path} ({what}, {note}). The person sees it as a file card they can "
+            "open and download; don't paste its content again.")
+
+
+def written_meta(conv: dict, path) -> dict | None:
+    try:
+        return (conv.get("written") or {}).get(clean_path(path))
     except ToolError:
         return None
-    meta = (conv.get("written") or {}).get(path)
+
+
+def written_bytes(uid: str, conv: dict, path) -> tuple[bytes, str] | None:
+    """A written file's bytes and type (text files and made documents alike)."""
+    meta = written_meta(conv, path)
     if not meta:
+        return None
+    raw = _store.get_obj(uid, conv["id"], meta["key"])
+    if raw is None:
+        return None
+    return raw, (meta.get("mime") or "text/plain; charset=utf-8")
+
+
+def read_written(uid: str, conv: dict, path) -> str | None:
+    """A written TEXT file's content (None for a made document: it isn't text)."""
+    meta = written_meta(conv, path)
+    if not meta or meta.get("binary"):
         return None
     raw = _store.get_obj(uid, conv["id"], meta["key"])
     return raw.decode("utf-8", errors="replace") if raw is not None else None
@@ -435,6 +500,18 @@ def read_file(uid: str, conv: dict, args: dict) -> str:
             raise ToolError("that file isn't available any more")
         text = raw.decode("utf-8", errors="replace")
         return text[:READ_FILE_MAX_CHARS] + ("\n[…cut: the file is longer]" if len(text) > READ_FILE_MAX_CHARS else "")
+    meta = written_meta(conv, path)
+    if meta and meta.get("binary"):                      # a document made with create_document: its text
+        from . import docs as _docs
+        got = written_bytes(uid, conv, path)
+        if got is None:
+            raise ToolError("that file isn't available any more")
+        if not _docs.is_doc(path):
+            return f"[{clean_path(path)} is a PDF you made with create_document; its text is what you gave it then.]"
+        try:
+            return _docs.extract(got[0], path)
+        except _docs.DocError as e:
+            raise ToolError(f"{clean_path(path)} couldn't be read: {e}")
     text = read_written(uid, conv, path)
     if text is None:
         names = [upload_name(x) for x in (conv.get("files") or {}).values()] + list((conv.get("written") or {}))
@@ -490,6 +567,8 @@ def run(uid: str, conv: dict, name: str, args: dict, tool_id: str) -> tuple[str,
             return f"[{aid} \"{rec['title']}\" v{rec['version']} of {rec['versions']}]\n{rec['html']}", False, None
         if name == "write_file":
             return write_file(uid, conv, args), False, None
+        if name == "create_document":
+            return create_document(uid, conv, args), False, None
         if name == "read_file":
             return read_file(uid, conv, args), False, None
         return f"[Unknown tool] {name} isn't available in Chat.", True, None

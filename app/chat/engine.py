@@ -45,6 +45,8 @@ SYSTEM = (
     "- For a report, dashboard, one-page tool or a document to keep or share, make an artifact (create_artifact) and "
     "change it with edit_artifact. For a code file, script or data file they will want to keep or download, save it "
     "with write_file instead of pasting all of it. Keep short snippets in your answer.\n"
+    "- When the person asks for a Word document, an Excel sheet, a PowerPoint deck or a PDF (or a file to download, "
+    "print or send), make it with create_document.\n"
     "- Files the person attached are named in their message; images and PDFs are shown to you directly, read the "
     "others with read_file.\n"
     "- Here you can't run code, open a terminal, browse interactively or change files on a computer. If the person "
