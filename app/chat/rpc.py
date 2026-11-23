@@ -980,6 +980,10 @@ async def account_rating(request, user, p):
 
 ASYNC = {"code/chat": chat, "code/sessions/autotitle": sessions_autotitle, "code/next_prompt": next_prompt,
          "account/rating": account_rating}
+# Settings on the web (Account, My requests / reports, Usage, global instructions, the organization's content): the
+# cloud's own answers in the desktop's shapes, so opening Settings in Chat never starts the person's machine.
+from . import account_rpc as _account_rpc  # noqa: E402
+SYNC.update(_account_rpc.HANDLERS)
 PATHS = set(SYNC) | set(ASYNC)
 
 

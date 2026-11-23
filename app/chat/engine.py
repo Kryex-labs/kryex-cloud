@@ -297,6 +297,10 @@ def person_sections(con, uid: str, global_text: str = "") -> str:
                     "Set by your organization's admin for everyone using Kryex there. Follow them, within your other rules. "
                     "If the user's own instructions conflict with these, these come first.\n\n" + text[:ORG_INSTRUCTIONS_MAX])
     g = str(global_text or "")
+    if not g.strip():
+        # The web sends none: the person's own, kept in their profile (Settings > Memory on the web, account_rpc).
+        from . import account_rpc as _account_rpc
+        g = _account_rpc.stored_global_instructions(con, uid)
     if g.strip():
         if len(g) > GLOBAL_INSTRUCTIONS_MAX:
             g = g[:GLOBAL_INSTRUCTIONS_MAX] + "\n\n[...truncated, the real file is longer than this]"
