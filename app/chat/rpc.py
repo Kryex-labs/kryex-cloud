@@ -15,6 +15,7 @@ Every call is scoped to the signed-in person: another person's chat id is simply
 """
 from __future__ import annotations
 
+import re
 import time
 
 from fastapi import HTTPException
@@ -156,6 +157,24 @@ def sessions_peek(user, p):
             "last_reply": text[-600:], "asks": False}
 
 
+_THINK = re.compile(r"<think(?:ing)?>.*?(?:</think(?:ing)?>|$)", re.S | re.I)
+
+
+def _clean_title(s: str) -> str:
+    """The name from a title answer: without a reasoning model's <think> block, quotes, a "Title:" label or a full
+    stop; the first line only; at most 80 characters."""
+    s = _THINK.sub("", str(s or ""))
+    line = next((ln.strip() for ln in s.splitlines() if ln.strip()), "")
+    line = re.sub(r"^(title|name)\s*:\s*", "", line, flags=re.I).strip().strip("*#`").strip().strip("\"'“”‘’").strip()
+    return line.rstrip(".").strip()[:80].strip()
+
+
+def _first_words_title(transcript: str) -> str:
+    """A plain name from the person's first message (the engine's own words_title, as for the first-turn name)."""
+    first = next((ln[len("Person: "):] for ln in str(transcript or "").split("\n\n") if ln.startswith("Person: ")), "")
+    return _engine.words_title(first)
+
+
 async def sessions_autotitle(request, user, p):
     uid, cid = user["sub"], _cid(p)
     row = await run_in_threadpool(_row_or_none, uid, cid) if cid else None
@@ -184,9 +203,13 @@ async def sessions_autotitle(request, user, p):
                 own_spec = _ownkey.resolve(con, user, model, p.get("own_key") if isinstance(p.get("own_key"), dict) else None)
         except HTTPException:
             return {"ok": True, "changed": False, "title": title, "reason": "no-key"}
-    new = await _engine.side_call(request, user, model, "Name this conversation by its subject in 2 to 6 words. "
-                                  "Reply with the name only: no quotes, no full stop.", text, 24, own_spec)
-    new = (new.strip().strip("\"'").splitlines() or [""])[0][:80].strip() if new else ""
+    new, answered = await _engine.side_call_ex(request, user, model, "Name this conversation by its subject in 2 to 6 words. "
+                                               "Reply with the name only: no quotes, no full stop.", text, 24, own_spec)
+    new = _clean_title(new)
+    if not new and answered and own_spec:
+        # The person's own model answered but wrote no name (a reasoning model can spend everything on thinking):
+        # name it after their first words rather than call their model again on every turn.
+        new = title if (src == "provisional" and title) else _first_words_title(text)
     if not new:
         return {"ok": True, "changed": False, "title": title, "reason": "no-title"}
     with _db() as con:

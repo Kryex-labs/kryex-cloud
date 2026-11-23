@@ -858,22 +858,46 @@ def words_title(text: str) -> str:
     return (w[:60] + "…") if len(w) > 60 else w
 
 
-async def side_call(request, user, model_key: str, system: str, prompt: str, max_tokens: int, own_spec=None) -> str:
+# An own-key background call (a title) gets room to think: a reasoning model spends its thinking out of the same
+# allowance, and on a small one (24) it ran out before writing a word. A model that doesn't reason stops after the few
+# words it was asked for, so the larger allowance costs nothing there. OpenAI's API takes max_completion_tokens (its
+# reasoning models refuse max_tokens).
+OWN_SIDE_MAX_TOKENS = 1024
+
+
+async def side_call_ex(request, user, model_key: str, system: str, prompt: str, max_tokens: int,
+                       own_spec=None) -> tuple[str, bool]:
+    """(the answer's text, whether the model answered at all). A non-streaming answer comes back as a JSONResponse from
+    the gateway but as a plain dict from the own-key proxies (gateway._proxy_openai / _anthropic / _gemini): both are
+    read (the dict used to be dropped, so every own-key title came back empty)."""
     from .. import gateway as _gw
     body = {"model": model_key, "kryex_call": "side", "stream": False, "max_tokens": max_tokens,
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}]}
     try:
         if own_spec:
-            resp = await run_in_threadpool(_ownkey.complete, request, {k: v for k, v in body.items() if k != "kryex_call"},
-                                           user, own_spec)
+            body["max_tokens"] = max(max_tokens, OWN_SIDE_MAX_TOKENS)
+            if own_spec.get("provider") == "openai":
+                body["max_completion_tokens"] = body.pop("max_tokens")
+            resp = await run_in_threadpool(_ownkey.complete, request, body, user, own_spec)
         else:
             resp = await run_in_threadpool(_gw._chat_completions, request, body, user)
-        if not isinstance(resp, JSONResponse) or resp.status_code != 200:
-            return ""
-        j = _json_body(resp)
-        return str(((j.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
+        if isinstance(resp, JSONResponse):
+            if resp.status_code != 200:
+                return "", False
+            j = _json_body(resp)
+        elif isinstance(resp, dict):
+            j = resp
+        else:
+            return "", False
+        if not isinstance(j, dict) or not isinstance(j.get("choices"), list):
+            return "", False
+        return str(((j.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip(), True
     except Exception:
-        return ""
+        return "", False
+
+
+async def side_call(request, user, model_key: str, system: str, prompt: str, max_tokens: int, own_spec=None) -> str:
+    return (await side_call_ex(request, user, model_key, system, prompt, max_tokens, own_spec))[0]
 
 
 def transcript(conv: dict, after_msg_id: str = "", limit: int = 6000) -> str:

@@ -184,7 +184,9 @@ def bootstrap(user: dict = Depends(chat_user)):
     for o in own:
         models.append({"id": o["id"], "label": f"{o['name']} · your {o.get('provider_name') or o['provider']} key",
                        "provider": o["provider"], "model_id": o["name"], "api_key": _MASK, "base_url": "",
-                       "enabled": True, "own_key": True, "shows_thinking": False, "tier": "unknown", "small": False})
+                       "enabled": True, "own_key": True, "shows_thinking": False, "tier": "unknown", "small": False,
+                       "prompt_caching": o.get("prompt_caching") or "unknown",
+                       "provider_name": o.get("provider_name") or o["provider"]})
     default_id = default_id or (models[0]["id"] if models else None)
     tier = str(user.get("tier") or "free")
     day = int(time.time()) + 86400

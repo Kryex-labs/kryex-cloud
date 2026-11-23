@@ -15,6 +15,8 @@ any address (and a model on their own computer isn't reachable from the cloud an
 from __future__ import annotations
 
 import json
+import logging
+import os
 import re
 import time
 
@@ -40,6 +42,7 @@ PROVIDERS = {
     "nvidia":     ("NVIDIA NIM", "openai", "https://integrate.api.nvidia.com/v1"),
 }
 ANTHROPIC_VERSION = "2023-06-01"
+log = logging.getLogger("kryex.chat")
 _MODEL_RE = re.compile(r"^[A-Za-z0-9._:/@+-]{1,200}$")
 
 
@@ -133,7 +136,117 @@ def own_models(con, user: dict) -> list:
     for k in list_keys(con, user["sub"]):
         for m in k["models"]:
             out.append({"id": f"own:{k['id']}:{m}", "name": m, "provider": k["provider"],
-                        "provider_name": k["provider_name"], "own_key": True, "saved": True, "key_hint": k["hint"]})
+                        "provider_name": k["provider_name"], "own_key": True, "saved": True, "key_hint": k["hint"],
+                        "prompt_caching": caching(k["provider"], m)})
+    return out
+
+
+# ── prompt caching with the person's own key ────────────────────────────────────────────────────────────────────────
+# A chat re-sends its whole conversation on every model step (each tool call is one more step). With prompt caching the
+# provider keeps the repeated part and bills it at a fraction (Claude: a tenth); without it every step pays full price
+# for the whole chat so far, on the person's own bill. Per OpenRouter's prompt-caching page (read 2026-11-23):
+#   * Anthropic Claude and some Qwen models cache only with explicit `cache_control` breakpoints -- Kryex adds them
+#     (Anthropic's own API: gateway._proxy_anthropic already does; OpenRouter: _mark_cache below);
+#   * OpenAI, xAI Grok, DeepSeek, Moonshot, Z.AI, Gemini 2.5+ (and Groq's Kimi K2) cache automatically on longer
+#     prompts (OpenAI and Gemini from ~1,024 tokens), nothing to send;
+#   * OpenRouter keeps a conversation on the same provider host when the request carries `session_id` (the chat id).
+# Everything else: Kryex can't turn it on and can't confirm the provider does it -- the app says so (prompt_caching
+# "unknown" -> the notice above the composer, light on the details, with a Read more).
+# KRYEX_OWNKEY_CACHE=0 stops the breakpoints and the session id (the "on"/"auto" labels are unaffected).
+OWNKEY_CACHE = os.environ.get("KRYEX_OWNKEY_CACHE", "1") != "0"
+_CACHE_MARK = {"type": "ephemeral"}
+# Qwen models OpenRouter lists as taking explicit breakpoints (not qwen3.5-plus-02-15 / qwen3.5-flash-02-23).
+_QWEN_EXPLICIT = ("qwen3-max", "qwen-plus", "qwen3.6-plus", "qwen3-coder-plus", "qwen3-coder-flash")
+_QWEN_NOT = ("qwen3.5-plus-02-15", "qwen3.5-flash-02-23")
+# OpenRouter model creators whose own API caches automatically.
+_OR_AUTO = ("openai/", "x-ai/", "deepseek/", "moonshotai/", "z-ai/")
+_GEMINI_AUTO = re.compile(r"gemini-(2\.5|[3-9])")
+_OPENAI_AUTO = re.compile(r"^(gpt-4o|gpt-4\.1|gpt-[5-9]|o[1-9]|chatgpt-4o)")
+
+
+def _or_marks(model: str) -> bool:
+    """An OpenRouter model that caches only with cache_control breakpoints (which Kryex then adds)."""
+    m = str(model or "").lower()
+    if "claude" in m or m.startswith("anthropic/"):
+        return True
+    return any(q in m for q in _QWEN_EXPLICIT) and not any(q in m for q in _QWEN_NOT)
+
+
+def _or_cache_price(model: str):
+    """True/False from OpenRouter's public model list (a cache-read price means the provider caches), None when the
+    list isn't loaded yet or doesn't know the model. Never blocks."""
+    try:
+        from .. import gateway as _gw
+        e = (_gw._openrouter_catalogue() or {}).get(str(model or ""))
+    except Exception:
+        return None
+    if not isinstance(e, dict):
+        return None
+    try:
+        return float((e.get("pricing") or {}).get("input_cache_read") or 0) > 0
+    except (TypeError, ValueError):
+        return None
+
+
+def caching(provider: str, model: str) -> str:
+    """'on' (Kryex adds the breakpoints), 'auto' (the provider caches by itself) or 'unknown' (neither confirmed)."""
+    p, m = str(provider or "").lower(), str(model or "").lower()
+    if p == "anthropic":
+        from .. import gateway as _gw
+        return "on" if _gw.ANTHROPIC_PROMPT_CACHE else "unknown"
+    if p == "openrouter":
+        if _or_marks(m):
+            return "on" if OWNKEY_CACHE else "unknown"
+        listed = _or_cache_price(model)
+        if listed is not None:
+            return "auto" if listed else "unknown"
+        if m.startswith(_OR_AUTO) or (m.startswith("google/") and _GEMINI_AUTO.search(m)):
+            return "auto"
+        return "unknown"
+    if p == "openai":
+        return "auto" if _OPENAI_AUTO.match(m) else "unknown"
+    if p == "gemini":
+        return "auto" if _GEMINI_AUTO.search(m) else "unknown"
+    if p in ("deepseek", "xai"):
+        return "auto"
+    if p == "groq":
+        return "auto" if "kimi-k2" in m else "unknown"
+    return "unknown"
+
+
+def _with_mark(msg: dict):
+    """A copy of one OpenAI-format message with a breakpoint on its last text block, or None when it has no text to
+    carry one (an assistant turn that only called tools)."""
+    content = msg.get("content")
+    if isinstance(content, str):
+        return dict(msg, content=[{"type": "text", "text": content, "cache_control": dict(_CACHE_MARK)}]) if content.strip() else None
+    if isinstance(content, list):
+        blocks = list(content)
+        for i in range(len(blocks) - 1, -1, -1):
+            b = blocks[i]
+            if isinstance(b, dict) and b.get("type") == "text" and str(b.get("text") or "").strip():
+                blocks[i] = dict(b, cache_control=dict(_CACHE_MARK))
+                return dict(msg, content=blocks)
+    return None
+
+
+def _mark_cache(messages: list, tail: bool = True) -> list:
+    """A copy of the messages with two breakpoints: the system prompt (tools + instructions, the stable part) and the
+    newest message that can carry one (so the next step reads the whole conversation from the cache). Anthropic allows
+    four. tail=False for one-off calls (a title) whose conversation part is never sent again. The input is never
+    modified."""
+    out = list(messages or [])
+    if out and isinstance(out[0], dict) and out[0].get("role") == "system":
+        marked = _with_mark(out[0])
+        if marked:
+            out[0] = marked
+    if tail:
+        for i in range(len(out) - 1, max(0, len(out) - 4), -1):
+            if isinstance(out[i], dict) and out[i].get("role") != "system":
+                marked = _with_mark(out[i])
+                if marked:
+                    out[i] = marked
+                    break
     return out
 
 
@@ -180,16 +293,38 @@ def complete(request, body: dict, user: dict, spec: dict):
     from .. import brain as _brain
     from ..main import db
     brain_ctx = None
+    session = str(body.get("kryex_session") or "")[:256]      # read before _strip_effort drops every kryex_* field
+    side = str(body.get("kryex_call") or "") == "side"
     with db() as con:
         body, brain_ctx = _brain.prepare(con, body, user, spec["model_key"])
     body, _requested = _gw._strip_effort(body)
     body = dict(body, model=spec["model"])
     t0 = time.time()
     bd = {"client": "chat", "surface": "chat", "own_key": True}
+    if spec["provider"] == "openrouter" and OWNKEY_CACHE:
+        if session:
+            body["session_id"] = session                       # same provider host for the whole chat
+        if _or_marks(spec["model"]) and isinstance(body.get("messages"), list):
+            plain = body
+            try:
+                resp = _gw._proxy_openai(dict(body, messages=_mark_cache(body["messages"], tail=not side)),
+                                         spec["base_url"], spec["model"], spec["key"], user["sub"], spec["model_key"],
+                                         t0, {}, extra_headers={}, azure=False, api_version="", breakdown=bd,
+                                         effort=None, kryex_paid=False)
+            except HTTPException as e:
+                # A route that refuses the breakpoints ("No endpoints found that support cache control"): the same
+                # call without them, exactly as before caching was added.
+                if e.status_code not in (400, 404, 502) or "cache" not in str(e.detail).lower():
+                    raise
+                log.warning("own key: cache breakpoints refused by %s, sent without", spec["model"])
+                resp = _gw._proxy_openai(plain, spec["base_url"], spec["model"], spec["key"], user["sub"],
+                                         spec["model_key"], t0, {}, extra_headers={}, azure=False, api_version="",
+                                         breakdown=bd, effort=None, kryex_paid=False)
+            return _gw._brain_gate(resp, brain_ctx)
     if spec["kind"] == "anthropic":
         resp = _gw._proxy_anthropic(body, spec["base_url"], spec["model"], spec["key"], ANTHROPIC_VERSION,
                                     user["sub"], spec["model_key"], t0, {}, extra_headers={}, breakdown=bd,
-                                    effort=None, show_thinking=False, call_kind="")
+                                    effort=None, show_thinking=False, call_kind="side" if side else "")
     elif spec["kind"] == "gemini":
         resp = _gw._proxy_gemini(body, spec["base_url"], spec["model"], spec["key"], user["sub"], spec["model_key"], t0, {},
                                  extra_headers={}, breakdown=bd, effort=None, show_thinking=False)
