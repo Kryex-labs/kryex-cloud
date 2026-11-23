@@ -638,8 +638,8 @@ import hashlib as _hashlib
 import tempfile as _tempfile
 
 _TMP = os.path.join(_tempfile.gettempdir(), "kx-chat-preview")
-_TMP_KEEP_BYTES = 120_000_000
-_TMP_KEEP_FILES = 24
+_TMP_KEEP_BYTES = 32_000_000
+_TMP_KEEP_FILES = 12
 
 
 def _tmp_prune():

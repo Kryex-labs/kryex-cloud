@@ -97,6 +97,22 @@ def _ev(d: dict) -> bytes:
     return ("data: " + json.dumps(d, ensure_ascii=False) + "\n\n").encode("utf-8")
 
 
+CRASH_NOTE = ("Something went wrong on Kryex's side while answering. What you sent is saved; press Retry or send it "
+              "again. If it keeps happening, report it from the menu.")
+
+
+def trace(severity: str, message: str, **fields) -> None:
+    """One structured log line (Cloud Run reads JSON on stdout: severity, message, the fields). Never message text,
+    files or keys: ids, counts, names, timings and error types only. Never raises."""
+    try:
+        import sys
+        sys.stdout.write(json.dumps({"severity": severity, "message": message, "component": "chat", **fields},
+                                    ensure_ascii=False, default=str)[:20000] + "\n")
+        sys.stdout.flush()
+    except Exception:
+        pass
+
+
 def _with_db(fn):
     from ..main import db
     with db() as con:
@@ -455,6 +471,9 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
     out_tokens = 0
     in_tokens = 0
     live = {"conv": None, "partial": "", "saved": False}     # what a closed tab leaves behind is saved in `finally`
+    rec = {"uid": uid, "cid": cid, "model": model_key, "app_model": app_model, "steps": 0, "tools": {}, "approvals": 0,
+           "outcome": "ok", "error": "", "resume": bool(p.get("resume")), "files": len(p.get("attached_files") or []),
+           "images": len(p.get("images") or []), "own_key": bool(own_spec)}
     try:
         conv = await run_in_threadpool(_store.load_conv, uid, cid)
         conv["id"] = cid
@@ -504,6 +523,7 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
             """The app's own approval card; waits for the person's answer (or Stop, or the time limit). Fills `out`
             with answer (None when unanswered) and stopped."""
             aid = "ap_" + uuid.uuid4().hex[:16]
+            rec["approvals"] += 1
             await run_in_threadpool(_with_db, lambda con: _index.open_approval(con, uid, cid, aid))
             yield _ev({"type": "approval_required", "approval_id": aid, "tool_id": tool_id, "tool_name": tname,
                        "args": targs, "diff": "", "reason": reason})
@@ -554,6 +574,7 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
                     "tools": turn_tools, "kryex_surface": "chat", "kryex_session": cid, "kryex_thinking": "show"}
             if effort:
                 body["reasoning_effort"] = effort
+            rec["steps"] += 1
             try:
                 if own_spec:
                     resp = await run_in_threadpool(_ownkey.complete, request, body, user, own_spec)
@@ -561,12 +582,14 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
                     resp = await run_in_threadpool(_gw._chat_completions, request, body, user)
             except HTTPException as e:
                 ev = error_event(e, model_id=app_model)
+                rec.update(outcome=ev["type"], error=f"HTTP {e.status_code}: {str(ev.get('message') or '')[:160]}")
                 conv["messages"].append(_display_note(ev["type"], ev["message"], _model_id=app_model,
                                                       **({"_quota": ev.get("quota")} if ev["type"] == "quota_exceeded" else {})))
                 yield _ev(ev)
                 break
             if isinstance(resp, JSONResponse) or getattr(resp, "status_code", 200) != 200 or not hasattr(resp, "body_iterator"):
                 ev = error_event(resp=resp, model_id=app_model)
+                rec.update(outcome=ev["type"], error=f"HTTP {getattr(resp, 'status_code', '?')}: {str(ev.get('message') or '')[:160]}")
                 conv["messages"].append(_display_note(ev["type"], ev["message"], _model_id=app_model,
                                                       **({"_quota": ev.get("quota")} if ev["type"] == "quota_exceeded" else {})))
                 yield _ev(ev)
@@ -667,6 +690,7 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
             if not blocks and not stopped:
                 # Nothing came back at all (the model declined, or answered empty): say so, never a blank reply.
                 conv["messages"].append(_display_note("soft_message", EMPTY_NOTE))
+                rec["outcome"] = "empty_answer"
                 yield _ev({"type": "notice", "message": EMPTY_NOTE})
                 break
             if blocks:
@@ -692,6 +716,7 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
             results = []
             for t in tcs:
                 name, args = t["name"], t["input"]
+                rec["tools"][name] = rec["tools"].get(name, 0) + 1
                 if stopped:          # Stop was pressed while an earlier call of this step waited: nothing more runs
                     res, is_err, extra_ev = "[Stopped by the person.]", True, None
                 elif repeats >= 2:
@@ -727,7 +752,8 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
                                 if not is_err:
                                     conv["private_read"] = True       # links it didn't get from the person now ask first
                             except Exception as e:
-                                log.warning("chat connector call failed: %s", type(e).__name__)
+                                trace("WARNING", "chat connector call failed", uid=uid, cid=cid, error=type(e).__name__,
+                                      connection=str(args.get("connection") or "")[:80], tool=str(args.get("tool") or "")[:80])
                                 res, is_err = f"[{name}] something went wrong ({type(e).__name__}).", True
                     yield _ev({"type": "tool_result", "tool_id": t["id"], "result": res, "is_error": bool(is_err)})
                 else:
@@ -751,7 +777,7 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
                         try:
                             res, is_err, extra_ev = await run_in_threadpool(_tools.run, uid, conv, name, args, t["id"])
                         except Exception as e:
-                            log.warning("chat tool %s failed: %s", name, type(e).__name__)
+                            trace("WARNING", "chat tool failed", uid=uid, cid=cid, tool=name, error=f"{type(e).__name__}: {str(e)[:200]}")
                             res, is_err, extra_ev = f"[{name}] something went wrong ({type(e).__name__}).", True, None
                     if extra_ev:
                         yield _ev(extra_ev)
@@ -779,7 +805,24 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
             **({"title": provisional, "title_source": "provisional"} if provisional else {})))
         yield _ev({"type": "done", "aborted": stopped, "conv_id": cid, "model_id": app_model, "msg_id": last_answer,
                    "output_tokens": out_tokens, "steer_applied": steer_applied, "retries": []})
+        if stopped and rec["outcome"] == "ok":
+            rec["outcome"] = "stopped"
+    except Exception as e:
+        # Never a reply that just stops: the person is told, the full error is logged for us.
+        import traceback
+        rec.update(outcome="crash", error=f"{type(e).__name__}: {str(e)[:200]}")
+        trace("ERROR", "chat turn crashed", uid=uid, cid=cid, error=rec["error"], traceback=traceback.format_exc()[-6000:])
+        try:
+            if live["conv"] is not None:
+                live["conv"]["messages"].append(_display_note("error", CRASH_NOTE, _model_id=app_model))
+        except Exception:
+            pass
+        yield _ev({"type": "error", "message": CRASH_NOTE, "detail": "server_error"})
+        yield _ev({"type": "done", "aborted": True, "conv_id": cid, "model_id": app_model})
     finally:
+        rec.update(ms=int((time.time() - started) * 1000), in_tokens=in_tokens, out_tokens=out_tokens,
+                   closed_early=not live["saved"] and rec["outcome"] != "crash")
+        trace("WARNING" if rec["outcome"] not in ("ok", "stopped") else "INFO", "chat turn", **rec)
         # Synchronous on purpose: this also runs when the person closed the tab (the request was cancelled), where
         # awaiting isn't reliable. The answer so far is kept, and the chat is released at once (not after the lease).
         try:
