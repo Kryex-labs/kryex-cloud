@@ -14,3 +14,5 @@ create table if not exists kryex.user_api_keys (
     last_used_at timestamptz
 );
 create index if not exists user_api_keys_user on kryex.user_api_keys (user_id, created_at);
+
+revoke all on kryex.user_api_keys from anon, authenticated;

@@ -35,3 +35,6 @@ create table if not exists kryex.chat_search_usage (
     count   integer not null default 0,
     primary key (user_id, day)
 );
+
+revoke all on kryex.chat_conversations from anon, authenticated;
+revoke all on kryex.chat_search_usage from anon, authenticated;
