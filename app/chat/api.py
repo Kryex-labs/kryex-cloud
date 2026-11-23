@@ -237,6 +237,18 @@ def save_key(body: dict, user: dict = Depends(chat_user)):
                                 (body or {}).get("models"), (body or {}).get("label") or "")
 
 
+@router.post("/v1/chat/keys/openrouter")
+def connect_openrouter(body: dict, user: dict = Depends(chat_user)):
+    """Connect OpenRouter from the web {code, code_verifier}: the one-time code from openrouter.ai/auth is exchanged
+    here (the key is made on the person's OpenRouter account and saved sealed to theirs; it never goes back to the
+    browser). Answers {ok, key: <listing without the key>, models}."""
+    from . import engine as _engine
+    with _db() as con:
+        saved = _ownkey.connect_openrouter(con, user, (body or {}).get("code"), (body or {}).get("code_verifier"))
+    _engine.trace("INFO", "openrouter connected", uid=user["sub"], key_id=saved["id"], models=len(saved["models"]))
+    return {"ok": True, "key": saved, "models": [f"own:{saved['id']}:{m}" for m in saved["models"]]}
+
+
 @router.post("/v1/chat/keys/models")
 def provider_models(body: dict, user: dict = Depends(chat_user)):
     """The provider's model list for a key being added (helps picking; the key isn't stored by this call)."""

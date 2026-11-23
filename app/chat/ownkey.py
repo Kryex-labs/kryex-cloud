@@ -250,6 +250,101 @@ def _mark_cache(messages: list, tail: bool = True) -> list:
     return out
 
 
+# ── Connect OpenRouter (web Chat): OAuth with PKCE ─────────────────────────────────────────────────────────────────
+# The browser makes the code_verifier, sends the person to openrouter.ai/auth and comes back with a one-time code
+# (openrouter.ai/docs/use-cases/oauth-pkce, read 2026-11-23). The code + verifier come here and the exchange happens
+# on Kryex's servers: the key is created on the PERSON's OpenRouter account (they pay OpenRouter directly), goes
+# straight into kryex.user_api_keys sealed with their data key, and never reaches the browser, a URL or a log --
+# OpenRouter's own advice is to keep the key server-side, never in browser storage. A starter set of models is picked
+# from OpenRouter's public model list (one current flagship per lab); the person changes it in Settings > Models.
+OPENROUTER_EXCHANGE_URL = "https://openrouter.ai/api/v1/auth/keys"
+CONNECT_LABEL = "OpenRouter · connected on the web"
+_PKCE_RE = re.compile(r"^[A-Za-z0-9._~-]{8,512}$")
+# (family, pattern): the newest model of each family on OpenRouter's list (by its `created` date). Ids with a ":"
+# variant (":free", ":thinking") are left out.
+_OR_FAMILIES = [
+    ("claude-sonnet", re.compile(r"^anthropic/claude-(sonnet-[0-9][0-9.]*|[0-9][0-9.]*-sonnet)$")),
+    ("claude-opus", re.compile(r"^anthropic/claude-(opus-[0-9][0-9.]*|[0-9][0-9.]*-opus)$")),
+    ("gpt", re.compile(r"^openai/gpt-[0-9]+(\.[0-9]+)?$")),
+    ("gemini-pro", re.compile(r"^google/gemini-[0-9][0-9.]*-pro$")),
+    ("gemini-flash", re.compile(r"^google/gemini-[0-9][0-9.]*-flash$")),
+    ("deepseek", re.compile(r"^deepseek/deepseek-(chat|v[0-9][0-9.]*)(-[0-9a-z.]+)?$")),
+    ("grok", re.compile(r"^x-ai/grok-[0-9][0-9.]*$")),
+]
+# Used only when OpenRouter's list can't be read at all.
+_OR_FALLBACK = ["anthropic/claude-sonnet-4.5", "openai/gpt-5", "google/gemini-2.5-pro", "google/gemini-2.5-flash",
+                "deepseek/deepseek-chat-v3.1", "x-ai/grok-4"]
+
+
+def openrouter_default_models(catalogue: dict | None = None) -> list:
+    """One current model per family from OpenRouter's public list, in the families' order."""
+    if catalogue is None:
+        from .. import gateway as _gw
+        catalogue = _gw._openrouter_catalogue() or {}
+        if not catalogue:
+            try:
+                _gw._refresh_openrouter()                  # cold: read it now (public list, no key, ~1 s)
+            except Exception:
+                pass
+            catalogue = _gw._OPENROUTER.get("data") or {}
+    picked = []
+    for _fam, rx in _OR_FAMILIES:
+        best, best_t = None, -1.0
+        for mid, e in (catalogue or {}).items():
+            if ":" in mid or not rx.match(mid):
+                continue
+            try:
+                t = float((e or {}).get("created") or 0)
+            except (TypeError, ValueError):
+                t = 0.0
+            if t > best_t or (t == best_t and best is not None and mid > best):
+                best, best_t = mid, t
+        if best:
+            picked.append(best)
+    return _clean_models(picked) or list(_OR_FALLBACK)
+
+
+def openrouter_exchange(code: str, verifier: str) -> str:
+    """The key for a one-time code (raises HTTPException with a plain reason). Never logs the code or the key."""
+    try:
+        r = requests.post(OPENROUTER_EXCHANGE_URL, timeout=20, allow_redirects=False,
+                          json={"code": code, "code_verifier": verifier, "code_challenge_method": "S256"})
+    except requests.RequestException as e:
+        log.warning("openrouter connect: exchange unreachable: %s", e.__class__.__name__)
+        raise HTTPException(502, detail={"code": "openrouter_unreachable",
+                                         "message": "OpenRouter didn't answer. Try connecting again in a moment."})
+    if r.status_code != 200:
+        log.warning("openrouter connect: exchange refused (%s)", r.status_code)
+        if r.status_code in (400, 401, 403):
+            raise HTTPException(400, detail={"code": "openrouter_code_invalid",
+                                             "message": "That OpenRouter sign-in expired or was already used. Connect again."})
+        raise HTTPException(502, detail={"code": "openrouter_failed",
+                                         "message": "OpenRouter couldn't finish connecting. Try again in a moment."})
+    try:
+        key = str((r.json() or {}).get("key") or "").strip()
+    except Exception:
+        key = ""
+    if not key:
+        raise HTTPException(502, detail={"code": "openrouter_failed",
+                                         "message": "OpenRouter couldn't finish connecting. Try again in a moment."})
+    return key
+
+
+def connect_openrouter(con, user: dict, code: str, verifier: str) -> dict:
+    """Exchange the code, save the key to the account with the starter models, and drop any earlier key connected
+    this way (connecting again replaces it). Returns the saved key's listing (never the key)."""
+    _refuse_if_off(user)
+    code, verifier = str(code or "").strip(), str(verifier or "").strip()
+    if not _PKCE_RE.match(code) or not _PKCE_RE.match(verifier):
+        raise HTTPException(400, detail={"code": "openrouter_code_invalid",
+                                         "message": "That OpenRouter sign-in didn't come back complete. Connect again."})
+    key = openrouter_exchange(code, verifier)
+    saved = save_key(con, user, "openrouter", key, openrouter_default_models(), CONNECT_LABEL)
+    con.run("delete from kryex.user_api_keys where user_id = cast(:u as uuid) and provider = 'openrouter' "
+            "and label = :l and id <> cast(:k as uuid)", u=user["sub"], l=CONNECT_LABEL, k=saved["id"])
+    return saved
+
+
 # ── a model step with the person's own key ──────────────────────────────────────────────────────────────────────────
 def is_own(model: str) -> bool:
     return str(model or "").startswith(("own:", "byo:"))
