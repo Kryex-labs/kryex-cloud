@@ -13,7 +13,7 @@ create table if not exists kryex.chat_conversations (
     archived          boolean     not null default false,
     deleted_at        timestamptz,
     message_count     integer     not null default 0,
-    origin            text        not null default 'chat',   -- chat | web_machine (an earlier chat brought over)
+    origin            text        not null default 'chat',   -- chat | web_machine | desktop (an earlier chat brought over)
     legacy_ref        text        not null default '',       -- web_machine: that machine conversation's id
     running_until     timestamptz,                           -- a turn holds the conversation until then (a lease)
     stop_requested_at timestamptz,                           -- Stop pressed (any instance sees it)

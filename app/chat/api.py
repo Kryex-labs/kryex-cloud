@@ -16,6 +16,7 @@ from __future__ import annotations
 import base64
 import binascii
 import json
+import os
 import re
 import time
 import uuid
@@ -24,6 +25,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import Response
 
 from .auth import chat_user
+from . import artifacts as _arts
 from . import index as _index
 from . import ownkey as _ownkey
 from . import rpc as _rpc
@@ -308,6 +310,13 @@ def _clean_import_message(m: dict) -> dict | None:
     return out
 
 
+@router.get("/v1/chat/status")
+def chat_status(user: dict = Depends(chat_user)):
+    """Whether the desktop app's Chat tab uses this service (the same chats as the web). A switch here
+    (KRYEX_CHAT_DESKTOP=on), off by default: a desktop release changes nothing until it is turned on."""
+    return {"desktop": str(os.environ.get("KRYEX_CHAT_DESKTOP") or "").strip().lower() in ("1", "on", "true", "yes")}
+
+
 @router.get("/v1/chat/imported")
 def imported_refs(user: dict = Depends(chat_user)):
     """Which earlier machine chats are already here (the web broker imports the rest, once each)."""
@@ -317,11 +326,13 @@ def imported_refs(user: dict = Depends(chat_user)):
 
 @router.post("/v1/chat/import")
 def import_chat(body: dict, user: dict = Depends(chat_user)):
-    """An earlier chat from the person's cloud machine, brought into Chat so it can be continued with its context.
-    The web broker reads it from the machine's own copy (only the broker can) and sends {legacy_ref, title, messages}
-    (messages in the desktop's own format, or plain {role, text}). Importing the same one again returns the chat it
+    """An earlier chat brought into Chat so it can be continued with its context: from the person's cloud machine (the
+    web broker reads it from the machine's own copy and sends {legacy_ref, title, messages}) or from their computer
+    (the desktop app copies its chats once, origin "desktop", with their artifacts: [{id, title, versions: [html]}]).
+    Messages are in the desktop's own format, or plain {role, text}. Importing the same one again returns the chat it
     already became."""
     body = body or {}
+    origin = "desktop" if body.get("origin") == "desktop" else "web_machine"
     ref = re.sub(r"[^A-Za-z0-9_-]", "", str(body.get("legacy_ref") or ""))[:64]
     if not ref:
         raise HTTPException(400, "legacy_ref is required")
@@ -340,13 +351,16 @@ def import_chat(body: dict, user: dict = Depends(chat_user)):
         if hit:
             return {**_rpc.row_view(_index.get(con, uid, hit)), "imported": False}
         meta = _index.create(con, uid, user.get("org_id"), title=str(body.get("title") or "Earlier chat")[:200],
-                             origin="web_machine", legacy_ref=ref, title_source="auto")
+                             origin=origin, legacy_ref=ref, title_source="auto")
     cid = meta["id"]
     conv = _store.load_conv(uid, cid)
     conv["id"] = cid
     conv["messages"] = msgs
     conv["model_id"] = str(body.get("model_id") or "")[:200]
-    conv["imported_from"] = {"provider": "kryex-web-machine", "ref": ref}
+    conv["imported_from"] = {"provider": "kryex-desktop" if origin == "desktop" else "kryex-web-machine", "ref": ref}
+    for a in (body.get("artifacts") or [])[:100] if isinstance(body.get("artifacts"), list) else []:
+        if isinstance(a, dict):
+            _arts.restore(uid, cid, str(a.get("id") or ""), str(a.get("title") or ""), a.get("versions") or [])
     from . import engine as _engine
     _engine._close_open_calls(conv, "[Not run.]")
     _store.save_conv(uid, cid, conv)

@@ -78,6 +78,24 @@ def save(uid: str, cid: str, title: str, html: str, artifact_id: str | None = No
     return {"id": artifact_id, "title": meta["title"], "version": n, "versions": len(meta["versions"])}
 
 
+def restore(uid: str, cid: str, artifact_id: str, title: str, versions: list) -> bool:
+    """A chat copied from a computer keeps its artifacts under their own ids (the cards in its messages name them):
+    every version, oldest first. False (nothing written) for a bad id, an id already here or no usable version."""
+    if not valid_id(artifact_id) or _read_meta(uid, cid, artifact_id):
+        return False
+    good = [h for h in versions if isinstance(h, str) and h.strip() and len(h) <= MAX_ARTIFACT_CHARS][:50]
+    if not good:
+        return False
+    now = time.time()
+    meta = {"id": artifact_id, "title": (str(title or "").strip() or "Artifact")[:MAX_TITLE_CHARS], "created": now,
+            "updated": now, "versions": []}
+    for n, h in enumerate(good, 1):
+        _store.put_obj(uid, cid, f"a/{artifact_id}/v{n}.html", h.encode("utf-8"), "text/html; charset=utf-8")
+        meta["versions"].append({"n": n, "ts": now, "chars": len(h), "note": "", "tool_id": ""})
+    _write_meta(uid, cid, meta)
+    return True
+
+
 def read(uid: str, cid: str, artifact_id: str, version: int | None = None) -> dict:
     """{"id", "title", "version", "versions", "html"}; raises ValueError."""
     meta = _read_meta(uid, cid, artifact_id)
