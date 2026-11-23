@@ -221,8 +221,62 @@ def _fit(out: list, pinned: list | None = None) -> list:
     return keep
 
 
-def _system(uid: str, cid: str, ui_language: str) -> str:
+# ── who the person is, and the rules they work under (the desktop's own sections and words) ─────────────────────────
+ORG_INSTRUCTIONS_MAX = 8000          # kryex_org_content._INSTRUCTIONS_PROMPT_MAX
+GLOBAL_INSTRUCTIONS_MAX = 8000       # code_agent._PROJECT_INSTRUCTIONS_MAX_CHARS
+PROFILE_INSTRUCTIONS_MAX = 4000      # kryex_account.user_profile_prompt
+_REPLY_STYLE = {"concise": "Keep replies short and direct: the answer first, no preamble, no recap; detail only when asked.",
+                "detailed": "Give thorough replies: explain the reasoning, the trade-offs and the next steps."}
+
+
+def person_sections(con, uid: str, global_text: str = "") -> str:
+    """The organization's instructions (set by its admin), the person's standing instructions from their computer
+    (the desktop's Settings > Memory, sent with the turn) and Settings > Account's "about you" -- in that order and in the
+    desktop's own words (kryex_org_content.instructions_prompt, code_agent._global_instructions_prompt,
+    kryex_account.user_profile_prompt), so a chat behaves the same wherever it runs. Read once per turn."""
+    r = con.run("""select p.org_id, p.full_name, p.display_name, p.work_role, p.instructions,
+                          coalesce(p.settings->'profile'->>'reply_style', '')
+                     from kryex.profiles p where p.user_id = cast(:u as uuid)""", u=uid)
+    org_id, name, call, work, instr, style = (r[0] if r else (None, "", "", "", "", ""))
+    out = ""
+    if org_id:
+        o = con.run("select content from kryex.org_instructions where org_id = cast(:o as uuid)", o=str(org_id))
+        text = ((o[0][0] if o else "") or "").strip()
+        if text:
+            out += ("\n\n## Your organization's instructions\n"
+                    "Set by your organization's admin for everyone using Kryex there. Follow them, within your other rules. "
+                    "If the user's own instructions conflict with these, these come first.\n\n" + text[:ORG_INSTRUCTIONS_MAX])
+    g = str(global_text or "")
+    if g.strip():
+        if len(g) > GLOBAL_INSTRUCTIONS_MAX:
+            g = g[:GLOBAL_INSTRUCTIONS_MAX] + "\n\n[...truncated, the real file is longer than this]"
+        out += "\n\n## Global instructions (every repo)\nThe user's own standing conventions — follow them everywhere:\n" + g
+    name, call, work, instr = [(x or "").strip() for x in (name, call, work, instr)]
+    if work.startswith("Other: "):
+        work = work[len("Other: "):].strip()          # their own words, not the word "Other"
+    elif work == "Other":
+        work = ""
+    style_line = _REPLY_STYLE.get((style or "").strip(), "")
+    if name or call or work or instr or style_line:
+        lines = ["\n\n## About the user"]
+        if name:
+            lines.append(f"- Name: {name}")
+        if call:
+            lines.append(f"- Call them: {call}")
+        if work:
+            lines.append(f"- Their work: {work}")
+        if style_line:
+            lines.append(f"- How they want replies: {style_line}")
+        if instr:
+            lines.append("\nTheir instructions for Kryex (follow them, within your other rules):\n" + instr[:PROFILE_INSTRUCTIONS_MAX])
+        out += "\n".join(lines)
+    return out
+
+
+def _system(uid: str, cid: str, ui_language: str, about: str = "") -> str:
     s = SYSTEM + f"\nToday is {time.strftime('%A, %d %B %Y', time.gmtime())} (UTC).\n"
+    if about:
+        s += about.lstrip("\n") + "\n"
     if ui_language and ui_language != "en-US":
         s += f"The person reads Kryex in {ui_language}: answer in that language unless they write in another one.\n"
     note = _arts.summary(uid, cid)
@@ -393,6 +447,11 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
             conv["messages"].append(umsg)
         conv["model_id"], conv["model_key"] = app_model, model_key
         await run_in_threadpool(_store.save_conv, uid, cid, conv)
+        try:      # read once: the same instructions for every step of this turn (the prompt stays cacheable)
+            about = await run_in_threadpool(_with_db, lambda con: person_sections(con, uid, str(p.get("global_instructions") or "")))
+        except Exception as e:
+            log.warning("chat: instructions unavailable (%s)", type(e).__name__)
+            about = ""
         last_sig, repeats = None, 0
         while True:
             if await run_in_threadpool(_with_db, lambda con: _index.stop_requested(con, uid, cid)):
@@ -414,7 +473,7 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
                 steer_applied.append(s["id"])
                 yield _ev({"type": "steer_applied", "id": s["id"], "text": s["text"], "msg_id": s["id"]})
             body = {"model": model_key, "stream": True, "stream_options": {"include_usage": True},
-                    "messages": [{"role": "system", "content": _system(uid, cid, str(p.get("ui_language") or ""))}]
+                    "messages": [{"role": "system", "content": _system(uid, cid, str(p.get("ui_language") or ""), about)}]
                     + _wire(uid, conv),
                     "tools": _tools.TOOL_DEFS, "kryex_surface": "chat", "kryex_session": cid, "kryex_thinking": "show"}
             if effort:
