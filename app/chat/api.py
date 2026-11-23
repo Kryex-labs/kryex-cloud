@@ -57,9 +57,12 @@ async def chat_rpc(path: str, request: Request, user: dict = Depends(chat_user))
 
 # ── files ───────────────────────────────────────────────────────────────────────────────────────────────────────────
 def _kind(name: str, mime: str) -> str:
+    from . import docs as _docs
     low = name.lower()
     if mime in _IMAGE:
         return "image"
+    if _docs.is_doc(name):
+        return "doc"                                     # Word / Excel / PowerPoint: their text is read (docs.py)
     if mime == "application/pdf" or low.endswith(".pdf"):
         return "pdf"
     if mime.startswith("text/") or any(low.endswith(e) for e in _TEXT_EXT) or mime in ("application/json", "application/xml"):
@@ -83,8 +86,18 @@ def attach_file(cid: str, body: dict, user: dict = Depends(chat_user)):
     if len(data) > FILE_MAX:
         raise HTTPException(413, f"That file is too big ({len(data) // 1024 // 1024} MB; the limit is {FILE_MAX // 1024 // 1024} MB).")
     kind = _kind(name, mime)
+    from . import docs as _docs
+    if not kind and _docs.ext_of(name) in _docs.OLD:
+        old = _docs.ext_of(name)
+        raise HTTPException(415, f"That's an older {old} file. Save it as {_docs.OLD[old]} and attach it again.")
     if not kind:
-        raise HTTPException(415, "Chat can read images, PDFs and text or code files. For other files, use the Code tab.")
+        raise HTTPException(415, "Chat can read images, PDFs, Word, Excel, PowerPoint and text or code files. For "
+                                 "other files, use the Code tab.")
+    if kind == "doc":
+        try:
+            _docs.extract(data, name)                    # refused now if it can't be read, not later in a reply
+        except _docs.DocError as e:
+            raise HTTPException(415, f"Kryex can't read that file: {e}.")
     if kind == "text":
         try:
             data.decode("utf-8")

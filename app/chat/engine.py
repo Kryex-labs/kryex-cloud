@@ -272,6 +272,16 @@ def build_user_message(uid: str, conv: dict, p: dict) -> dict:
         elif f.get("kind") == "pdf":
             pdfs.append(f["id"])
             extra.append(f"[Attached PDF: {_tools.upload_name(f)}]")
+        elif f.get("kind") == "doc":
+            from . import docs as _docs
+            raw = _store.get_obj(uid, cid, f"f/{f['id']}")
+            try:
+                text = _docs.extract(raw or b"", f["name"])
+                cut = len(text) > ATTACH_TEXT_MAX
+                extra.append(f"[Attached {_docs.KINDS.get(_docs.ext_of(f['name']), 'document')}: {_tools.upload_name(f)}]\n"
+                             f"{text[:ATTACH_TEXT_MAX]}" + ("\n[…cut here; read the rest with read_file]" if cut else ""))
+            except _docs.DocError as e:
+                extra.append(f"[Attached: {f['name']} — it couldn't be read ({e}); say so if it matters.]")
         else:
             raw = _store.get_obj(uid, cid, f"f/{f['id']}")
             text = raw.decode("utf-8", errors="replace") if raw is not None else ""

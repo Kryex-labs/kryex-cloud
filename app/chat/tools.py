@@ -423,6 +423,13 @@ def read_file(uid: str, conv: dict, args: dict) -> str:
     if f:
         if f.get("kind") in ("image", "pdf"):
             return f"[{f['name']} was shown to you with the message it came with.]"
+        if f.get("kind") == "doc":
+            from . import docs as _docs
+            raw = _store.get_obj(uid, conv["id"], f"f/{f['id']}")
+            try:
+                return _docs.extract(raw or b"", f["name"])
+            except _docs.DocError as e:
+                raise ToolError(f"{f['name']} couldn't be read: {e}")
         raw = _store.get_obj(uid, conv["id"], f"f/{f['id']}")
         if raw is None:
             raise ToolError("that file isn't available any more")
