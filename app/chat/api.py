@@ -268,6 +268,21 @@ def connect_openrouter(body: dict, user: dict = Depends(chat_user)):
     return {"ok": True, "key": saved, "models": [f"own:{saved['id']}:{m}" for m in saved["models"]]}
 
 
+@router.post("/v1/chat/keys/test")
+def test_key(body: dict, user: dict = Depends(chat_user)):
+    """Does a key work? {key_id} for one saved to the account (opened here), or {provider, key} for one being added.
+    Answers {ok, error?}; the key is never returned or logged."""
+    _ownkey._refuse_if_off(user)
+    b = body or {}
+    kid = str(b.get("key_id") or "")
+    if kid:
+        if not _uuid_ok(kid):
+            raise HTTPException(404, "Key not found")
+        with _db() as con:
+            return _ownkey.test_saved(con, user, kid)
+    return _ownkey.test_key(str(b.get("provider") or ""), str(b.get("key") or ""))
+
+
 @router.post("/v1/chat/keys/models")
 def provider_models(body: dict, user: dict = Depends(chat_user)):
     """The provider's model list for a key being added (helps picking; the key isn't stored by this call)."""

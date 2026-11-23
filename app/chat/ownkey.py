@@ -429,6 +429,28 @@ def complete(request, body: dict, user: dict, spec: dict):
     return _gw._brain_gate(resp, brain_ctx)
 
 
+def test_key(provider: str, key: str) -> dict:
+    """Does this key work? {ok, error?}. A call that needs a valid key: OpenRouter's own key check (its model list is
+    public and answers any key), else the provider's model list (which needs one). Never logs or returns the key."""
+    provider = str(provider or "").strip().lower()
+    if provider not in PROVIDERS or not str(key or "").strip():
+        return {"ok": False, "error": "Kryex Chat can't check that provider here."}
+    if provider == "openrouter":
+        try:
+            r = requests.get("https://openrouter.ai/api/v1/key", timeout=10, headers={"Authorization": f"Bearer {key}"})
+        except requests.RequestException:
+            return {"ok": False, "error": "OpenRouter didn't answer. Try again in a moment."}
+        return {"ok": True} if r.status_code == 200 else {"ok": False, "error": "OpenRouter didn't accept that key."}
+    ids = list_provider_models(provider, key)
+    return {"ok": True} if ids else {"ok": False, "error": f"{PROVIDERS[provider][0]} didn't accept that key (or listed no models)."}
+
+
+def test_saved(con, user: dict, kid: str) -> dict:
+    """test_key for a key saved to the account, opened here (the browser never has it)."""
+    provider, key = _open_saved(con, user, kid)
+    return test_key(provider, key)
+
+
 def list_provider_models(provider: str, key: str) -> list:
     """The provider's own model list, to help the person pick (best effort; never stored)."""
     if provider not in PROVIDERS:
