@@ -10,6 +10,9 @@ cards) and an organization's rules (app/tool_caps.py, app/brain.py) judge them t
                       chat in cloud storage, never on a computer
     create_document   a Word, Excel, PowerPoint or PDF file laid out from what the model gives (makedocs.py; no code
                       runs), kept with the chat like a written file and shown as a file card to open and download
+    update_working_notes
+                      this chat's working notes (the desktop's tool): kept word for word when a very long chat's start
+                      is left out, shown and editable in the Memory pane
 
 Reading a link is SSRF-safe: http(s) only, ports 80/443, every address the name resolves to must be public, and the
 connection goes to the address that was checked (pinned), so a name that changes its answer can't reach anything
@@ -156,6 +159,17 @@ TOOL_DEFS = [
                         "bullets": {"type": "array", "items": {"type": "string"}},
                         "notes": {"type": "string", "description": "Speaker notes"}}}}},
         ["path"]),
+    _fn("update_working_notes",
+        "Keep this conversation's working notes: the durable memory of a LONG task. When a conversation grows very "
+        "long, its oldest turns are left out of what you see; these notes are carried over word for word every time, "
+        "so whatever you write here is never lost or paraphrased. Use it for long tasks (many steps, likely to run "
+        "long): write the goal, the person's constraints and decisions (in their words when short), key facts you "
+        "found, what's done, what's next, open questions. Update it after a milestone, a new decision or a new "
+        "constraint -- not after every step. Each call REPLACES the notes: resend all of them. Skip it for small tasks.",
+        {"notes": {"type": "string", "description": "The FULL notes, markdown, under ~6000 characters. Short headed "
+                                                     "sections (Goal / Constraints / Decisions / Key facts / Done / Next / "
+                                                     "Open questions)."}},
+        ["notes"]),
     _fn("read_file",
         "Read a file in this chat: one the person attached (its path starts with " + UPLOAD_PREFIX + ", as named in "
         "their message) or one you wrote with write_file or create_document. Images and PDFs they attached were "
@@ -519,7 +533,27 @@ def read_file(uid: str, conv: dict, args: dict) -> str:
     return text[:READ_FILE_MAX_CHARS] + ("\n[…cut: the file is longer]" if len(text) > READ_FILE_MAX_CHARS else "")
 
 
-# ── running one call ────────────────────────────────────────────────────────────────────────────────────────────────
+# ── working notes (the desktop's _exec_update_working_notes) ───────────────────────────────────────────────────────
+MAX_WORKING_NOTES_CHARS = 8000
+
+
+def update_working_notes(conv: dict, args: dict) -> tuple[str, bool, dict | None]:
+    notes = args.get("notes")
+    if not isinstance(notes, str) or not notes.strip():
+        return ("[Bad arguments for update_working_notes] 'notes' must be the full notes as non-empty markdown text. "
+                "Resend all of them."), True, None
+    notes = notes.strip()
+    cut = len(notes) > MAX_WORKING_NOTES_CHARS
+    if cut:
+        notes = notes[:MAX_WORKING_NOTES_CHARS].rstrip()
+    conv["working_notes"] = notes
+    conv.pop("notes_edited", None)              # the model's own notes are the current ones now
+    return (("[Working notes saved" + (f" -- cut to {MAX_WORKING_NOTES_CHARS} characters, keep them tighter" if cut else "")
+             + ". They are kept word for word even when the start of a long chat is left out; keep them current when "
+               "decisions change.]"), False, {"type": "working_notes_update", "notes": notes})
+
+
+# ── running one call ────────────────────────────────────────────────────────────────────────────────────────────────────
 def run(uid: str, conv: dict, name: str, args: dict, tool_id: str) -> tuple[str, bool, dict | None]:
     """-> (result text for the model, is_error, an extra event for the app or None). The result text is the
     desktop's own for the same tool, so the app's tool row reads the same."""
@@ -569,6 +603,8 @@ def run(uid: str, conv: dict, name: str, args: dict, tool_id: str) -> tuple[str,
             return write_file(uid, conv, args), False, None
         if name == "create_document":
             return create_document(uid, conv, args), False, None
+        if name == "update_working_notes":
+            return update_working_notes(conv, args)
         if name == "read_file":
             return read_file(uid, conv, args), False, None
         return f"[Unknown tool] {name} isn't available in Chat.", True, None

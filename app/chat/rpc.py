@@ -490,11 +490,32 @@ def memory_state(user, p):
             last_in = int(t["input_tokens"]); break
     return {"conv_id": cid, "active_turn_count": len(msgs), "pinned_count": len(pinned_texts), "pinned_total": len(pins),
             "pinned_texts": pinned_texts, "compression_rounds": 0, "compression_history": [], "has_summary": False,
-            "summary_text": "", "summary_tokens_est": 0, "working_notes": "", "last_usage_input": last_in,
+            "summary_text": "", "summary_tokens_est": 0, "working_notes": str(conv.get("working_notes") or ""),
+            "last_usage_input": last_in,
             "effective_window": 0, "window_state": "uncharted", "window_authoritative": False, "observed_max": 0,
             "observed_min_failure": None, "static_prior": 0, "cloud_chat": True,
             "breakdown": {"model_window": 0, "total_used": last_in, "active_tokens": last_in, "pinned_tokens": 0,
                           "summary_tokens": 0}}
+
+
+def memory_edit_notes(user, p):
+    """The person replaces this chat's working notes in the Memory pane (the desktop's /code/memory/edit_notes):
+    '' clears them; Kryex is told with their next message."""
+    from . import tools as _t
+    uid, cid = user["sub"], _cid(p)
+    row = _row_or_none(uid, cid) if cid else None
+    if not row:
+        return _err(404, "No such conversation")
+    if row.get("running"):      # the running turn rewrites the chat when it saves: edit once it has finished
+        return _err(409, "Kryex is working in this chat. Edit the notes when it finishes.")
+    notes = str(p.get("notes") or "").strip()
+    if len(notes) > _t.MAX_WORKING_NOTES_CHARS:
+        return _err(400, f"Notes too long ({len(notes)} characters, max {_t.MAX_WORKING_NOTES_CHARS}).")
+    conv = _store.load_conv(uid, cid)
+    conv["working_notes"] = notes
+    conv["notes_edited"] = True
+    _store.save_conv(uid, cid, conv)
+    return {"saved": True, "working_notes": notes}
 
 
 def memory_compact(user, p):
@@ -900,7 +921,7 @@ SYNC = {
     "code/artifact/save_user": artifact_save_user, "code/file/read": file_read,
     "code/memory/pin": memory_pin, "code/memory/state": memory_state, "code/memory/compact": memory_compact,
     "code/memory/compact-status": memory_compact_status, "code/files/raw": files_raw, "code/search": search,
-    "code/files/preview": files_preview, "code/files/image": files_image,
+    "code/files/preview": files_preview, "code/files/image": files_image, "code/memory/edit_notes": memory_edit_notes,
     "account/rating-config": account_rating_config, "account/rating-comment": account_rating_comment,
     "account/request-access": account_request_access, "account/limits": account_limits,
     "account/feedback": account_feedback,

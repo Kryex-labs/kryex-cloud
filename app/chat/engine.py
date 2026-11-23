@@ -164,7 +164,8 @@ def _wire(uid: str, conv: dict) -> list:
         else:
             out.append(msg)
     pins = set(conv.get("pinned_ids") or [])
-    out = _fit(out, [_text_of(m.get("content")) for m in conv.get("messages") or [] if m.get("_id") in pins])
+    out = _fit(out, [_text_of(m.get("content")) for m in conv.get("messages") or [] if m.get("_id") in pins],
+               str(conv.get("working_notes") or ""))
     # every tool call answered (a crash between a call and its result would make the next request invalid)
     fixed: list = []
     for i, w in enumerate(out):
@@ -194,9 +195,10 @@ def _size(m: dict) -> int:
     return n + sum(len(str((t.get("function") or {}).get("arguments") or "")) for t in m.get("tool_calls") or [])
 
 
-def _fit(out: list, pinned: list | None = None) -> list:
+def _fit(out: list, pinned: list | None = None, notes: str = "") -> list:
     """Keep the newest part of a very long conversation, starting at one of the person's messages (never in the middle
-    of a tool call and its result), with a note that the start was left out -- and what the person pinned, always."""
+    of a tool call and its result), with a note that the start was left out -- and what the person pinned and the
+    working notes, always (the desktop carries both over its compression the same way)."""
     total = sum(_size(m) for m in out)
     if total <= CONTEXT_MAX_CHARS:
         return out
@@ -215,7 +217,8 @@ def _fit(out: list, pinned: list | None = None) -> list:
     kept = json.dumps(keep, ensure_ascii=False)
     lost_pins = [t for t in (pinned or []) if t and t[:200] not in kept]
     note = {"type": "text", "text": _CUT_NOTE + ("\n[Messages the person pinned, from the part left out:]\n"
-                                                 + "\n---\n".join(t[:4000] for t in lost_pins) if lost_pins else "")}
+                                                 + "\n---\n".join(t[:4000] for t in lost_pins) if lost_pins else "")
+            + (f"\n[Your working notes for this conversation (kept word for word):]\n{notes}" if notes.strip() else "")}
     c = first["content"]
     keep[0] = {**first, "content": [note] + (c if isinstance(c, list) else [{"type": "text", "text": str(c or "")}])}
     return keep
@@ -444,6 +447,13 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
                 conv["messages"].append(umsg)
         else:
             umsg = await run_in_threadpool(build_user_message, uid, conv, p)
+            if conv.pop("notes_edited", None):
+                # The person edited the working notes in the Memory pane: told once, with this message (the desktop's
+                # _take_person_edited_notes words), never shown in the bubble.
+                notes = str(conv.get("working_notes") or "").strip()
+                told = ("[The person edited your working notes. These are the notes now (they replace yours; follow "
+                        "them):\n" + (notes or "(the person cleared them)") + "]")
+                umsg["_extra"] = ((umsg.get("_extra") or "") + "\n\n" + told).strip()
             conv["messages"].append(umsg)
         conv["model_id"], conv["model_key"] = app_model, model_key
         await run_in_threadpool(_store.save_conv, uid, cid, conv)
