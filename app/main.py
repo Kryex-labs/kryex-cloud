@@ -974,6 +974,89 @@ def license_exchange(body: ExchangeBody | None = None,
     }
 
 
+@app.post("/v1/web/chat-signin")
+async def web_chat_signin(request: Request, user: dict = Depends(verify_supabase_user)):
+    """Kryex on the web, Chat: the person signed in in their browser and no machine starts (Chat runs on Kryex Cloud,
+    app/chat). Until now a person's first sign-in ran inside their machine's /license/exchange; with no machine, the
+    broker calls this instead, with the person's own Supabase session (Authorization: verify_supabase_user creates the
+    account exactly as for any first sign-in: invites, the free plan, blocked emails) and its signature over the
+    device id (X-Kryex-Broker: only the broker holds that key). The same sign-in steps then run, in the same order, for
+    the browser's network as reported by the broker (web presence): network block, the sign-in flood guard, Require
+    SSO, a device signed out of this session, the free plan's first-sign-in decision, the device record, a revoked
+    device, the audit event the anomaly detectors read, and the welcome / new-device emails. No licence is issued."""
+    from starlette.concurrency import run_in_threadpool
+    from .web_github import broker_user
+    b = await broker_user(request)
+    if b["user_id"] != user["user_id"]:
+        raise HTTPException(403, "This sign-in doesn't match the signed-in person.")
+    device_id = str(b["device_id"] or "").strip()[:128]
+    if not device_id:
+        raise HTTPException(400, "device_id is required")
+
+    def _run() -> dict:
+        from . import free_access as _free_access, free_guard as _free_guard, web_client as _web_client
+        from . import user_admin as _user_admin, sso as _sso, policy as _policy
+        uid, email = user["user_id"], user.get("email") or ""
+        with db() as con:
+            r = con.run("select org_id from kryex.profiles where user_id = :uid", uid=uid)
+            org_id = str(r[0][0]) if r and r[0][0] else ""
+            ip, age = _web_client.presence(con, uid, device_id)
+            if not ip or age > _web_client.EXCHANGE_WINDOW_S:
+                raise HTTPException(403, "Open app.kryexlabs.com in your browser to sign in.")
+            if _user_admin.network_blocked(db, ip):
+                raise HTTPException(403, _web_client.NETWORK_BLOCKED)
+            _free_guard.check_signin(con, ip)
+            sid = str(user.get("session_id") or "")
+            msg = _sso.sso_gate(con, uid, sid)
+            if msg:
+                raise HTTPException(403, msg)
+            so = con.run("select signed_out_session from kryex.devices where user_id = :uid and device_id = :did",
+                         uid=uid, did=device_id)
+            if so and so[0][0] and (not sid or sid == so[0][0]):
+                raise HTTPException(401, "This device was signed out of your Kryex account. Sign in again to continue.")
+            meta = {"label": "Kryex on the web", "platform": "web", "app_version": "web"}
+            first = not con.run("select 1 from kryex.devices where user_id = cast(:u as uuid) limit 1", u=uid)
+            if first:
+                _free_access.prefetch_domain_age(con, email)
+                con.run("select pg_advisory_lock(hashtext('kryex:first-sign-in'))")
+            try:
+                _free_access.on_first_sign_in(con, user, device_id, ip, org_id)
+                is_new_device = _register_device(con, uid, device_id, meta, ip)
+            finally:
+                if first:
+                    try:
+                        con.run("select pg_advisory_unlock(hashtext('kryex:first-sign-in'))")
+                    except Exception:
+                        pass
+            con.run("""update kryex.devices set session_id = nullif(:sid, ''), signed_out_at = null,
+                              signed_out_session = null
+                        where user_id = :uid and device_id = :did""", sid=sid, uid=uid, did=device_id)
+            rv = con.run("select revoked_at from kryex.devices where user_id = :uid and device_id = :did",
+                         uid=uid, did=device_id)
+            if rv and rv[0][0] is not None:
+                try:
+                    _policy.audit_event(con, "user", email, "auth.token_issued.blocked",
+                                        {"device_id": device_id, "ip": ip, "client": "web_chat"},
+                                        org_id=org_id or _policy.DEFAULT_ORG)
+                except Exception:
+                    pass
+                raise HTTPException(403, "This device's access has been revoked by an administrator.")
+            try:
+                _policy.audit_event(con, "user", email, "auth.token_issued",
+                                    {"device_id": device_id, "ip": ip, "label": meta["label"], "client": "web_chat"},
+                                    org_id=org_id or _policy.DEFAULT_ORG)
+            except Exception:
+                pass
+            try:
+                from . import notify as _notify
+                _notify.on_sign_in(con, uid, email, device_id, meta, ip, is_new_device)
+            except Exception:
+                pass
+        return {"ok": True, "new_device": bool(is_new_device)}
+
+    return await run_in_threadpool(_run)
+
+
 @app.get("/license/status")
 def license_status(request: Request):
     """Lightweight LIVE re-check of the kill-switch claim, for the desktop

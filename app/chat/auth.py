@@ -21,7 +21,9 @@ def _web_claims(uid: str, device_id: str) -> dict:
         rows = con.run(_wc.WEB_PRESENCE_SQL, uid=uid, did=device_id)
         prof = con.run("select p.email, p.org_id::text, coalesce((select e.tier from kryex.entitlements e "
                        "where e.user_id = p.user_id limit 1), '') from kryex.profiles p where p.user_id = cast(:u as uuid)", u=uid)
-    if not rows or rows[0][0] != "active":
+    if not rows:
+        raise HTTPException(401, "Sign in again to finish setting up your Kryex account.")
+    if rows[0][0] != "active":
         raise HTTPException(403, "Account suspended")
     email = (prof[0][0] if prof else "") or ""
     if user_admin.is_blocked(db, email):

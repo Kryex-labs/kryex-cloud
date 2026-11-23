@@ -164,11 +164,16 @@ async def broker_user(request: Request) -> dict:
     if not fresh or not hmac.compare_digest(want, mac.lower()):
         raise HTTPException(401, "Invalid broker signature")
 
-    def _active():
+    def _status():
         with db() as con:
             r = con.run("select status from kryex.profiles where user_id = cast(:u as uuid)", u=uid)
-        return bool(r and r[0][0] == "active")
-    if not await anyio.to_thread.run_sync(_active):
+        return r[0][0] if r else None
+    st = await anyio.to_thread.run_sync(_status)
+    if st is None:
+        # Signed in on the web but the account was never set up (its first sign-in didn't finish): signing in again
+        # runs it (/v1/web/chat-signin). The web app answers a 401 by sending the person to sign in.
+        raise HTTPException(401, "Sign in again to finish setting up your Kryex account.")
+    if st != "active":
         raise HTTPException(403, "This Kryex account is not active.")
     return {"user_id": uid, "device_id": device[:64], "body": body}
 
