@@ -149,9 +149,9 @@ def renew_lease(con, uid: str, cid: str) -> None:
 
 def release_lease(con, uid: str, cid: str) -> None:
     """The turn is over. A "Send now" message it never read is dropped here: the app gets the list of the ones it read
-    (done.steer_applied) and sends the rest as the next message, so none is read twice."""
-    con.run("update kryex.chat_conversations set running_until = null, steer = '[]'::jsonb where id = :c "
-            "and user_id = cast(:u as uuid)", c=cid, u=uid)
+    (done.steer_applied) and sends the rest as the next message, so none is read twice. Open approval cards end too."""
+    con.run("update kryex.chat_conversations set running_until = null, steer = '[]'::jsonb, approvals = '{}'::jsonb "
+            "where id = :c and user_id = cast(:u as uuid)", c=cid, u=uid)
 
 
 def request_stop(con, uid: str, cid: str) -> bool:
@@ -202,6 +202,41 @@ def cancel_steer(con, uid: str, cid: str, sid: str) -> bool:
                    "and user_id = cast(:u as uuid) and steer @> cast(:m as jsonb) returning id",
                    s=sid, m=json.dumps([{"id": sid}]), c=cid, u=uid)
     return bool(rows)
+
+
+# ── approval cards: the running turn asks, the person answers (/code/approve) ─────────────────────────────────────
+def open_approval(con, uid: str, cid: str, aid: str) -> bool:
+    """The running turn shows a card and waits; only a card opened here can be answered."""
+    rows = con.run("update kryex.chat_conversations set approvals = approvals || jsonb_build_object(cast(:a as text), "
+                   "jsonb_build_object('state', 'waiting')) where id = :c and user_id = cast(:u as uuid) "
+                   "and running_until > now() returning id", a=aid, c=cid, u=uid)
+    return bool(rows)
+
+
+def decide_approval(con, uid: str, cid: str, aid: str, approved: bool, feedback: str = "") -> bool:
+    """The person's answer to an open card (once; never for someone else's chat or a card that isn't waiting)."""
+    v = json.dumps({"state": "decided", "approved": bool(approved), "feedback": str(feedback or "")[:4000]})
+    rows = con.run("update kryex.chat_conversations set approvals = approvals || jsonb_build_object(cast(:a as text), "
+                   "cast(:v as jsonb)) where id = :c and user_id = cast(:u as uuid) "
+                   "and approvals -> cast(:a as text) ->> 'state' = 'waiting' returning id", a=aid, v=v, c=cid, u=uid)
+    return bool(rows)
+
+
+def take_approval(con, uid: str, cid: str, aid: str) -> dict | None:
+    """The answer, once it's there (and the card is closed); None while it waits."""
+    rows = con.run("update kryex.chat_conversations c set approvals = c.approvals - cast(:a as text) from (select id, "
+                   "approvals -> cast(:a as text) as v from kryex.chat_conversations where id = :c and "
+                   "user_id = cast(:u as uuid) for update) o where c.id = o.id and o.v ->> 'state' = 'decided' "
+                   "returning o.v", a=aid, c=cid, u=uid)
+    if not rows:
+        return None
+    v = _json(rows[0][0]) or {}
+    return {"approved": bool(v.get("approved")), "feedback": str(v.get("feedback") or "")}
+
+
+def close_approval(con, uid: str, cid: str, aid: str) -> None:
+    con.run("update kryex.chat_conversations set approvals = approvals - cast(:a as text) where id = :c "
+            "and user_id = cast(:u as uuid)", a=aid, c=cid, u=uid)
 
 
 # ── the daily web-search allowance on Kryex's own search key ───────────────────────────────────────────────────────

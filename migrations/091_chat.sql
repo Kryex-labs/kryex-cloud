@@ -18,6 +18,7 @@ create table if not exists kryex.chat_conversations (
     running_until     timestamptz,                           -- a turn holds the conversation until then (a lease)
     stop_requested_at timestamptz,                           -- Stop pressed (any instance sees it)
     steer             jsonb       not null default '[]'::jsonb, -- "Send now" messages the running turn hasn't read yet
+    approvals         jsonb       not null default '{}'::jsonb, -- approval cards the running turn waits on, and answers
     title_source      text        not null default '',       -- provisional | auto | user | fork (like Kryex Code's)
     forked_from       jsonb,                                 -- {conv_id, msg_id, title} of the chat it was forked from
     nest_parent       text        not null default ''        -- where the person put it in the sidebar tree

@@ -21,7 +21,9 @@ import base64
 import copy
 import json
 import logging
+import os
 import re
+import asyncio
 import time
 import uuid
 
@@ -30,6 +32,7 @@ from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
 from . import artifacts as _arts
+from . import connect as _connect
 from . import index as _index
 from . import ownkey as _ownkey
 from . import store as _store
@@ -60,6 +63,10 @@ FALLBACK_NOTE = "Claude couldn't answer just now, so another Kryex model answere
 RETRY_NOTE = ("[[KRYEX_RETRY]] The previous attempt stopped with an error before it finished. Continue from exactly "
               "where you stopped: don't repeat steps that are already done, and check the current state first if unsure.")
 IMAGE_MAX = 8 * 1024 * 1024
+# An approval card waits this long for the person, then the action isn't run. Kept under Cloud Run's request time
+# limit (the service's --timeout, 300 s by default) so a waiting turn is never cut off mid-way.
+APPROVAL_WAIT_S = int(os.environ.get("KRYEX_CHAT_APPROVAL_WAIT_S", "240") or 240)
+APPROVAL_POLL_S = 1.0
 ATTACH_TEXT_MAX = 60_000
 
 
@@ -276,8 +283,9 @@ def person_sections(con, uid: str, global_text: str = "") -> str:
     return out
 
 
-def _system(uid: str, cid: str, ui_language: str, about: str = "") -> str:
-    s = SYSTEM + f"\nToday is {time.strftime('%A, %d %B %Y', time.gmtime())} (UTC).\n"
+def _system(uid: str, cid: str, ui_language: str, about: str = "", has_connectors: bool = False) -> str:
+    s = SYSTEM + (_connect.SYSTEM_NOTE if has_connectors else "") \
+        + f"\nToday is {time.strftime('%A, %d %B %Y', time.gmtime())} (UTC).\n"
     if about:
         s += about.lstrip("\n") + "\n"
     if ui_language and ui_language != "en-US":
@@ -462,6 +470,12 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
         except Exception as e:
             log.warning("chat: instructions unavailable (%s)", type(e).__name__)
             about = ""
+        try:      # the person's connectors, read once for this turn (Gmail, Drive ... and MCP servers they added)
+            conns = await run_in_threadpool(_connect.connections, user)
+        except Exception:
+            conns = {"granted": [], "no_access": []}
+        turn_tools = _tools.TOOL_DEFS + _connect.tool_defs(conns)
+        turn_names = {t["function"]["name"] for t in turn_tools}
         last_sig, repeats = None, 0
         while True:
             if await run_in_threadpool(_with_db, lambda con: _index.stop_requested(con, uid, cid)):
@@ -483,9 +497,10 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
                 steer_applied.append(s["id"])
                 yield _ev({"type": "steer_applied", "id": s["id"], "text": s["text"], "msg_id": s["id"]})
             body = {"model": model_key, "stream": True, "stream_options": {"include_usage": True},
-                    "messages": [{"role": "system", "content": _system(uid, cid, str(p.get("ui_language") or ""), about)}]
+                    "messages": [{"role": "system", "content": _system(uid, cid, str(p.get("ui_language") or ""), about,
+                                                                       len(turn_tools) > len(_tools.TOOL_DEFS))}]
                     + _wire(uid, conv),
-                    "tools": _tools.TOOL_DEFS, "kryex_surface": "chat", "kryex_session": cid, "kryex_thinking": "show"}
+                    "tools": turn_tools, "kryex_surface": "chat", "kryex_session": cid, "kryex_thinking": "show"}
             if effort:
                 body["reasoning_effort"] = effort
             try:
@@ -626,14 +641,60 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
             results = []
             for t in tcs:
                 name, args = t["name"], t["input"]
-                if repeats >= 2:
+                if stopped:          # Stop was pressed while an earlier call of this step waited: nothing more runs
+                    res, is_err, extra_ev = "[Stopped by the person.]", True, None
+                elif repeats >= 2:
                     res, is_err, extra_ev = ("[Not run: this is the third identical call in a row. Stop repeating it; "
                                              "answer with what you have, or try something different.]"), True, None
                 elif await run_in_threadpool(_with_db, lambda con: _index.steer_pending(con, uid, cid)):
                     res, is_err, extra_ev = ("[Not run: the person sent a new message while you were working. Read it "
                                              "first, then decide whether this is still needed.]"), True, None
-                elif name not in _tools.TOOL_NAMES:
+                elif name not in turn_names:
                     res, is_err, extra_ev = f"[Unknown tool] {name} isn't available in Chat.", True, None
+                elif name in _connect.NAMES:
+                    yield _ev({"type": "tool_call", "id": t["id"], "name": name, "args": args, "repo_root": ""})
+                    extra_ev = None
+                    if name == _connect.LIST:
+                        res, is_err = _connect.format_list(conns, str(args.get("search") or "")), False
+                    else:
+                        allowed, feedback = True, ""
+                        if _connect.needs_ok(conns, args):
+                            # The person allows it first: the app's own approval card; the turn waits for the answer.
+                            aid = "ap_" + uuid.uuid4().hex[:16]
+                            await run_in_threadpool(_with_db, lambda con: _index.open_approval(con, uid, cid, aid))
+                            yield _ev({"type": "approval_required", "approval_id": aid, "tool_id": t["id"], "tool_name": name,
+                                       "args": args, "diff": "", "reason": str(args.get("reason") or "")})
+                            answer, waited_from, renewed = None, time.time(), time.time()
+                            while answer is None:
+                                answer = await run_in_threadpool(_with_db, lambda con: _index.take_approval(con, uid, cid, aid))
+                                if answer is not None:
+                                    break
+                                if await run_in_threadpool(_with_db, lambda con: _index.stop_requested(con, uid, cid)):
+                                    stopped = True
+                                    break
+                                if time.time() - waited_from > APPROVAL_WAIT_S:
+                                    break
+                                if time.time() - renewed > 20:
+                                    renewed = time.time()
+                                    await run_in_threadpool(_with_db, lambda con: _index.renew_lease(con, uid, cid))
+                                    yield b": waiting for the person\n\n"     # keeps the stream open (not an event)
+                                await asyncio.sleep(APPROVAL_POLL_S)
+                            if answer is None:
+                                await run_in_threadpool(_with_db, lambda con: _index.close_approval(con, uid, cid, aid))
+                            allowed = bool(answer and answer["approved"])
+                            feedback = (answer or {}).get("feedback", "")
+                            yield _ev({"type": "approval_result", "approval_id": aid, "tool_id": t["id"], "approved": allowed})
+                        if stopped:
+                            res, is_err = "[Stopped by the person.]", True
+                        elif not allowed:
+                            res, is_err = (_connect.denied_text(feedback) if answer else _connect.NO_ANSWER), True
+                        else:
+                            try:
+                                res, is_err = await run_in_threadpool(_connect.call, user, conns, args, session_id_for(cid))
+                            except Exception as e:
+                                log.warning("chat connector call failed: %s", type(e).__name__)
+                                res, is_err = f"[{name}] something went wrong ({type(e).__name__}).", True
+                    yield _ev({"type": "tool_result", "tool_id": t["id"], "result": res, "is_error": bool(is_err)})
                 else:
                     yield _ev({"type": "tool_call", "id": t["id"], "name": name, "args": args, "repo_root": ""})
                     try:

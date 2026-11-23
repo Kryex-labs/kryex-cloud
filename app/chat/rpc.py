@@ -498,6 +498,22 @@ def memory_state(user, p):
                           "summary_tokens": 0}}
 
 
+def approve(user, p):
+    """The person's answer on an approval card (the desktop's /code/approve: session_id "chat-<id>", approval_id,
+    approved, feedback). Only a card the running turn opened, once."""
+    uid = user["sub"]
+    sid = str(p.get("session_id") or "")
+    cid = sid[5:] if sid.startswith("chat-") else _cid(p)
+    aid = str(p.get("approval_id") or "")
+    if not cid or not aid or not _row_or_none(uid, cid):
+        return _err(404, "Session or pending approval not found")
+    with _db() as con:
+        ok = _index.decide_approval(con, uid, cid, aid, bool(p.get("approved")), str(p.get("feedback") or ""))
+    if not ok:
+        return _err(404, "Session or pending approval not found")
+    return {"ok": True}
+
+
 def memory_edit_notes(user, p):
     """The person replaces this chat's working notes in the Memory pane (the desktop's /code/memory/edit_notes):
     '' clears them; Kryex is told with their next message."""
@@ -922,6 +938,7 @@ SYNC = {
     "code/memory/pin": memory_pin, "code/memory/state": memory_state, "code/memory/compact": memory_compact,
     "code/memory/compact-status": memory_compact_status, "code/files/raw": files_raw, "code/search": search,
     "code/files/preview": files_preview, "code/files/image": files_image, "code/memory/edit_notes": memory_edit_notes,
+    "code/approve": approve,
     "account/rating-config": account_rating_config, "account/rating-comment": account_rating_comment,
     "account/request-access": account_request_access, "account/limits": account_limits,
     "account/feedback": account_feedback,
