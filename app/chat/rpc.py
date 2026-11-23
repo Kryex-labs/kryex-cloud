@@ -205,11 +205,15 @@ async def sessions_autotitle(request, user, p):
             return {"ok": True, "changed": False, "title": title, "reason": "no-key"}
     new, answered = await _engine.side_call_ex(request, user, model, "Name this conversation by its subject in 2 to 6 words. "
                                                "Reply with the name only: no quotes, no full stop.", text, 24, own_spec)
+    raw_title = new
     new = _clean_title(new)
     if not new and answered and own_spec:
         # The person's own model answered but wrote no name (a reasoning model can spend everything on thinking):
         # name it after their first words rather than call their model again on every turn.
         new = title if (src == "provisional" and title) else _first_words_title(text)
+    fallback = bool(new) and not _clean_title(raw_title)
+    _engine.trace("INFO" if new else "WARNING", "chat title", uid=uid, cid=cid, model=model, own_key=bool(own_spec),
+                  answered=answered, named=bool(new), fallback=fallback)
     if not new:
         return {"ok": True, "changed": False, "title": title, "reason": "no-title"}
     with _db() as con:

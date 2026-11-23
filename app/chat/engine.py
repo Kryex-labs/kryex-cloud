@@ -470,10 +470,12 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
     steer_applied: list = []
     out_tokens = 0
     in_tokens = 0
+    cache_read = cache_write = 0                              # prompt tokens served from / written to the cache
     live = {"conv": None, "partial": "", "saved": False}     # what a closed tab leaves behind is saved in `finally`
     rec = {"uid": uid, "cid": cid, "model": model_key, "app_model": app_model, "steps": 0, "tools": {}, "approvals": 0,
            "outcome": "ok", "error": "", "resume": bool(p.get("resume")), "files": len(p.get("attached_files") or []),
-           "images": len(p.get("images") or []), "own_key": bool(own_spec)}
+           "images": len(p.get("images") or []), "own_key": bool(own_spec),
+           **({"prompt_caching": _ownkey.caching(own_spec.get("provider"), own_spec.get("model"))} if own_spec else {})}
     try:
         conv = await run_in_threadpool(_store.load_conv, uid, cid)
         conv["id"] = cid
@@ -620,6 +622,9 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
                     u = j.get("usage") or {}
                     if u:
                         out_tokens += int(u.get("completion_tokens") or 0)
+                        ptd = u.get("prompt_tokens_details") if isinstance(u.get("prompt_tokens_details"), dict) else {}
+                        cache_read += int(ptd.get("cached_tokens") or 0)
+                        cache_write += int(ptd.get("cache_write_tokens") or 0)
                         if u.get("prompt_tokens"):
                             in_tokens = int(u["prompt_tokens"])
                             yield _ev({"type": "usage", "input_tokens": in_tokens})
@@ -821,6 +826,7 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
         yield _ev({"type": "done", "aborted": True, "conv_id": cid, "model_id": app_model})
     finally:
         rec.update(ms=int((time.time() - started) * 1000), in_tokens=in_tokens, out_tokens=out_tokens,
+                   cache_read_tokens=cache_read, cache_write_tokens=cache_write,
                    closed_early=not live["saved"] and rec["outcome"] != "crash")
         trace("WARNING" if rec["outcome"] not in ("ok", "stopped") else "INFO", "chat turn", **rec)
         # Synchronous on purpose: this also runs when the person closed the tab (the request was cancelled), where
