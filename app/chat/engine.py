@@ -54,6 +54,9 @@ STEER_NOTE = ("[The person sent the message below while you were working on thei
               "what they want, adjust; if it is a question, answer it; otherwise carry on. Mention briefly that you saw it.]")
 EMPTY_NOTE = ("The model didn't answer this one (it may have declined). Try rephrasing it, or pick another model.")
 FALLBACK_NOTE = "Claude couldn't answer just now, so another Kryex model answered."
+# Retry (the error card's button): the desktop's own note, added only after a finished reply (see turn()).
+RETRY_NOTE = ("[[KRYEX_RETRY]] The previous attempt stopped with an error before it finished. Continue from exactly "
+              "where you stopped: don't repeat steps that are already done, and check the current state first if unsure.")
 IMAGE_MAX = 8 * 1024 * 1024
 ATTACH_TEXT_MAX = 60_000
 
@@ -357,8 +360,25 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
         conv["id"] = cid
         live["conv"] = conv
         first_turn = not any(m.get("role") == "user" and not m.get("_nudge") for m in conv["messages"])
-        umsg = await run_in_threadpool(build_user_message, uid, conv, p)
-        conv["messages"].append(umsg)
+        resume = p.get("resume") is True and not first_turn
+        if resume:
+            # Retry: carry on from exactly where the failed attempt stopped, like Kryex Code. The transcript records a
+            # "Retried from where it stopped" line; nothing the person typed is added. When the history already ends
+            # where the work stopped (their message, a tool result, or a tool call left unanswered) the next model call
+            # IS the one that failed; only after a finished reply is a short hidden note added.
+            conv["messages"].append(_display_note("retry", "Retried from where it stopped"))
+            last = next((m for m in reversed(conv["messages"]) if not m.get("_display_only")), None)
+            last_call = bool(last and last.get("role") == "assistant"
+                             and any(b.get("type") == "tool_use" for b in (last.get("content") or [])))
+            if last is not None and (last.get("role") == "user" or last_call):
+                umsg = {"_id": (last or {}).get("_id") or new_id("m"), "content": []}
+            else:
+                umsg = {"role": "user", "_id": new_id("m"), "_ts": time.time(), "_retry_marker": True,
+                        "content": [{"type": "text", "text": RETRY_NOTE}]}
+                conv["messages"].append(umsg)
+        else:
+            umsg = await run_in_threadpool(build_user_message, uid, conv, p)
+            conv["messages"].append(umsg)
         conv["model_id"], conv["model_key"] = app_model, model_key
         await run_in_threadpool(_store.save_conv, uid, cid, conv)
         last_sig, repeats = None, 0
@@ -552,7 +572,8 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
         await run_in_threadpool(_store.save_conv, uid, cid, conv)
         live["saved"] = True
         n_msgs = sum(1 for m in conv["messages"] if m.get("role") == "user" and not m.get("_nudge")
-                     and not m.get("_steer") and any(b.get("type") != "tool_result" for b in (m.get("content") or [])))
+                     and not m.get("_steer") and not m.get("_retry_marker")
+                     and any(b.get("type") != "tool_result" for b in (m.get("content") or [])))
         provisional = words_title(_text_of(umsg.get("content"))) if first_turn else ""
         await run_in_threadpool(_with_db, lambda con: _index.update(
             con, uid, cid, message_count=n_msgs, model_key=model_key, touch=True,
@@ -620,7 +641,7 @@ def transcript(conv: dict, after_msg_id: str = "", limit: int = 6000) -> str:
         msgs = msgs[cut + 1:] if cut is not None else msgs
     lines = []
     for m in msgs:
-        if m.get("_display_only") or m.get("_nudge"):
+        if m.get("_display_only") or m.get("_nudge") or m.get("_retry_marker"):
             continue
         t = _text_of(m.get("content"))
         if t.strip():
