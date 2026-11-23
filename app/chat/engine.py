@@ -158,7 +158,8 @@ def _wire(uid: str, conv: dict) -> list:
             out[-1]["content"] = prev + cur
         else:
             out.append(msg)
-    out = _fit(out)
+    pins = set(conv.get("pinned_ids") or [])
+    out = _fit(out, [_text_of(m.get("content")) for m in conv.get("messages") or [] if m.get("_id") in pins])
     # every tool call answered (a crash between a call and its result would make the next request invalid)
     fixed: list = []
     for i, w in enumerate(out):
@@ -188,9 +189,9 @@ def _size(m: dict) -> int:
     return n + sum(len(str((t.get("function") or {}).get("arguments") or "")) for t in m.get("tool_calls") or [])
 
 
-def _fit(out: list) -> list:
+def _fit(out: list, pinned: list | None = None) -> list:
     """Keep the newest part of a very long conversation, starting at one of the person's messages (never in the middle
-    of a tool call and its result), with a note that the start was left out."""
+    of a tool call and its result), with a note that the start was left out -- and what the person pinned, always."""
     total = sum(_size(m) for m in out)
     if total <= CONTEXT_MAX_CHARS:
         return out
@@ -206,7 +207,10 @@ def _fit(out: list) -> list:
     if not keep:
         keep = out[-1:]
     first = keep[0]
-    note = {"type": "text", "text": _CUT_NOTE}
+    kept = json.dumps(keep, ensure_ascii=False)
+    lost_pins = [t for t in (pinned or []) if t and t[:200] not in kept]
+    note = {"type": "text", "text": _CUT_NOTE + ("\n[Messages the person pinned, from the part left out:]\n"
+                                                 + "\n---\n".join(t[:4000] for t in lost_pins) if lost_pins else "")}
     c = first["content"]
     keep[0] = {**first, "content": [note] + (c if isinstance(c, list) else [{"type": "text", "text": str(c or "")}])}
     return keep
@@ -346,6 +350,7 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
     stopped = False
     steer_applied: list = []
     out_tokens = 0
+    in_tokens = 0
     live = {"conv": None, "partial": "", "saved": False}     # what a closed tab leaves behind is saved in `finally`
     try:
         conv = await run_in_threadpool(_store.load_conv, uid, cid)
@@ -420,7 +425,8 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
                     if u:
                         out_tokens += int(u.get("completion_tokens") or 0)
                         if u.get("prompt_tokens"):
-                            yield _ev({"type": "usage", "input_tokens": int(u["prompt_tokens"])})
+                            in_tokens = int(u["prompt_tokens"])
+                            yield _ev({"type": "usage", "input_tokens": in_tokens})
                     for ch in j.get("choices") or []:
                         d = ch.get("delta") or {}
                         rc = d.get("reasoning_content") or d.get("reasoning")
@@ -541,7 +547,8 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
             conv["messages"].append(_display_note("stopped", ""))
         conv.setdefault("turn_meta", []).append({"msg_id": last_answer or umsg["_id"], "ts": time.time(),
                                                  "duration_ms": int((time.time() - started) * 1000), "model_id": app_model,
-                                                 "output_tokens": out_tokens, **({"aborted": True} if stopped else {})})
+                                                 "output_tokens": out_tokens, "input_tokens": in_tokens,
+                                                 **({"aborted": True} if stopped else {})})
         await run_in_threadpool(_store.save_conv, uid, cid, conv)
         live["saved"] = True
         n_msgs = sum(1 for m in conv["messages"] if m.get("role") == "user" and not m.get("_nudge")

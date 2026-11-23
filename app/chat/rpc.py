@@ -5,7 +5,11 @@ own request to its backend (POST <path>) and answers the same way, so the app on
 Covered (everything a Chat session asks its backend; anything else is refused with 404):
     code/sessions/list | load | rename | delete | flag | autotitle | fork | nest | peek
     code/chat (server-sent events)  code/stop  code/steer  code/steer/cancel  code/next_prompt
-    code/artifact/list | read | save_user        code/file/read
+    code/artifact/list | read | save_user        code/file/read   code/files/raw (download in pieces)
+    code/memory/pin | state | compact | compact-status            code/search (the person's chats)
+    account/rating-config | rating | rating-comment | request-access | limits | feedback
+                                                 (what a web Chat page asks without a machine; the desktop's own
+                                                 backend answers these itself, with the licence)
 Every call is scoped to the signed-in person: another person's chat id is simply "not found".
 """
 from __future__ import annotations
@@ -367,14 +371,290 @@ def file_read(user, p):
     return {"path": _tools.clean_path(path), "content": text}
 
 
+
+# ── pins, the context meter, Compress now ───────────────────────────────────────────────────────────────────────────
+def memory_pin(user, p):
+    """Pin a message of the person's (the desktop's /code/memory/pin). A cloud chat has no compression, but a pinned
+    message is always kept when a very long chat is cut to fit the model (engine._fit)."""
+    uid, cid = user["sub"], _cid(p)
+    if not cid:
+        return _err(400, "conv_id is required")
+    mid, text = str(p.get("message_id") or "").strip(), str(p.get("match_text") or "").strip()
+    if not mid and not text:
+        return _err(400, "message_id OR match_text is required")
+    if not _row_or_none(uid, cid):
+        return _err(404, f"No conversation '{cid}'")
+    conv = _store.load_conv(uid, cid)
+    hit = None
+    for m in conv.get("messages") or []:
+        if m.get("role") != "user" or m.get("_nudge") or m.get("_display_only"):
+            continue
+        if (mid and m.get("_id") == mid) or (text and _engine._text_of(m.get("content")).strip() == text):
+            hit = m
+    if not hit or not hit.get("_id"):
+        return _err(404, "No matching message found to pin.")
+    pins = [x for x in (conv.get("pinned_ids") or []) if x != hit["_id"]]
+    if bool(p.get("pinned", True)):
+        pins.append(hit["_id"])
+    conv["pinned_ids"] = pins
+    _store.save_conv(uid, cid, conv)
+    return {"conv_id": cid, "message_id": hit["_id"], "pinned": bool(p.get("pinned", True)), "total_pinned": len(pins)}
+
+
+def memory_state(user, p):
+    """The context meter's numbers for a cloud chat (the desktop's /code/memory/state, the fields a chat has)."""
+    uid, cid = user["sub"], _cid(p)
+    if not cid:
+        return _err(400, "conv_id is required")
+    if not _row_or_none(uid, cid):
+        return _err(404, f"No conversation '{cid}'")
+    conv = _store.load_conv(uid, cid)
+    msgs = [m for m in conv.get("messages") or [] if not m.get("_display_only")]
+    pins = set(conv.get("pinned_ids") or [])
+    pinned_texts = [_engine._text_of(m.get("content")) for m in msgs if m.get("_id") in pins]
+    last_in = 0
+    for t in reversed(conv.get("turn_meta") or []):
+        if t.get("input_tokens"):
+            last_in = int(t["input_tokens"]); break
+    return {"conv_id": cid, "active_turn_count": len(msgs), "pinned_count": len(pinned_texts), "pinned_total": len(pins),
+            "pinned_texts": pinned_texts, "compression_rounds": 0, "compression_history": [], "has_summary": False,
+            "summary_text": "", "summary_tokens_est": 0, "working_notes": "", "last_usage_input": last_in,
+            "effective_window": 0, "window_state": "uncharted", "window_authoritative": False, "observed_max": 0,
+            "observed_min_failure": None, "static_prior": 0, "cloud_chat": True,
+            "breakdown": {"model_window": 0, "total_used": last_in, "active_tokens": last_in, "pinned_tokens": 0,
+                          "summary_tokens": 0}}
+
+
+def memory_compact(user, p):
+    return {"started": False, "conv_id": _cid(p),
+            "error": "A chat is kept within the model's window automatically, so there's nothing to compress."}
+
+
+def memory_compact_status(user, p):
+    return {"conv_id": _cid(p), "state": "done", "compressed_now": False}
+
+
+# ── downloading a file of the chat (any size, in pieces, like the desktop's /code/files/raw) ──────────────────────
+RAW_CHUNK = 4 * 1024 * 1024
+
+
+def files_raw(user, p):
+    import base64
+    import mimetypes
+    uid = user["sub"]
+    cid = _own_conv(uid, p)
+    if not cid:
+        return {"ok": False, "error": "File not found"}
+    conv = _store.load_conv(uid, cid)
+    conv["id"] = cid
+    path = str(p.get("path") or "")
+    f = _tools.find_upload(conv, path)
+    if f:
+        raw, mime = _store.get_obj(uid, cid, f"f/{f['id']}"), f.get("mime") or ""
+    else:
+        text = _tools.read_written(uid, conv, path)
+        raw, mime = (text.encode("utf-8") if text is not None else None), ""
+    if raw is None:
+        return {"ok": False, "error": "File not found"}
+    try:
+        offset = max(0, int(p.get("offset") or 0))
+        length = max(1, min(int(p.get("length") or RAW_CHUNK), RAW_CHUNK))
+    except (TypeError, ValueError):
+        return {"ok": False, "error": "Bad range"}
+    piece = raw[offset:offset + length]
+    return {"ok": True, "data_b64": base64.b64encode(piece).decode("ascii"), "offset": offset, "size": len(raw),
+            "eof": offset + len(piece) >= len(raw),
+            "mime": mime or mimetypes.guess_type(path)[0] or "application/octet-stream"}
+
+
+# ── search over the person's chats (Ctrl+K; the desktop's /code/search shape) ────────────────────────────────────────
+SEARCH_CONTENT_CHATS = 40          # the newest chats whose messages are searched too (titles: all of them)
+
+
+def search(user, p):
+    import time as _t
+    t0 = _t.perf_counter()
+    uid = user["sub"]
+    q = str(p.get("q") or "").strip().lower()[:200]
+    try:
+        limit = max(1, min(int(p.get("limit") or 20), 50))
+    except (TypeError, ValueError):
+        limit = 20
+    if not q:
+        return {"ok": True, "results": [], "indexed": 0, "total": 0, "complete": True, "files": [], "took_ms": 0}
+    with _db() as con:
+        rows = _index.list_convs(con, uid, limit=500, order="recent")
+    out = []
+    for i, r in enumerate(rows):
+        title = (r.get("title") or "").lower()
+        kind, snippet, hits = "", "", 0
+        if q in title:
+            kind = "title"
+        if i < SEARCH_CONTENT_CHATS:
+            conv = _store.load_conv(uid, r["id"])
+            for m in conv.get("messages") or []:
+                if m.get("_display_only") or m.get("_nudge"):
+                    continue
+                t = _engine._text_of(m.get("content"))
+                pos = t.lower().find(q)
+                if pos >= 0:
+                    hits += 1
+                    if not snippet:
+                        snippet = ("…" if pos > 60 else "") + t[max(0, pos - 60):pos + 120].replace("\n", " ")
+            if hits and not kind:
+                kind = "content"
+        if not kind:
+            continue
+        out.append({"conv_id": r["id"], "title": r.get("title") or "", "updated": r.get("timestamp") or 0,
+                    "repo_path": "", "kind": kind, "hits": hits, "score": (900 if kind == "title" else 500) + min(hits, 20) * 2,
+                    "snippet": snippet, "match": [], "msg_index": None, "cloud_chat": True})
+    out.sort(key=lambda x: (-x["score"], -float(x["updated"] or 0)))
+    return {"ok": True, "results": out[:limit], "indexed": len(rows), "total": len(out), "complete": True, "files": [],
+            "took_ms": round((_t.perf_counter() - t0) * 1000, 1)}
+
+
+# ── account features a Chat page uses (the desktop backend's /account/* answers, from the cloud) ────────────────────
+_RATINGS = ("bad", "fine", "good")
+_RATING_DEFAULTS = {"enabled": True, "after_replies": 3, "on_error": True}
+_SENT_MORE = "Requested — you'll get a notification here and by email when your admin decides."
+_SENT_ACCESS = "Request sent — your admin has been notified."
+_ALREADY = "Already requested — you'll get a notification here and by email when your admin decides."
+
+
+def _detail(e) -> str:
+    d = getattr(e, "detail", "")
+    if isinstance(d, dict):
+        return str(d.get("message") or d.get("detail") or "")
+    return str(d or "")
+
+
+def _s(v, n: int) -> str:
+    return str(v if v is not None else "")[:n]
+
+
+def account_rating_config(user, p):
+    from .. import ratings_api as _r
+    try:
+        j = _r.rating_config(user=user) or {}
+    except Exception:
+        return {"ok": False, **_RATING_DEFAULTS}
+    return {"ok": True, "enabled": bool(j.get("enabled", True)), "after_replies": int(j.get("after_replies") or 3),
+            "on_error": bool(j.get("on_error", True))}
+
+
+def account_rating_with(request, user, p):
+    from .. import ratings_api as _r
+    rating = str(p.get("rating") or "")
+    if rating not in _RATINGS:
+        return {"ok": False, "error": "Pick Bad, Fine or Good"}
+    try:
+        replies = max(0, int(p.get("reply_count") or 0))
+    except (TypeError, ValueError):
+        replies = 0
+    body = {"rating": rating, "conv_id": _s(p.get("conv_id"), 80), "reply_count": replies,
+            "trigger": _s(p.get("trigger") or "replies", 20), "model": _s(p.get("model"), 120),
+            "provider": _s(p.get("provider"), 60), "effort": _s(p.get("effort"), 20),
+            "app_version": "web", "platform": "Kryex on the web",
+            "client_time": _s(p.get("client_time"), 40), "time_zone": _s(p.get("time_zone"), 60),
+            "locale": _s(p.get("locale"), 20), "client_id": _s(p.get("client_id"), 64)}
+    try:
+        j = _r.submit_rating(body, request, user=user) or {}
+    except HTTPException as e:
+        return {"ok": False, "error": _detail(e) or "Sending your rating didn't work. Try again."}
+    return {"ok": True, "id": j.get("id")}
+
+
+def account_rating_comment(user, p):
+    from .. import ratings_api as _r
+    try:
+        rid = int(p.get("id"))
+    except (TypeError, ValueError):
+        return {"ok": False, "error": "Unknown rating"}
+    text = str(p.get("comment") or "").strip()
+    if not text:
+        return {"ok": False, "error": "Write a few words first"}
+    try:
+        _r.rating_comment(rid, {"comment": text[:2000]}, user=user)
+    except HTTPException as e:
+        return {"ok": False, "error": _detail(e) or "Sending your note didn't work. Try again."}
+    return {"ok": True}
+
+
+def account_request_access(user, p):
+    from .. import gateway as _gw
+    key = _engine.resolve_model(user, str(p.get("model_key") or "").strip())
+    if not key:
+        return {"ok": False, "message": "No model to ask about.", "network": False}
+    kind = p.get("kind") if p.get("kind") in ("access", "more_usage") else None
+    body = {"model_key": key}
+    if kind:
+        body["kind"] = kind
+    note = str(p.get("note") or "").strip()[:500]
+    if note:
+        body["note"] = note
+    try:
+        j = _gw.request_access(body, user=user) or {}
+    except HTTPException as e:
+        if e.status_code == 403:
+            return {"ok": False, "network": False, "message": "Your Kryex account has been suspended. If you think this is "
+                                                              "a mistake, email support@kryexlabs.com."}
+        if e.status_code == 404:
+            return {"ok": False, "network": False, "message": "Kryex doesn't know this model any more — refresh your "
+                                                              "models and try again."}
+        return {"ok": False, "network": False, "message": _detail(e) or f"Couldn't send the request ({e.status_code}) — try again."}
+    k = j.get("kind") or kind or "more_usage"
+    created = bool(j.get("created", True))
+    if j.get("status") == "granted" and j.get("auto"):
+        return {"ok": True, "created": created, "status": "granted", "auto": True, "id": j.get("id"), "kind": k,
+                "amount": j.get("amount"), "until": j.get("until"),
+                "message": str(j.get("message") or "Done: you have more to use now."), "network": False}
+    msg = (_SENT_MORE if k == "more_usage" else _SENT_ACCESS) if created else (
+        _ALREADY if (j.get("status") or "pending") == "pending" else _SENT_MORE)
+    return {"ok": True, "created": created, "status": j.get("status") or "pending", "id": j.get("id"), "kind": k,
+            "message": msg, "network": False}
+
+
+def account_limits(user, p):
+    from .. import gateway as _gw
+    try:
+        return {"ok": True, **(_gw.usage_limits(user=user) or {})}
+    except HTTPException as e:
+        return {"ok": False, "error": "Account suspended" if e.status_code == 403 else (_detail(e) or "Usage fetch failed")}
+
+
+def account_feedback(user, p):
+    from .. import feedback_api as _fb
+    import uuid as _uuid
+    if len(str(p.get("message") or "").strip()) < 3:
+        return {"ok": False, "code": "invalid", "error": "Tell us a little about what happened first."}
+    body = dict(p)
+    body["client_id"] = _uuid.uuid4().hex
+    try:
+        _fb.submit_feedback(body, user=user)
+    except HTTPException as e:
+        return {"ok": False, "code": "error", "error": _detail(e) or "Couldn't send your report. Try again."}
+    return {"ok": True, "queued": True}
+
+
 SYNC = {
     "code/sessions/list": sessions_list, "code/sessions/load": sessions_load, "code/sessions/rename": sessions_rename,
     "code/sessions/delete": sessions_delete, "code/sessions/flag": sessions_flag, "code/sessions/fork": sessions_fork,
     "code/sessions/nest": sessions_nest, "code/sessions/peek": sessions_peek, "code/stop": stop, "code/steer": steer,
     "code/steer/cancel": steer_cancel, "code/artifact/list": artifact_list, "code/artifact/read": artifact_read,
     "code/artifact/save_user": artifact_save_user, "code/file/read": file_read,
+    "code/memory/pin": memory_pin, "code/memory/state": memory_state, "code/memory/compact": memory_compact,
+    "code/memory/compact-status": memory_compact_status, "code/files/raw": files_raw, "code/search": search,
+    "account/rating-config": account_rating_config, "account/rating-comment": account_rating_comment,
+    "account/request-access": account_request_access, "account/limits": account_limits,
+    "account/feedback": account_feedback,
 }
-ASYNC = {"code/chat": chat, "code/sessions/autotitle": sessions_autotitle, "code/next_prompt": next_prompt}
+
+
+async def account_rating(request, user, p):
+    return await run_in_threadpool(account_rating_with, request, user, p)
+
+ASYNC = {"code/chat": chat, "code/sessions/autotitle": sessions_autotitle, "code/next_prompt": next_prompt,
+         "account/rating": account_rating}
 PATHS = set(SYNC) | set(ASYNC)
 
 
