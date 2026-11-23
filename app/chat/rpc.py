@@ -7,6 +7,7 @@ Covered (everything a Chat session asks its backend; anything else is refused wi
     code/chat (server-sent events)  code/stop  code/steer  code/steer/cancel  code/next_prompt
     code/artifact/list | read | save_user | share | comment        code/file/read   code/files/raw (download in pieces)
     code/memory/pin | state | compact | compact-status            code/search (the person's chats)
+    code/share/create | inbox | mine | revoke | import             (sharing a chat with people)
     account/rating-config | rating | rating-comment | request-access | limits | feedback
                                                  (what a web Chat page asks without a machine; the desktop's own
                                                  backend answers these itself, with the licence)
@@ -701,6 +702,129 @@ def artifact_comment(user, p):
     return {"ok": True, "queued": 1 if ok else 0}
 
 
+
+# ── sharing a chat with people (the desktop's /code/share/*; Kryex Cloud's own shares, migration 070) ───────────────
+def share_create(user, p):
+    from . import share as _sh
+    from .. import session_shares as _ss
+    uid, cid = user["sub"], _cid(p)
+    row = _row_or_none(uid, cid) if cid else None
+    if not row:
+        return _err(404, "No such conversation")
+    conv = _store.load_conv(uid, cid)
+    conv["id"] = cid
+    try:
+        snap = _sh.snapshot(_engine.load_view(uid, conv, row))
+    except ValueError as e:
+        return _err(422, str(e))
+    summary = {"title": snap["title"], "messages": len(snap["payload"]["messages"]), "bytes": snap["bytes"],
+               "removed": snap["removed"], "removed_total": sum(snap["removed"].values()),
+               "images_dropped": snap["images_dropped"], "has_notes": False,
+               "too_big": snap["bytes"] > _sh.MAX_PAYLOAD_BYTES}
+    if p.get("preview"):
+        return dict(summary, ok=True)
+    if summary["too_big"]:
+        return _err(413, f"This conversation is {snap['bytes'] / 1048576:.1f} MB even without images — sharing allows "
+                         "up to 8 MB.")
+    recipients = [str(e).strip().lower() for e in (p.get("recipients") or []) if str(e).strip()]
+    bad = [e for e in recipients if not _sh._EMAIL_RE.match(e)]
+    if not recipients or bad:
+        return _err(422, f"Check this email: {bad[0]}" if bad else "Add the email of at least one person to share with.")
+    req = {"title": snap["title"], "model_label": snap["model_label"], "payload": snap["payload"],
+           "recipients": recipients[:20], "note": str(p.get("note") or "").strip()[:500]}
+    if p.get("expires_days") is not None:
+        try:
+            req["expires_days"] = int(p["expires_days"])
+        except (TypeError, ValueError):
+            return _err(400, "expires_days must be a number of days")
+    try:
+        body = _ss.share_session(_ss.ShareBody(**req), user=user) or {}
+    except HTTPException as e:
+        code, msg = _sh.http_error(e)
+        return _err(code, msg)
+    return dict(body, summary=summary, ok=True)
+
+
+def share_inbox(user, p):
+    from . import share as _sh
+    from .. import session_shares as _ss
+    try:
+        body = _ss.shared_with_me(user=user) or {}
+    except HTTPException as e:
+        code, msg = _sh.http_error(e)
+        return _err(code, msg)
+    with _db() as con:
+        for s in body.get("shares") or []:
+            s["local_conv_id"] = _index.find_legacy(con, user["sub"], "share_" + str(s.get("token") or "")) if s.get("token") else ""
+    return dict(body, ok=True)
+
+
+def share_mine(user, p):
+    from . import share as _sh
+    from .. import session_shares as _ss
+    try:
+        return dict(_ss.my_shares(user=user) or {}, ok=True)
+    except HTTPException as e:
+        code, msg = _sh.http_error(e)
+        return _err(code, msg)
+
+
+def share_revoke(user, p):
+    from . import share as _sh
+    from .. import session_shares as _ss
+    token = str(p.get("token") or "").strip()
+    if not _sh._TOKEN_RE.match(token):
+        return _err(400, "token is required")
+    try:
+        return dict(_ss.revoke_share(token, user=user) or {}, ok=True)
+    except HTTPException as e:
+        code, msg = _sh.http_error(e)
+        return _err(code, msg)
+
+
+def share_import(user, p):
+    """A chat someone shared becomes a NEW chat of this person's, marked "Shared by <name>" (once per share)."""
+    from . import share as _sh
+    from .. import session_shares as _ss
+    from .api import _clean_import_message
+    uid = user["sub"]
+    token = str(p.get("token") or "").strip()
+    if not _sh._TOKEN_RE.match(token):
+        return _err(400, "token is required")
+    ref = "share_" + token
+    with _db() as con:
+        prev = _index.find_legacy(con, uid, ref)
+    if prev and not p.get("again"):
+        return {"ok": True, "conv_id": prev, "existing": True}
+    try:
+        body = _ss.open_shared(token, user=user) or {}
+    except HTTPException as e:
+        code, msg = _sh.http_error(e)
+        return _err(code, msg)
+    share, snap = body.get("share") or {}, body.get("payload") or {}
+    msgs = [c for c in (_clean_import_message(m) for m in (snap.get("messages") or [])) if c]
+    if not any(m["role"] == "user" for m in msgs):
+        return _err(422, "This shared session has no messages.")
+    who = (share.get("from_name") or "").strip() or share.get("from_email") or "someone"
+    user_turns = sum(1 for m in msgs if m["role"] == "user" and any(b["type"] == "text" for b in m["content"]))
+    notice = {"role": "assistant", "_display_only": True, "_display_kind": "import_notice", "_id": _engine.new_id("d"),
+              "_ts": time.time(), "_import": {"provider": "kryex_shared", "name": who, "from_email": share.get("from_email") or "",
+                                              "messages": len(msgs), "turns": user_turns, "note": share.get("note") or "",
+                                              "updated": (snap.get("meta") or {}).get("shared_at") or 0, "original_cwd": ""},
+              "content": [{"type": "text", "text": f"Shared by {who}"}]}
+    title = (share.get("title") or (snap.get("meta") or {}).get("title") or "Shared session").strip()[:80]
+    with _db() as con:
+        meta = _index.create(con, uid, user.get("org_id"), title=title, origin="shared", legacy_ref=ref, title_source="auto")
+    nid = meta["id"]
+    conv = {"v": 2, "id": nid, "messages": [notice] + msgs, "turn_meta": [], "attachments": [], "files": {}, "written": {},
+            "imported_from": {"provider": "kryex_shared", "name": who, "source_id": token}}
+    _engine._close_open_calls(conv, "[Not run.]")
+    _store.save_conv(uid, nid, conv)
+    with _db() as con:
+        _index.update(con, uid, nid, message_count=user_turns)
+    return {"ok": True, "conv_id": nid, "title": title, "existing": False}
+
+
 SYNC = {
     "code/sessions/list": sessions_list, "code/sessions/load": sessions_load, "code/sessions/rename": sessions_rename,
     "code/sessions/delete": sessions_delete, "code/sessions/flag": sessions_flag, "code/sessions/fork": sessions_fork,
@@ -713,6 +837,8 @@ SYNC = {
     "account/request-access": account_request_access, "account/limits": account_limits,
     "account/feedback": account_feedback,
     "code/artifact/share": artifact_share, "code/artifact/comment": artifact_comment,
+    "code/share/create": share_create, "code/share/inbox": share_inbox, "code/share/mine": share_mine,
+    "code/share/revoke": share_revoke, "code/share/import": share_import,
 }
 
 
