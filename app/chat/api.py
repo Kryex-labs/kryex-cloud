@@ -149,6 +149,23 @@ def app_model_id(key: str) -> str:
     return "kryex-" + str(key).split("/", 1)[-1].replace("/", "-")
 
 
+def openrouter_note_for(con, user: dict) -> bool:
+    """Whether the web shows the once-only "Connect your OpenRouter account" note (openrouter-note.js) to this person.
+    KRYEX_OPENROUTER_NOTE: "on" everyone, "off" no one, anything else (the default, "staff") only Kryex's platform
+    admins -- so the real openrouter.ai sign-in is tried by staff before everyone is told about it. Never shown when
+    the organization turned personal keys off. Connecting itself works for anyone either way."""
+    if not _ownkey.personal_keys_allowed(user):
+        return False
+    mode = (os.environ.get("KRYEX_OPENROUTER_NOTE") or "staff").strip().lower()
+    if mode in ("on", "off"):
+        return mode == "on"
+    try:
+        return bool(con.run("select 1 from kryex.platform_admins where user_id = cast(:u as uuid) and status <> 'revoked'",
+                            u=user["sub"]))
+    except Exception:
+        return False
+
+
 @router.get("/v1/chat/bootstrap")
 def bootstrap(user: dict = Depends(chat_user)):
     """The answers a page's startup requests get from a desktop backend, built from the cloud for this person, so the
@@ -163,6 +180,7 @@ def bootstrap(user: dict = Depends(chat_user)):
             edition = _ed.for_user(con, user["sub"]) or "individual"
         except Exception:
             edition = "individual"
+        or_note = openrouter_note_for(con, user)
     models, default_id = [], None
     for m in kryex.get("data") or []:
         key = str((m or {}).get("id") or "")
@@ -201,6 +219,7 @@ def bootstrap(user: dict = Depends(chat_user)):
         "/models/list": {"models": models, "active_code_id": default_id, "active_ask_id": default_id,
                          "effort_by_model": {}, "conv_effort": {}, "revoked_managed": {}, "restore_active": {},
                          "supported_providers": [], "local_models_enabled": bool(_ownkey.personal_keys_allowed(user)),
+                         "openrouter_note": or_note,
                          "kryex_models_refreshing": False},
         "/models/version": {"version": int(time.time())},
         "/app/edition": {"ok": True, "edition": edition, "known": True},
