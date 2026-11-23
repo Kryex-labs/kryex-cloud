@@ -67,6 +67,29 @@ IMAGE_MAX = 8 * 1024 * 1024
 # limit (the service's --timeout, 300 s by default) so a waiting turn is never cut off mid-way.
 APPROVAL_WAIT_S = int(os.environ.get("KRYEX_CHAT_APPROVAL_WAIT_S", "240") or 240)
 APPROVAL_POLL_S = 1.0
+# Once a chat has read from the person's connectors (their email, files, calendar ...), opening a link they didn't
+# give is asked first: a planted instruction in an email or page could otherwise hide their data in a link's address.
+LINK_REASON = ("Kryex has read from your connected accounts in this chat, and you didn't give it this link. Check the "
+               "address before it opens: a page or email could try to send your information somewhere.")
+LINK_DENIED = ("[User didn't allow opening this link. Do not open it, and do not try to reach it another way (another "
+               "link, a search). Carry on without it, and tell the person briefly if it mattered.]")
+LINK_NO_ANSWER = ("[The person didn't answer in time, so this link wasn't opened. Carry on without it, or ask them "
+                  "whether to open it.]")
+
+
+def link_given(conv: dict, url: str) -> bool:
+    """The person wrote (or pasted) this link themselves in one of their own messages."""
+    u = str(url or "").strip().rstrip("/.,;)").lower()
+    if not u:
+        return False
+    for m in conv.get("messages") or []:
+        if m.get("role") != "user" or m.get("_nudge") or m.get("_retry_marker"):
+            continue
+        texts = [str(b.get("text") or "") for b in (m.get("content") or []) if isinstance(b, dict) and b.get("type") == "text"]
+        texts.append(str(m.get("_task") or ""))
+        if any(u in t.lower() for t in texts):
+            return True
+    return False
 ATTACH_TEXT_MAX = 60_000
 
 
@@ -476,6 +499,34 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
             conns = {"granted": [], "no_access": []}
         turn_tools = _tools.TOOL_DEFS + _connect.tool_defs(conns)
         turn_names = {t["function"]["name"] for t in turn_tools}
+
+        async def ask(tool_id: str, tname: str, targs: dict, reason: str, out: dict):
+            """The app's own approval card; waits for the person's answer (or Stop, or the time limit). Fills `out`
+            with answer (None when unanswered) and stopped."""
+            aid = "ap_" + uuid.uuid4().hex[:16]
+            await run_in_threadpool(_with_db, lambda con: _index.open_approval(con, uid, cid, aid))
+            yield _ev({"type": "approval_required", "approval_id": aid, "tool_id": tool_id, "tool_name": tname,
+                       "args": targs, "diff": "", "reason": reason})
+            answer, halted, waited_from, renewed = None, False, time.time(), time.time()
+            while answer is None:
+                answer = await run_in_threadpool(_with_db, lambda con: _index.take_approval(con, uid, cid, aid))
+                if answer is not None:
+                    break
+                if await run_in_threadpool(_with_db, lambda con: _index.stop_requested(con, uid, cid)):
+                    halted = True
+                    break
+                if time.time() - waited_from > APPROVAL_WAIT_S:
+                    break
+                if time.time() - renewed > 20:
+                    renewed = time.time()
+                    await run_in_threadpool(_with_db, lambda con: _index.renew_lease(con, uid, cid))
+                    yield b": waiting for the person\n\n"     # keeps the stream open (not an event)
+                await asyncio.sleep(APPROVAL_POLL_S)
+            if answer is None:
+                await run_in_threadpool(_with_db, lambda con: _index.close_approval(con, uid, cid, aid))
+            out.update(answer=answer, stopped=halted)
+            yield _ev({"type": "approval_result", "approval_id": aid, "tool_id": tool_id,
+                       "approved": bool(answer and answer["approved"])})
         last_sig, repeats = None, 0
         while True:
             if await run_in_threadpool(_with_db, lambda con: _index.stop_requested(con, uid, cid)):
@@ -657,33 +708,15 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
                     if name == _connect.LIST:
                         res, is_err = _connect.format_list(conns, str(args.get("search") or "")), False
                     else:
-                        allowed, feedback = True, ""
+                        allowed, feedback, answer = True, "", None
                         if _connect.needs_ok(conns, args):
                             # The person allows it first: the app's own approval card; the turn waits for the answer.
-                            aid = "ap_" + uuid.uuid4().hex[:16]
-                            await run_in_threadpool(_with_db, lambda con: _index.open_approval(con, uid, cid, aid))
-                            yield _ev({"type": "approval_required", "approval_id": aid, "tool_id": t["id"], "tool_name": name,
-                                       "args": args, "diff": "", "reason": str(args.get("reason") or "")})
-                            answer, waited_from, renewed = None, time.time(), time.time()
-                            while answer is None:
-                                answer = await run_in_threadpool(_with_db, lambda con: _index.take_approval(con, uid, cid, aid))
-                                if answer is not None:
-                                    break
-                                if await run_in_threadpool(_with_db, lambda con: _index.stop_requested(con, uid, cid)):
-                                    stopped = True
-                                    break
-                                if time.time() - waited_from > APPROVAL_WAIT_S:
-                                    break
-                                if time.time() - renewed > 20:
-                                    renewed = time.time()
-                                    await run_in_threadpool(_with_db, lambda con: _index.renew_lease(con, uid, cid))
-                                    yield b": waiting for the person\n\n"     # keeps the stream open (not an event)
-                                await asyncio.sleep(APPROVAL_POLL_S)
-                            if answer is None:
-                                await run_in_threadpool(_with_db, lambda con: _index.close_approval(con, uid, cid, aid))
+                            got: dict = {}
+                            async for chunk in ask(t["id"], name, args, str(args.get("reason") or ""), got):
+                                yield chunk
+                            answer, stopped = got.get("answer"), stopped or bool(got.get("stopped"))
                             allowed = bool(answer and answer["approved"])
                             feedback = (answer or {}).get("feedback", "")
-                            yield _ev({"type": "approval_result", "approval_id": aid, "tool_id": t["id"], "approved": allowed})
                         if stopped:
                             res, is_err = "[Stopped by the person.]", True
                         elif not allowed:
@@ -691,17 +724,35 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
                         else:
                             try:
                                 res, is_err = await run_in_threadpool(_connect.call, user, conns, args, session_id_for(cid))
+                                if not is_err:
+                                    conv["private_read"] = True       # links it didn't get from the person now ask first
                             except Exception as e:
                                 log.warning("chat connector call failed: %s", type(e).__name__)
                                 res, is_err = f"[{name}] something went wrong ({type(e).__name__}).", True
                     yield _ev({"type": "tool_result", "tool_id": t["id"], "result": res, "is_error": bool(is_err)})
                 else:
                     yield _ev({"type": "tool_call", "id": t["id"], "name": name, "args": args, "repo_root": ""})
-                    try:
-                        res, is_err, extra_ev = await run_in_threadpool(_tools.run, uid, conv, name, args, t["id"])
-                    except Exception as e:
-                        log.warning("chat tool %s failed: %s", name, type(e).__name__)
-                        res, is_err, extra_ev = f"[{name}] something went wrong ({type(e).__name__}).", True, None
+                    blocked = None
+                    url = str(args.get("url") or "").strip() if name == "web_research" else ""
+                    if url and conv.get("private_read") and not link_given(conv, url):
+                        got = {}
+                        async for chunk in ask(t["id"], name, args, LINK_REASON, got):
+                            yield chunk
+                        if got.get("stopped"):
+                            stopped, blocked = True, "[Stopped by the person.]"
+                        elif not got.get("answer"):
+                            blocked = LINK_NO_ANSWER
+                        elif not got["answer"]["approved"]:
+                            fb = got["answer"].get("feedback") or ""
+                            blocked = LINK_DENIED if not fb else LINK_DENIED[:-1] + f" Their instruction: {fb}]"
+                    if blocked:
+                        res, is_err, extra_ev = blocked, True, None
+                    else:
+                        try:
+                            res, is_err, extra_ev = await run_in_threadpool(_tools.run, uid, conv, name, args, t["id"])
+                        except Exception as e:
+                            log.warning("chat tool %s failed: %s", name, type(e).__name__)
+                            res, is_err, extra_ev = f"[{name}] something went wrong ({type(e).__name__}).", True, None
                     if extra_ev:
                         yield _ev(extra_ev)
                     yield _ev({"type": "tool_result", "tool_id": t["id"], "result": res, "is_error": bool(is_err)})
