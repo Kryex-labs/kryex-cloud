@@ -5,7 +5,7 @@ own request to its backend (POST <path>) and answers the same way, so the app on
 Covered (everything a Chat session asks its backend; anything else is refused with 404):
     code/sessions/list | load | rename | delete | flag | autotitle | fork | nest | peek
     code/chat (server-sent events)  code/stop  code/steer  code/steer/cancel  code/next_prompt
-    code/artifact/list | read | save_user        code/file/read   code/files/raw (download in pieces)
+    code/artifact/list | read | save_user | share | comment        code/file/read   code/files/raw (download in pieces)
     code/memory/pin | state | compact | compact-status            code/search (the person's chats)
     account/rating-config | rating | rating-comment | request-access | limits | feedback
                                                  (what a web Chat page asks without a machine; the desktop's own
@@ -636,6 +636,71 @@ def account_feedback(user, p):
     return {"ok": True, "queued": True}
 
 
+
+# ── sharing an artifact (the desktop's /code/artifact/share; the organization's sharing policy applies) ──────────────
+def artifact_share(user, p):
+    from .. import artifacts as _shares
+    cid = _own_conv(user["sub"], p)
+    if not cid:
+        return _err(404, "Conversation not found")
+    op = str(p.get("op") or "").strip()
+    aid = str(p.get("artifact_id") or "").strip()
+    if op != "policy" and not _arts.valid_id(aid):
+        return _err(400, "artifact_id required")
+    try:
+        if op == "policy":
+            body = _shares.member_policy(user=user)
+        elif op == "get":
+            body = _shares.member_get_share(aid, user=user)
+        elif op == "unshare":
+            body = _shares.member_unshare(aid, user=user)
+        elif op == "reset":
+            body = _shares.member_reset_link(aid, user=user)
+        elif op == "share":
+            v = p.get("version")
+            try:
+                rec = _arts.read(user["sub"], cid, aid, int(v) if v else None)
+            except (ValueError, TypeError) as e:
+                return _err(404, str(e))
+            req = {"artifact_id": aid, "title": rec["title"], "html": rec["html"], "version": rec["version"],
+                   "access": str(p.get("access") or "private"),
+                   "emails": [str(e) for e in (p.get("emails") or []) if str(e).strip()][:50]}
+            if p.get("expires_days") is not None:
+                try:
+                    req["expires_days"] = int(p.get("expires_days"))
+                except (TypeError, ValueError):
+                    return _err(400, "expires_days must be a number of days")
+            if isinstance(p.get("listed"), bool):
+                req["listed"] = p["listed"]
+            body = _shares.member_share(_shares.ShareBody(**req), user=user)
+        else:
+            return _err(400, "unknown op")
+    except HTTPException as e:
+        d = e.detail
+        msg = d if isinstance(d, str) else (d.get("message") if isinstance(d, dict) and d.get("message") else
+                                              "Sharing isn't available right now." if e.status_code == 404 else
+                                              f"Kryex said {e.status_code}.")
+        return _err(e.status_code if e.status_code in (401, 403, 404, 413, 422) else 502, msg)
+    return dict(body or {}, ok=True)
+
+
+# ── "Ask Kryex to change this" on an artifact (the desktop's /code/artifact/comment) ────────────────────────────────
+def artifact_comment(user, p):
+    """While a turn runs the comment reaches it before its next model call (the turn says artifact_comments_applied);
+    when nothing runs this answers queued 0 and the app sends the comment as a normal message, as it does today."""
+    import uuid as _uuid
+    cid = _own_conv(user["sub"], p)
+    text = str(p.get("text") or "").strip()[:2000]
+    if not cid or not text:
+        return _err(400, "text required")
+    title = str(p.get("title") or "")[:120]
+    aid = str(p.get("artifact_id") or "")[:40]
+    note = f"[A comment on the artifact {aid} \"{title}\" from the person:]\n{text}"
+    with _db() as con:
+        ok = _index.add_steer(con, user["sub"], cid, "ac_" + _uuid.uuid4().hex[:12], note)
+    return {"ok": True, "queued": 1 if ok else 0}
+
+
 SYNC = {
     "code/sessions/list": sessions_list, "code/sessions/load": sessions_load, "code/sessions/rename": sessions_rename,
     "code/sessions/delete": sessions_delete, "code/sessions/flag": sessions_flag, "code/sessions/fork": sessions_fork,
@@ -647,6 +712,7 @@ SYNC = {
     "account/rating-config": account_rating_config, "account/rating-comment": account_rating_comment,
     "account/request-access": account_request_access, "account/limits": account_limits,
     "account/feedback": account_feedback,
+    "code/artifact/share": artifact_share, "code/artifact/comment": artifact_comment,
 }
 
 

@@ -388,6 +388,12 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
                 break
             # "Send now": messages the person sent while this turn ran are read before the next model call.
             steers = await run_in_threadpool(_with_db, lambda con: _index.take_steers(con, uid, cid))
+            comments = [s for s in steers if str(s.get("id") or "").startswith("ac_")]
+            steers = [s for s in steers if not str(s.get("id") or "").startswith("ac_")]
+            if comments:      # "Ask Kryex to change this" on an artifact: read now, never shown as a message
+                conv["messages"].append({"role": "user", "_nudge": True, "_ts": time.time(),
+                                         "content": [{"type": "text", "text": "\n\n".join(c["text"] for c in comments)}]})
+                yield _ev({"type": "artifact_comments_applied"})
             for s in steers:
                 conv["messages"].append({"role": "user", "_nudge": True, "_ts": time.time(),
                                          "content": [{"type": "text", "text": STEER_NOTE}]})
