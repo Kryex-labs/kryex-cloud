@@ -199,6 +199,76 @@ def denied(policy: dict) -> dict:
     return {"tools": tools, "caps": caps}
 
 
+def repair_args(s) -> dict | None:
+    """The tool arguments a model meant, from the near-JSON it wrote -- EXACTLY Kryex Code's own repair
+    (code_agent._repair_json_args; test_brain_check compares the two), so the brain judges the call the app would really
+    run. None when it can't be read safely (then the app can't run it either: it asks the model to resend)."""
+    import re as _re
+    try:
+        t = (s or "").strip()
+        m = _re.search(r"```(?:json|JSON)?\s*([\s\S]*?)```", t)
+        if m:
+            t = m.group(1).strip()
+        i = t.find("{")
+        if i < 0:
+            return None
+        t = t[i:]
+        try:
+            import ast
+            v = ast.literal_eval(t)
+            if isinstance(v, dict):
+                return json.loads(json.dumps(v, default=str))
+        except Exception:
+            pass
+        out, stack, in_str, esc = [], [], False, False
+        end = None
+        for k, ch in enumerate(t):
+            if in_str:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_str = False
+                elif ch == "\n":
+                    out.append("\\n")
+                    continue
+                elif ch == "\r":
+                    out.append("\\r")
+                    continue
+                elif ch == "\t":
+                    out.append("\\t")
+                    continue
+                out.append(ch)
+                continue
+            if ch == '"':
+                in_str = True
+            elif ch in "{[":
+                stack.append("}" if ch == "{" else "]")
+            elif ch in "}]":
+                if not stack or stack[-1] != ch:
+                    return None
+                while out and out[-1] in " \t\r\n":
+                    out.pop()
+                if out and out[-1] == ",":
+                    out.pop()
+                stack.pop()
+                if not stack:
+                    out.append(ch)
+                    end = k
+                    break
+            out.append(ch)
+        r = "".join(out)
+        if in_str:
+            r += '"'
+        if end is None:
+            r = _re.sub(r",\s*$", "", r) + "".join(reversed(stack))
+        v = json.loads(r)
+        return v if isinstance(v, dict) else None
+    except Exception:
+        return None
+
+
 def is_strict(policy: dict) -> bool:
     """True when the policy restricts anything the brain check enforces (otherwise calls pass exactly as before)."""
     p = policy or {}

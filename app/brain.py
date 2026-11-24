@@ -52,8 +52,9 @@ class Ctx:
     """One call's brain-check state."""
 
     def __init__(self, policy: dict, user: dict, org_id: str, model: str, offered: set, session_key: str,
-                 key_kind: str, prior: int):
+                 key_kind: str, prior: int, surface: str = ""):
         self.policy = policy
+        self.surface = surface
         self.user_id = user.get("sub", "")
         self.actor = user.get("email") or self.user_id
         self.org_id = org_id
@@ -207,7 +208,8 @@ def _prepare(con, body: dict, user: dict, model_key: str, pol: dict, org_id: str
     else:
         msgs.insert(0, {"role": "system", "content": block})
     out["messages"] = msgs
-    return out, Ctx(pol, user, org_id, model_key, offered, key, kind, prior)
+    return out, Ctx(pol, user, org_id, model_key, offered, key, kind, prior,
+                    surface=str(body.get("kryex_surface") or "").strip().lower())
 
 
 # ── checking ────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -218,6 +220,18 @@ def _check(ctx: Ctx, name: str, args, where: str) -> "dict | None":
         ctx.ended = True
         return dict(res, tool=name, where=where, counted=False)
     res = _tc.check_call(name, args, ctx.policy, ctx.offered, _cr.decide)
+    if res and res.get("rule") == "malformed":
+        # Arguments that aren't valid JSON are the model's slip, not a rule being broken: never a "blocked by policy"
+        # (a free user saw one when Qwen wrote a big file). Kryex Chat runs its own tools and reads arguments strictly:
+        # the call fails there and the model is told to resend it. Kryex Code repairs near-JSON before running a call,
+        # so the brain judges that repaired call -- exactly what the app would run; one even the repair can't read, the
+        # app can't run either (it asks the model to resend), so it passes too.
+        if ctx.surface == "chat":
+            return None
+        fixed = _tc.repair_args(args if isinstance(args, str) else json.dumps(args))
+        if fixed is None:
+            return None
+        res = _tc.check_call(name, fixed, ctx.policy, ctx.offered, _cr.decide)
     if res:
         res = dict(res, tool=name, where=where, counted=True)
         ctx.blocks.append(res)
@@ -226,14 +240,23 @@ def _check(ctx: Ctx, name: str, args, where: str) -> "dict | None":
     return res
 
 
-def _notice(blocked: list, ended: bool) -> str:
+def _is_free(ctx) -> bool:
+    try:
+        from . import policy as _policy
+        return str(getattr(ctx, "org_id", "") or "") == _policy.FREE_ORG
+    except Exception:
+        return False
+
+
+def _notice(blocked: list, ended: bool, free: bool = False) -> str:
     seen, lines = set(), []
     for b in blocked:
         m = b["message"]
         if m in seen or b["rule"] == "turn_ended":
             continue
         seen.add(m)
-        lines.append(f"Blocked by your organization's policy: {m}. Don't try another way.")
+        lines.append((f"Not run -- Kryex's safety rules for the free plan: {m}. Don't try another way." if free
+                      else f"Blocked by your organization's policy: {m}. Don't try another way."))
     if ended:
         lines.append("Stopped: several attempts to do something your organization turned off. Ask your admin if you "
                      "need it.")
@@ -360,7 +383,7 @@ def gate_json(data: dict, ctx: Ctx) -> dict:
                 msg.pop("tool_calls", None)
                 if ch.get("finish_reason") == "tool_calls":
                     ch["finish_reason"] = "stop"
-        note = _notice(blocked, ctx.ended)
+        note = _notice(blocked, ctx.ended, _is_free(ctx))
         if note:
             msg["content"] = (msg.get("content") or "") + note
         ch["message"] = msg
@@ -405,7 +428,7 @@ class _Stream:
                 {"index": n, "id": c.get("id") or f"call_{n}", "type": "function",
                  "function": {"name": c.get("name") or "", "arguments": c.get("arguments") or ""}}
                 for n, c in enumerate(allowed)]}))
-        note = _notice(blocked, self.ctx.ended)
+        note = _notice(blocked, self.ctx.ended, _is_free(self.ctx))
         if note:
             out.append(self._ev(choice, {"content": note}))
         if reason == "tool_calls" and not allowed:
