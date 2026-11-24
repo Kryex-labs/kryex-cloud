@@ -363,6 +363,8 @@ def prefs_set(user, p):
 # ── Settings > Memory > Remember things about you (app/chat/memory.py) ──────────────────────────────────────────────
 def chat_memory_list(user, p):
     from . import memory as _memory
+    if not _memory.ENABLED:
+        return {"ok": False, "error": "not available yet"}          # the Memory page doesn't show the row
     with _db() as con:
         st = _memory.state(con, user["sub"])
     return {"ok": True, **st}

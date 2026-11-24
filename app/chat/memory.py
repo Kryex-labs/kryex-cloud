@@ -12,10 +12,13 @@ of at most MAX_TEXT characters (the oldest auto-saved ones go first when full; w
 from __future__ import annotations
 
 import json
+import os
 import re
 import secrets
 import time
 
+# Off until the full design ships (categories, search past chats, 'tell Kryex what to change'): KRYEX_CHAT_MEMORY=on.
+ENABLED = os.environ.get("KRYEX_CHAT_MEMORY", "off").strip().lower() == "on"
 MAX_ITEMS = 150
 MAX_TEXT = 500
 PROMPT_MAX = 12_000          # what the model is shown (newest first when more)
@@ -67,7 +70,9 @@ def state(con, uid: str) -> dict:
     """{on (the person's switch), allowed (the organization's), active (both), items (newest first)}."""
     mem = _load(con, uid)
     allowed = org_allows(con, uid)
-    return {"on": mem["on"], "allowed": allowed, "active": mem["on"] and allowed,
+    if not ENABLED:
+        return {"on": False, "allowed": False, "active": False, "items": [], "enabled": False}
+    return {"on": mem["on"], "allowed": allowed, "active": mem["on"] and allowed, "enabled": True,
             "items": sorted(mem["items"], key=lambda i: -float(i.get("at") or 0))}
 
 
