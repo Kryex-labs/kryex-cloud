@@ -390,6 +390,15 @@ def chat_memory_clear(user, p):
         return _memory.clear(con, user["sub"])
 
 
+def chat_memory_news(user, p):
+    """The daily pass's "Memory updated from your recent chats", once: {news: {at, titles} | null}; seen=true marks it."""
+    from . import memory as _memory
+    if not _memory.ENABLED:
+        return {"ok": True, "news": None}
+    with _db() as con:
+        return {"ok": True, "news": _memory.take_news(con, user["sub"], seen=bool(p.get("seen")))}
+
+
 def chat_memory_switches(user, p):
     from . import memory as _memory
     with _db() as con:
@@ -613,7 +622,7 @@ HANDLERS = {
     "account/prefs": prefs_get, "account/prefs-set": prefs_set,
     "code/chat_memory/list": chat_memory_list, "code/chat_memory/save": chat_memory_save,
     "code/chat_memory/delete": chat_memory_delete, "code/chat_memory/clear": chat_memory_clear,
-    "code/chat_memory/switches": chat_memory_switches,
+    "code/chat_memory/switches": chat_memory_switches, "code/chat_memory/news": chat_memory_news,
     "connectors/list": connectors_list, "connectors/version": connectors_version, "connectors/connect": connectors_connect,
     "connectors/install": connectors_install, "connectors/status": connectors_status,
     "connectors/disconnect": connectors_disconnect, "personal-mcp/list": personal_mcp_list,

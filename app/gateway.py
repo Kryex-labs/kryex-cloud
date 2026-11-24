@@ -707,6 +707,66 @@ def _chat_completions(request: Request, body: dict, user: dict):
         raise
 
 
+def system_completion(user_id: str, model_key: str, system: str, prompt: str, max_tokens: int,
+                      kind: str = "memory_daily") -> tuple[str, str]:
+    """(answer text, "" | why it wasn't made). A call Kryex makes for itself on a person's behalf with no request
+    behind it (a scheduled job: the daily memory pass). Kryex's own model only -- never a person's own key -- and only
+    when the person could make the same call themselves right now: a model they may use (their organization's rules),
+    their free models not off, under the model's limit. Routed and recorded like their own calls (it shows in their
+    usage as Kryex's background work, client "server"); no tools, so the brain check has nothing to judge."""
+    if str(model_key or "").startswith("own:"):
+        return "", "own_key"
+    with db() as con:
+        rows = [r for r in _allowed_models(con, user_id) if r[0] == model_key]
+        if not rows:
+            return "", "not_allowed"
+        (_, _, kind_, base_url, upstream_model, api_key, api_version, extra_headers, _inputs,
+         provider, model_org) = rows[0]
+        if _is_free_model(model_org):
+            try:
+                _free_access.gate(con, user_id, "")
+            except HTTPException:
+                return "", "free_models_off"
+        st = _quota.states(con, user_id, [model_key])[model_key]
+        if st["limit"] and st["used"] >= st["limit"]:
+            return "", "limit"
+        quota_info = {"used": st["used"], "limit": st["limit"],
+                      "source": {"override": "override", "model": "model", "pool": "tier"}[st["scope"]],
+                      "reset_at": st["reset_at"].isoformat()}
+        api_key, extra_headers = _open_model_secrets(con, model_key, api_key, extra_headers)
+    body = {"model": model_key, "stream": False, "max_tokens": int(max_tokens),
+            "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}]}
+    bd = {"client": "server", "surface": "chat", "kind": kind}
+    t0 = time.time()
+    try:
+        if kind_ == "anthropic":
+            resp = _proxy_anthropic(body, base_url, upstream_model, api_key, api_version, user_id, model_key, t0,
+                                    quota_info, extra_headers=extra_headers, breakdown=bd, call_kind="side")
+        elif kind_ == "gemini":
+            resp = _proxy_gemini(body, base_url, upstream_model, api_key, user_id, model_key, t0, quota_info,
+                                 extra_headers=extra_headers, breakdown=bd)
+        else:
+            resp = _proxy_openai(body, base_url, upstream_model, api_key, user_id, model_key, t0, quota_info,
+                                 extra_headers=extra_headers, azure=(kind_ == "azure-openai"), api_version=api_version,
+                                 breakdown=bd, kryex_paid=_is_free_model(model_org))
+    except HTTPException as e:
+        return "", f"upstream_{e.status_code}"
+    except Exception as e:
+        log.warning("system completion failed: %s", type(e).__name__)
+        return "", "upstream_error"
+    j = resp
+    if isinstance(resp, JSONResponse):
+        if resp.status_code != 200:
+            return "", f"upstream_{resp.status_code}"
+        try:
+            j = json.loads(bytes(resp.body).decode("utf-8") or "{}")
+        except Exception:
+            return "", "upstream_error"
+    if not isinstance(j, dict) or not isinstance(j.get("choices"), list) or not j["choices"]:
+        return "", "upstream_error"
+    return str((j["choices"][0].get("message") or {}).get("content") or "").strip(), ""
+
+
 def _own_key_call(request: Request, body: dict, user: dict, surface):
     """A model from the person's OWN API key saved to their Kryex account ("own:<key id>:<model>": Settings > Models'
     account models, e.g. Connect OpenRouter on the web), called like any model by Kryex Code on another computer and by

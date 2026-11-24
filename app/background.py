@@ -164,7 +164,9 @@ def _run_notify(raw: bytes):
 
 def _jobs():
     from . import audit_seal, connector_health, crypto_vault, provider_costs, signups, status_page
-    return {"connector-health": connector_health.tick,
+    from .chat import memory as chat_memory
+    return {"chat-memory-daily": chat_memory.daily_tick,
+            "connector-health": connector_health.tick,
             "signup-notify": signups.tick,
             "seal-existing": crypto_vault.tick,
             "audit-seal": audit_seal.tick,
