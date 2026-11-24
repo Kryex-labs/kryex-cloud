@@ -54,9 +54,19 @@ class LocalBackend:
             raise ValueError("too big")
         p = self._p(path)
         p.parent.mkdir(parents=True, exist_ok=True)
-        tmp = p.with_suffix(p.suffix + ".tmp")
+        # A temp name of its own (two saves of one chat at once never share one), and a short retry: on Windows the
+        # rename fails while a reader still has the file open (local runs and tests; production uses Cloud Storage).
+        tmp = p.with_suffix(p.suffix + f".{os.getpid()}.{threading.get_ident()}.tmp")
         tmp.write_bytes(data)
-        os.replace(tmp, p)
+        for attempt in range(20):
+            try:
+                os.replace(tmp, p)
+                return
+            except PermissionError:
+                if attempt == 19:
+                    tmp.unlink(missing_ok=True)
+                    raise
+                time.sleep(0.05)
 
     def list_prefix(self, prefix: str) -> list:
         base = self._p(prefix)
