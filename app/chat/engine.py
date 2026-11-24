@@ -528,6 +528,8 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
         except Exception:
             mem_state = {}
         about = (about or "") + _memory.prompt_section(mem_state)
+        if mem_state.get("entries"):
+            yield _ev({"type": "status", "text": "Checking memory"})   # the app shows it until the model answers
         try:      # the person's connectors, read once for this turn (Gmail, Drive ... and MCP servers they added)
             conns = await run_in_threadpool(_connect.connections, user)
         except Exception:
