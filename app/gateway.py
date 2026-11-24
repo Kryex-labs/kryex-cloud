@@ -216,7 +216,8 @@ def _model_limits(keys) -> dict:
     return out
 
 
-def _usage_chunk(rid, created, model_key, tin, tout, cached=None, cache_write=None, cache_write_1h=None) -> bytes:
+def _usage_chunk(rid, created, model_key, tin, tout, cached=None, cache_write=None, cache_write_1h=None,
+                 extra=None) -> bytes:
     """The final OpenAI-style streaming chunk that carries token usage
     (`choices: []` + `usage`). Clients only get it when they ask for it with
     stream_options.include_usage -- the desktop app does, and without it every
@@ -232,7 +233,7 @@ def _usage_chunk(rid, created, model_key, tin, tout, cached=None, cache_write=No
                            # (OpenRouter's field name) and the 1-hour part of it, so its cost can be worked out.
                            **({"cache_write_tokens": int(cache_write or 0)} if cache_write is not None else {}),
                            **({"cache_write_1h_tokens": int(cache_write_1h or 0)} if cache_write_1h is not None else {}))}
-                          if cached is not None or cache_write is not None else {}))}
+                          if cached is not None or cache_write is not None else {}), **(extra or {}))}
     ) + "\n\n").encode()
 
 
@@ -579,6 +580,8 @@ def _chat_completions(request: Request, body: dict, user: dict):
     surface   = _client_filter.surface_of_body(body)    # read before kryex_* fields are dropped below
     call_kind = str(body.get("kryex_call") or "")        # read before _strip_effort drops every kryex_* field
     brain_ctx = None
+    if model_key.startswith("own:"):
+        return _own_key_call(request, body, user, surface)
 
     with db() as con:
         allowed = _allowed_models(con, user_id)
@@ -702,6 +705,39 @@ def _chat_completions(request: Request, body: dict, user: dict):
             alts = _working_alternatives(user_id, model_key, base_url)
             raise HTTPException(502, f"{e.detail} | kryex_alternatives: {json.dumps(alts)}")
         raise
+
+
+def _own_key_call(request: Request, body: dict, user: dict, surface):
+    """A model from the person's OWN API key saved to their Kryex account ("own:<key id>:<model>": Settings > Models'
+    account models, e.g. Connect OpenRouter on the web), called like any model by Kryex Code on another computer and by
+    the web's Code tab. Their provider bills them: no Kryex limit, never Kryex's free fallback, never counted as Kryex
+    usage. The organization's rules apply exactly as for any model (the policy check-in, the brain's prepare and
+    gate); effort as asked, within what the model takes; prompt caching as in Kryex Chat (app/chat/ownkey.complete).
+    The usage carries OpenRouter's own cost, or the list-price figure (kryex_calc_cost_usd / kryex_calc_source).
+    Refusals are the desktop's codes in the body: personal_keys_off 403, own_key_missing 404, own_key_unreadable 409,
+    own_key_rejected 401, own_key_no_credit 402 (_own_key_error)."""
+    from .chat import ownkey as _ownkey
+    with db() as con:
+        spec = _ownkey.resolve(con, user, str(body.get("model") or ""), None)
+        _policy_check_in(con, user, request.headers.get("x-kryex-policy") or "")
+    return _ownkey.complete(request, body, user, spec, client=_client_filter.client_of_claims(user), surface=surface,
+                            code=True)
+
+
+def _own_usage_extra(breakdown, model_key, upstream_model, base_url, usage) -> dict:
+    """For an own-key call from Code (breakdown "kryex_calc", set by ownkey.complete): a call its provider didn't price
+    (anything but OpenRouter's usage.cost) gets the list-price figure, so the app can show its "≈" cost. {} otherwise.
+    Never raises."""
+    if not (breakdown or {}).get("kryex_calc") or not _is_own_key(model_key) or not isinstance(usage, dict):
+        return {}
+    if usage.get("cost") is not None:
+        return {}
+    try:
+        from .chat import prices as _prices
+        c = _prices.calculated(_own_provider(model_key), upstream_model, usage, base_url=base_url or "")
+    except Exception:
+        return {}
+    return {"kryex_calc_cost_usd": c, "kryex_calc_source": "list_price"} if c is not None else {}
 
 
 # ── What a call to a model Kryex pays for may carry ──────────────────────────
@@ -1727,6 +1763,8 @@ def _proxy_openai(body, base_url, upstream_model, api_key, user_id, model_key, t
                 cache_write=_openrouter_cache_write(u), cost=cost, cost_source=cost_src)
         if isinstance(data.get("usage"), dict) and not _is_own_key(model_key):
             data["usage"] = _client_usage(data["usage"])
+        elif isinstance(data.get("usage"), dict):
+            data["usage"].update(_own_usage_extra(breakdown, model_key, upstream_model, base_url, data["usage"]))
         data["model"] = model_key         # clients see the Kryex id, not upstream
         if quota_info:
             data["kryex_quota"] = quota_info
@@ -1776,6 +1814,10 @@ def _proxy_openai(body, base_url, upstream_model, api_key, user_id, model_key, t
                         if isinstance(ev.get("usage"), dict) and any(k in ev["usage"] for k in _PRIVATE_USAGE_KEYS) \
                                 and not _is_own_key(model_key):
                             ev["usage"] = _client_usage(ev["usage"])
+                            line = b"data: " + json.dumps(ev).encode()
+                        _x = _own_usage_extra(breakdown, model_key, upstream_model, base_url, ev.get("usage"))
+                        if _x:
+                            ev["usage"].update(_x)
                             line = b"data: " + json.dumps(ev).encode()
                     except Exception:
                         pass
@@ -2243,6 +2285,11 @@ def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
                 "usage": {"prompt_tokens": tin, "completion_tokens": tout,
                           "total_tokens": tin + tout,
                           "prompt_tokens_details": {"cached_tokens": cached}}}
+        if _is_own_key(model_key):
+            _w1 = _anthropic_cache_write_1h(data.get("usage"))
+            out["usage"]["prompt_tokens_details"].update({"cache_write_tokens": int(wrote or 0),
+                                                          "cache_write_1h_tokens": int(_w1 or 0)})
+            out["usage"].update(_own_usage_extra(breakdown, model_key, upstream_model, base_url, out["usage"]))
         if quota_info:
             out["kryex_quota"] = quota_info
         if effort:
@@ -2343,8 +2390,13 @@ def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
                         stop_reason = sr
             yield chunk({}, finish=_FINISH_MAP.get(stop_reason, "stop"))
             if (body.get("stream_options") or {}).get("include_usage"):
+                _own = _is_own_key(model_key)
+                _x = _own_usage_extra(breakdown, model_key, upstream_model, base_url, {
+                    "prompt_tokens": tin, "completion_tokens": tout,
+                    "prompt_tokens_details": {"cached_tokens": cached or 0, "cache_write_tokens": wrote or 0,
+                                              "cache_write_1h_tokens": wrote_1h or 0}}) if _own else {}
                 yield _usage_chunk(rid, created, model_key, tin, tout, cached,
-                                   **({"cache_write": wrote, "cache_write_1h": wrote_1h} if _is_own_key(model_key) else {}))
+                                   **({"cache_write": wrote, "cache_write_1h": wrote_1h} if _own else {}), extra=_x)
             if quota_info:
                 yield ("data: " + json.dumps({"kryex_quota": quota_info}) + "\n\n").encode()
             if effort:
@@ -2599,6 +2651,7 @@ def _proxy_gemini(body, base_url, upstream_model, api_key, user_id, model_key, t
         out = {"id": rid, "object": "chat.completion", "created": created, "model": model_key,
                "choices": [{"index": 0, "finish_reason": finish, "message": message}],
                "usage": {"prompt_tokens": tin, "completion_tokens": tout, "total_tokens": tin + tout}}
+        out["usage"].update(_own_usage_extra(breakdown, model_key, upstream_model, base_url, out["usage"]))
         if quota_info:
             out["kryex_quota"] = quota_info
         if effort:
@@ -2675,7 +2728,9 @@ def _proxy_gemini(body, base_url, upstream_model, api_key, user_id, model_key, t
                      ("length" if finish_reason_seen == "MAX_TOKENS" else "stop")
             yield chunk({}, finish=finish)
             if (body.get("stream_options") or {}).get("include_usage"):
-                yield _usage_chunk(rid, created, model_key, tin, tout)
+                yield _usage_chunk(rid, created, model_key, tin, tout,
+                                   extra=_own_usage_extra(breakdown, model_key, upstream_model, base_url,
+                                                          {"prompt_tokens": tin, "completion_tokens": tout}))
             if quota_info:
                 yield ("data: " + json.dumps({"kryex_quota": quota_info}) + "\n\n").encode()
             if effort:

@@ -535,31 +535,59 @@ def resolve(con, user: dict, model: str, transient: dict | None) -> dict:
             "model_key": f"own:{provider}:{upstream}"}
 
 
-def complete(request, body: dict, user: dict, spec: dict):
+def _has_marks(messages) -> bool:
+    """The caller already placed its own cache breakpoints on the messages (Anthropic allows four in all): leave them
+    as they are. Looks at the blocks themselves, never the text (a chat ABOUT cache_control is still marked)."""
+    for m in messages or []:
+        if not isinstance(m, dict):
+            continue
+        if "cache_control" in m:
+            return True
+        c = m.get("content")
+        if isinstance(c, list) and any(isinstance(b, dict) and "cache_control" in b for b in c):
+            return True
+    return False
+
+
+def complete(request, body: dict, user: dict, spec: dict, client: str = "chat", surface=None, code: bool = False):
     """Like gateway._chat_completions, for the person's own key: the organization's rules apply (brain prepare / gate),
-    nothing is charged to Kryex limits (model key "own:...", skipped by gateway._record)."""
+    nothing is charged to Kryex limits (model key "own:...", skipped by gateway._record).
+
+    code=True: Kryex Code calling an account model through the gateway (gateway._own_key_call) -- the effort it asked
+    for (within what the model takes), readable thinking when asked, its own call kind, the app and surface it came
+    from, and the list-price figure on the usage when the provider sends no cost. Kryex Chat (code=False) is exactly as
+    before: no effort, no thinking shown, surface "chat"."""
     from .. import gateway as _gw
     from .. import brain as _brain
     from ..main import db
     brain_ctx = None
     session = str(body.get("kryex_session") or "")[:256]      # read before _strip_effort drops every kryex_* field
-    side = str(body.get("kryex_call") or "") == "side"
+    call_kind = str(body.get("kryex_call") or "")
+    side = call_kind == "side"
+    show_thinking = code and str(body.get("kryex_thinking") or "") == "show"
+    effort = None
     with db() as con:
         body, brain_ctx = _brain.prepare(con, body, user, spec["model_key"])
-    body, _requested = _gw._strip_effort(body)
+        body, requested = _gw._strip_effort(body)
+        if code:
+            effort = _gw._resolve_effort(con, user["sub"], spec["model_key"], requested, spec["kind"],
+                                         spec["provider"], spec["base_url"], spec["model"], None)
     body = dict(body, model=spec["model"])
     t0 = time.time()
-    bd = {"client": "chat", "surface": "chat", "own_key": True}
+    bd = {"client": client or "chat", "surface": (surface or "code") if code else "chat", "own_key": True}
+    if code:
+        bd["kryex_calc"] = True
     if spec["provider"] == "openrouter" and OWNKEY_CACHE:
-        if session:
+        if session and not body.get("session_id"):
             body["session_id"] = session                       # same provider host for the whole chat
-        if _or_marks(spec["model"]) and isinstance(body.get("messages"), list):
+        if (_or_marks(spec["model"]) and isinstance(body.get("messages"), list)
+                and not (code and _has_marks(body["messages"]))):
             plain = body
             try:
                 resp = _gw._proxy_openai(dict(body, messages=_mark_cache(body["messages"], tail=not side)),
                                          spec["base_url"], spec["model"], spec["key"], user["sub"], spec["model_key"],
                                          t0, {}, extra_headers={}, azure=False, api_version="", breakdown=bd,
-                                         effort=None, kryex_paid=False)
+                                         effort=effort, kryex_paid=False)
             except HTTPException as e:
                 # A route that refuses the breakpoints ("No endpoints found that support cache control"): the same
                 # call without them, exactly as before caching was added.
@@ -568,18 +596,19 @@ def complete(request, body: dict, user: dict, spec: dict):
                 log.warning("own key: cache breakpoints refused by %s, sent without", spec["model"])
                 resp = _gw._proxy_openai(plain, spec["base_url"], spec["model"], spec["key"], user["sub"],
                                          spec["model_key"], t0, {}, extra_headers={}, azure=False, api_version="",
-                                         breakdown=bd, effort=None, kryex_paid=False)
+                                         breakdown=bd, effort=effort, kryex_paid=False)
             return _gw._brain_gate(resp, brain_ctx)
     if spec["kind"] == "anthropic":
         resp = _gw._proxy_anthropic(body, spec["base_url"], spec["model"], spec["key"], ANTHROPIC_VERSION,
                                     user["sub"], spec["model_key"], t0, {}, extra_headers={}, breakdown=bd,
-                                    effort=None, show_thinking=False, call_kind="side" if side else "")
+                                    effort=effort, show_thinking=show_thinking,
+                                    call_kind=call_kind if code else ("side" if side else ""))
     elif spec["kind"] == "gemini":
         resp = _gw._proxy_gemini(body, spec["base_url"], spec["model"], spec["key"], user["sub"], spec["model_key"], t0, {},
-                                 extra_headers={}, breakdown=bd, effort=None, show_thinking=False)
+                                 extra_headers={}, breakdown=bd, effort=effort, show_thinking=show_thinking)
     else:
         resp = _gw._proxy_openai(body, spec["base_url"], spec["model"], spec["key"], user["sub"], spec["model_key"], t0, {},
-                                 extra_headers={}, azure=False, api_version="", breakdown=bd, effort=None, kryex_paid=False)
+                                 extra_headers={}, azure=False, api_version="", breakdown=bd, effort=effort, kryex_paid=False)
     return _gw._brain_gate(resp, brain_ctx)
 
 
