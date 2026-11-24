@@ -80,6 +80,24 @@ def _save(con, uid: str, mem: dict) -> None:
                           "entries": mem.get("entries") or []}), u=uid)
 
 
+def _mutate(con, uid: str, change) -> dict:
+    """change(mem) -> result; the memory is saved when result["ok"]. Under a lock on the person's row: a chat turn and
+    the page (or two tabs) changing memory at the same moment never undo each other -- each reads what the other wrote."""
+    from .. import dbtx
+    tx = dbtx.begin(con)
+    try:
+        con.run("select 1 from kryex.profiles where user_id = cast(:u as uuid) for update", u=uid)
+        mem = _load(con, uid)
+        res = change(mem)
+        if res.get("ok"):
+            _save(con, uid, mem)
+        dbtx.commit(con, tx)
+        return res
+    except Exception:
+        dbtx.rollback(con, tx)
+        raise
+
+
 def org_allows(con, uid: str) -> bool:
     try:
         r = con.run("""select o.settings->'kryex_code'->>'chat_memory'
@@ -103,13 +121,13 @@ def state(con, uid: str) -> dict:
 
 
 def set_switches(con, uid: str, generate=None, search_chats=None) -> dict:
-    mem = _load(con, uid)
-    if generate is not None:
-        mem["generate"] = bool(generate)
-    if search_chats is not None:
-        mem["search_chats"] = bool(search_chats)
-    _save(con, uid, mem)
-    return {"ok": True, "generate": mem["generate"], "search_chats": mem["search_chats"]}
+    def change(mem):
+        if generate is not None:
+            mem["generate"] = bool(generate)
+        if search_chats is not None:
+            mem["search_chats"] = bool(search_chats)
+        return {"ok": True, "generate": mem["generate"], "search_chats": mem["search_chats"]}
+    return _mutate(con, uid, change)
 
 
 # ── changing entries (the model, the page, "tell Kryex what to change") ────────────────────────────────────────────
@@ -135,61 +153,62 @@ def save_entry(con, uid: str, cat: str = "", title: str = "", summary=None, add=
                eid: str = "", src: str = "auto") -> dict:
     """Make or change one entry. Found by id, else by (category, title). summary replaces; add / remove change detail
     points one by one (the model's way); details replaces them all (the page's edit). -> {ok, entry} | {ok: False, error}."""
-    mem = _load(con, uid)
     cat = (cat or "").strip().lower()
     title = _clean(title, MAX_TITLE)
-    e = _find(mem["entries"], eid=eid, cat=cat, title=title)
-    if eid and not e:
-        return {"ok": False, "error": f"No memory entry '{eid}'."}
-    if not e:
-        if cat not in CATEGORIES:
-            return {"ok": False, "error": "category must be you, topics or areas."}
-        if not title:
-            return {"ok": False, "error": "A new entry needs a title."}
-        if len(mem["entries"]) >= MAX_ENTRIES:
-            return {"ok": False, "error": f"Memory is full ({MAX_ENTRIES} entries): merge or delete some first."}
-        e = {"id": "m_" + secrets.token_hex(4), "cat": cat, "title": title, "summary": "", "details": [],
-             "created": round(time.time(), 3), "src": src}
-        mem["entries"].append(e)
-    new_details = list(e["details"])
-    if details is not None:
-        new_details = [_clean(d, MAX_DETAIL) for d in (details or []) if _clean(d, MAX_DETAIL)]
-    for d in (remove or []):
-        d = _clean(d, MAX_DETAIL).lower()
-        new_details = [x for x in new_details if x.lower() != d and d not in x.lower()]
-    for d in (add or []):
-        d = _clean(d, MAX_DETAIL)
-        if d and d.lower() not in (x.lower() for x in new_details):
-            new_details.append(d)
-    new_summary = _clean(summary, MAX_SUMMARY) if summary is not None else e["summary"]
-    new_title = (title or e["title"]) if eid else e["title"]   # found by title: keep its own spelling; rename by id only
-    if cat in CATEGORIES and eid:
-        e["cat"] = cat
-    why = refused(new_title, new_summary, *new_details)
-    if why:
-        return {"ok": False, "error": why}
-    e.update(title=new_title, summary=new_summary, details=new_details[-MAX_DETAILS:], updated=round(time.time(), 3))
-    if src != "auto":
-        e["src"] = src
-    _save(con, uid, mem)
-    return {"ok": True, "entry": e}
+
+    def change(mem):
+        e = _find(mem["entries"], eid=eid, cat=cat, title=title)
+        if eid and not e:
+            return {"ok": False, "error": f"No memory entry '{eid}'."}
+        if not e:
+            if cat not in CATEGORIES:
+                return {"ok": False, "error": "category must be you, topics or areas."}
+            if not title:
+                return {"ok": False, "error": "A new entry needs a title."}
+            if len(mem["entries"]) >= MAX_ENTRIES:
+                return {"ok": False, "error": f"Memory is full ({MAX_ENTRIES} entries): merge or delete some first."}
+            e = {"id": "m_" + secrets.token_hex(4), "cat": cat, "title": title, "summary": "", "details": [],
+                 "created": round(time.time(), 3), "src": src}
+            mem["entries"].append(e)
+        new_details = list(e["details"])
+        if details is not None:
+            new_details = [_clean(d, MAX_DETAIL) for d in (details or []) if _clean(d, MAX_DETAIL)]
+        for d in (remove or []):
+            d = _clean(d, MAX_DETAIL).lower()
+            new_details = [x for x in new_details if x.lower() != d and d not in x.lower()]
+        for d in (add or []):
+            d = _clean(d, MAX_DETAIL)
+            if d and d.lower() not in (x.lower() for x in new_details):
+                new_details.append(d)
+        new_summary = _clean(summary, MAX_SUMMARY) if summary is not None else e["summary"]
+        new_title = (title or e["title"]) if eid else e["title"]   # found by title: keep its own spelling; rename by id only
+        if cat in CATEGORIES and eid:
+            e["cat"] = cat
+        why = refused(new_title, new_summary, *new_details)
+        if why:
+            return {"ok": False, "error": why}
+        e.update(title=new_title, summary=new_summary, details=new_details[-MAX_DETAILS:], updated=round(time.time(), 3))
+        if src != "auto":
+            e["src"] = src
+        return {"ok": True, "entry": e}
+    return _mutate(con, uid, change)
 
 
 def delete_entry(con, uid: str, eid: str) -> dict:
-    mem = _load(con, uid)
-    keep = [e for e in mem["entries"] if e["id"] != eid]
-    if len(keep) == len(mem["entries"]):
-        return {"ok": False, "error": f"No memory entry '{eid}'."}
-    mem["entries"] = keep
-    _save(con, uid, mem)
-    return {"ok": True}
+    def change(mem):
+        keep = [e for e in mem["entries"] if e["id"] != eid]
+        if len(keep) == len(mem["entries"]):
+            return {"ok": False, "error": f"No memory entry '{eid}'."}
+        mem["entries"] = keep
+        return {"ok": True}
+    return _mutate(con, uid, change)
 
 
 def clear(con, uid: str) -> dict:
-    mem = _load(con, uid)
-    mem["entries"] = []
-    _save(con, uid, mem)
-    return {"ok": True}
+    def change(mem):
+        mem["entries"] = []
+        return {"ok": True}
+    return _mutate(con, uid, change)
 
 
 # ── searching past chats (kryex.chat_search, migration 093) ────────────────────────────────────────────────────────
