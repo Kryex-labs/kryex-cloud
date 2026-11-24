@@ -99,6 +99,29 @@ def batch_only_reason(model_id: str) -> str:
     return BATCH_ONLY_MESSAGE.format(m=mid, alt=f" ({base})" if base else "")
 
 
+# How a key reached the account (migration 097, Kryex Admin > Own models): Kryex's Connect OpenRouter sign-in on the
+# web (set only by connect_openrouter), the desktop app's Connect OpenRouter, a key the person pasted, or one the
+# desktop app copied up from its own model list. Apps may say connect_desktop / desktop / pasted; anything else is pasted.
+VIA_FROM_APPS = ("connect_desktop", "desktop", "pasted")
+
+
+def _via(provider: str, via, default: str = "pasted") -> str:
+    v = str(via or "").strip().lower()
+    if v == "connect_desktop" and str(provider or "").lower() != "openrouter":
+        v = ""
+    return v if v in VIA_FROM_APPS else default
+
+
+def _set_via(con, kid: str, via: str) -> None:
+    """Record how the key came in (no-op before migration 097). Never raises."""
+    try:
+        from .. import client_filter as _cf
+        if _cf.has_column(con, "user_api_keys", "via"):
+            con.run("update kryex.user_api_keys set via = :v where id = cast(:k as uuid)", v=via, k=kid)
+    except Exception as e:
+        log.info("key origin not recorded: %s", type(e).__name__)
+
+
 def _clean_custom_models(models) -> list:
     """A custom connection's model ids are whatever that server calls them (an Azure deployment name with spaces, an
     Ollama tag): any printable text up to 200 characters, at most 50."""
@@ -220,7 +243,7 @@ def _custom_hint(kind: str, conn: dict, host: str) -> str:
 
 
 def save_custom(con, user: dict, kind: str, connection: dict, models, label: str = "", key: str = "",
-                base_url: str = "") -> dict:
+                base_url: str = "", via=None) -> dict:
     from .. import crypto_vault as _vault
     _refuse_if_off(user)
     kind = str(kind or "").strip().lower()
@@ -238,6 +261,7 @@ def save_custom(con, user: dict, kind: str, connection: dict, models, label: str
                    "(cast(:u as uuid), :p, :l, :s, :h, cast(:m as jsonb)" + (", :k, :ho" if with_kind else "") + ") returning id",
                    u=user["sub"], p=CUSTOM, l=str(label or "")[:80], s=blob, h=_custom_hint(kind, conn, host),
                    m=json.dumps(models), **({"k": kind, "ho": host} if with_kind else {}))
+    _set_via(con, str(rows[0][0]), _via("custom", via, default="desktop"))   # kept for the person's computers
     return next(k for k in list_keys(con, user["sub"]) if k["id"] == str(rows[0][0]))
 
 
@@ -265,7 +289,7 @@ OPENROUTER_LABEL = "OpenRouter"
 OAUTH_LABELS = {"OpenRouter", "OpenRouter · connected on the web", "OpenRouter · Kryex Code"}
 
 
-def save_key(con, user: dict, provider: str, key: str, models, label: str = "") -> dict:
+def save_key(con, user: dict, provider: str, key: str, models, label: str = "", via=None) -> dict:
     from .. import crypto_vault as _vault
     _refuse_if_off(user)
     provider = str(provider or "").strip().lower()
@@ -283,6 +307,7 @@ def save_key(con, user: dict, provider: str, key: str, models, label: str = "") 
     rows = con.run("insert into kryex.user_api_keys (user_id, provider, label, sealed, hint, models) values "
                    "(cast(:u as uuid), :p, :l, :s, :h, cast(:m as jsonb)) returning id",
                    u=user["sub"], p=provider, l=str(label or "")[:80], s=blob, h=key[-4:], m=json.dumps(models))
+    _set_via(con, str(rows[0][0]), _via(provider, via))
     return next(k for k in list_keys(con, user["sub"]) if k["id"] == str(rows[0][0]))
 
 
@@ -611,6 +636,7 @@ def connect_openrouter(con, user: dict, code: str, verifier: str) -> dict:
                     "(cast(:u as uuid), 'openrouter', :l, :s, :h, '[]'::jsonb) returning id",
                     u=user["sub"], l=OPENROUTER_LABEL, s=blob, h=key[-4:])
         kid = str(r[0][0])
+    _set_via(con, kid, "connect_web")              # Kryex's own Connect OpenRouter sign-in made this key
     return next(k for k in list_keys(con, user["sub"]) if k["id"] == kid)
 
 

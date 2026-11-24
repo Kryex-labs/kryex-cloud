@@ -278,15 +278,18 @@ def list_keys(user: dict = Depends(chat_user)):
 
 @router.post("/v1/chat/keys")
 def save_key(body: dict, user: dict = Depends(chat_user)):
-    """Save a key to the account {provider, key, models, label?}. The key is never returned again (only its last 4)."""
+    """Save a key to the account {provider, key, models, label?, via?}. The key is never returned again (only its last 4).
+    via (migration 097): "connect_desktop" (the desktop app's Connect OpenRouter), "desktop" (copied from the desktop
+    app's model list) or "pasted" (the default)."""
     b = body or {}
     with _db() as con:
         if str(b.get("provider") or "").strip().lower() == _ownkey.CUSTOM:
             # A connection kept for the person's own computers (never called by Kryex's servers).
             return _ownkey.save_custom(con, user, b.get("kind"), b.get("connection") if isinstance(b.get("connection"), dict) else {},
                                        b.get("models"), b.get("label") or "", key=str(b.get("key") or ""),
-                                       base_url=str(b.get("base_url") or ""))
-        return _ownkey.save_key(con, user, b.get("provider"), b.get("key"), b.get("models"), b.get("label") or "")
+                                       base_url=str(b.get("base_url") or ""), via=b.get("via"))
+        return _ownkey.save_key(con, user, b.get("provider"), b.get("key"), b.get("models"), b.get("label") or "",
+                                via=b.get("via"))
 
 
 @router.post("/v1/chat/keys/openrouter")

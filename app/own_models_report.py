@@ -48,12 +48,22 @@ def _models_of(v) -> list:
         return []
 
 
-def _how(provider: str, label: str) -> str:
-    """How the key came in: Connect OpenRouter (the sign-in button) or a key the person pasted."""
+HOW = ("connect_web", "connect_desktop", "pasted", "desktop")
+
+
+def _how(provider: str, label: str, via=None) -> str:
+    """How the key reached the account: what the server recorded when it was saved (migration 097: connect_web =
+    Kryex's Connect OpenRouter on the web, connect_desktop = the desktop app's Connect OpenRouter, pasted, desktop =
+    copied from the desktop app's model list). Before 097: Connect's label, else pasted."""
+    v = str(via or "").strip().lower()
+    if v in HOW:
+        return v
     lab = (label or "").strip().lower()
-    if provider == "openrouter" and lab in CONNECT_LABELS:
-        return "web" if "web" in lab else "connect"
-    return "pasted"
+    return "connect_web" if provider == "openrouter" and lab in CONNECT_LABELS else "pasted"
+
+
+def is_connect(how: str) -> bool:
+    return how in ("connect_web", "connect_desktop")
 
 
 def _where_sql(client: str) -> tuple[str, dict]:
@@ -88,8 +98,10 @@ def report(con, days: int = 30, client: str = "") -> dict:
     det = "u.surface, u.kind, u.key_id::text, u.calc_cost_usd" if has_detail else "null::text, null::text, null::text, null::numeric"
 
     # ── keys saved to accounts ────────────────────────────────────────────────────────────────────────────────────
-    keys = con.run("""select k.id::text, k.user_id::text, coalesce(p.email, au.email), k.provider, coalesce(k.label, ''),
-                             k.hint, k.models, k.created_at, k.last_used_at, k.kind, k.host
+    has_via = bool(con.run("""select 1 from information_schema.columns where table_schema = 'kryex'
+                                and table_name = 'user_api_keys' and column_name = 'via'"""))
+    keys = con.run(f"""select k.id::text, k.user_id::text, coalesce(p.email, au.email), k.provider, coalesce(k.label, ''),
+                             k.hint, k.models, k.created_at, k.last_used_at, k.kind, k.host, {"k.via" if has_via else "null::text"}
                         from kryex.user_api_keys k
                         left join kryex.profiles p on p.user_id = k.user_id
                         left join auth.users au on au.id = k.user_id
@@ -114,14 +126,14 @@ def report(con, days: int = 30, client: str = "") -> dict:
         if c["key_id"]:
             by_key.setdefault(c["key_id"], []).append(c)
     connections = []
-    for (kid, uid, email, provider, label, hint, models, created, last_used, kind, host) in keys:
+    for (kid, uid, email, provider, label, hint, models, created, last_used, kind, host, via) in keys:
         cs = by_key.get(kid, [])
         oks = [c for c in cs if c["status"] == "ok"]
         fails = [c for c in cs if c["status"] != "ok"]
         last = cs[0] if cs else None
         connections.append({
             "id": kid, "user_id": uid, "email": email or "(deleted account)", "provider": provider, "label": label,
-            "how": _how(provider, label), "kind": kind, "host": host, "hint": hint, "models": _models_of(models),
+            "how": _how(provider, label, via), "kind": kind, "host": host, "hint": hint, "models": _models_of(models),
             "connected_at": _iso(created), "last_used_at": _iso(last_used),
             "calls": len(cs), "failures": len(fails), "last_call": _iso(last["ts"]) if last else None,
             "last_model": last["model"] if last else None,
@@ -203,8 +215,11 @@ def report(con, days: int = 30, client: str = "") -> dict:
         "days": days, "client": client or "",
         "keys": len(connections), "people_with_keys": len({c["user_id"] for c in connections}),
         "openrouter_connected": len({c["user_id"] for c in or_keys}),
-        "openrouter_via_connect": len({c["user_id"] for c in or_keys if c["how"] in ("web", "connect")}),
-        "openrouter_pasted": len({c["user_id"] for c in or_keys if c["how"] == "pasted"}),
+        "openrouter_via_connect": len({c["user_id"] for c in or_keys if is_connect(c["how"])}),
+        "openrouter_via_connect_web": len({c["user_id"] for c in or_keys if c["how"] == "connect_web"}),
+        "openrouter_via_connect_desktop": len({c["user_id"] for c in or_keys if c["how"] == "connect_desktop"}),
+        "openrouter_pasted": len({c["user_id"] for c in or_keys if not is_connect(c["how"])}),
+        "how_recorded": has_via,
         "people_active": len({c["user_id"] for c in rows}), "calls": len(rows), "failures": fails_n,
         "error_rate": round(100.0 * fails_n / len(rows), 1) if rows else 0.0,
         "cost": round(sum(c["cost"] or 0.0 for c in rows), 6),
