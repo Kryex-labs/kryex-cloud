@@ -304,6 +304,62 @@ def global_instructions_save(user, p):
     return {"ok": True}
 
 
+# ── Preferences that follow the person, not the device ─────────────────────────────────────────────────────────────
+# What someone sets in one place (the web, a second computer) applies everywhere they sign in: the app's own
+# localStorage keys for appearance, the Effort picks, the agent toggles, the web's model pick. Layout (pane sizes,
+# collapsed groups) and permission modes stay with each device. Kept in profiles.settings.ui_prefs as
+# {key: {"v": value or null (removed), "t": the server's time it was saved}}; the server stamps the time, so devices
+# whose clocks disagree still agree on the latest change. One atomic merge per save: two devices saving different
+# settings at once never undo each other.
+PREF_KEYS = frozenset({
+    "kryexTheme", "kryexUiFontScale", "kryexUiFontFamily", "kryexCodeFontFamily", "kryexTermFont", "kryexReduceMotion",
+    "kryexPointerCursor", "kryex.lang", "kryexAvatarStyle", "kryexEffortByModel", "kryexDesignEnabled",
+    "kryexBehavioralRulesEnabled", "kryexDocExtractMode", "kryexToolLoadingMode", "kryexStuckLoopRecoveryEnabled",
+    "kryexFailedAttemptsEnabled", "kryex.modelSuggest.off", "kryexSaveCost", "kryex-web:chat-prefs",
+})
+PREF_VALUE_MAX = 8192
+
+
+def _prefs(con, uid: str) -> dict:
+    r = con.run("select coalesce(settings->'ui_prefs', '{}'::jsonb) from kryex.profiles where user_id = cast(:u as uuid)",
+                u=uid)
+    raw = r[0][0] if r else {}
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw or "{}")
+        except Exception:
+            raw = {}
+    return {k: v for k, v in (raw or {}).items()
+            if k in PREF_KEYS and isinstance(v, dict) and (v.get("v") is None or isinstance(v.get("v"), str))}
+
+
+def prefs_get(user, p):
+    with _db() as con:
+        return {"ok": True, "prefs": _prefs(con, user["sub"])}
+
+
+def prefs_set(user, p):
+    """{changes: {key: value | null}} -> {ok, saved: {key: t}}. Keys outside PREF_KEYS, non-string values and values
+    over PREF_VALUE_MAX are left out (never an error: an older or newer app may know other keys)."""
+    import time as _time
+    ch = p.get("changes")
+    if not isinstance(ch, dict) or len(ch) > 64:
+        return {"ok": False, "error": "Nothing to save."}
+    now = round(_time.time(), 3)
+    out = {}
+    for k, v in ch.items():
+        if k not in PREF_KEYS or (v is not None and not isinstance(v, str)) or (isinstance(v, str) and len(v) > PREF_VALUE_MAX):
+            continue
+        out[k] = {"v": v, "t": now}
+    if out:
+        with _db() as con:
+            con.run("""update kryex.profiles
+                          set settings = jsonb_set(coalesce(settings, '{}'::jsonb), '{ui_prefs}',
+                                                   coalesce(settings->'ui_prefs', '{}'::jsonb) || cast(:ch as jsonb))
+                        where user_id = cast(:u as uuid)""", ch=json.dumps(out), u=user["sub"])
+    return {"ok": True, "saved": {k: v["t"] for k, v in out.items()}}
+
+
 def org_content(user, p):
     from .. import org_agent as _oa
     with _db() as con:
@@ -516,6 +572,7 @@ def personal_mcp_remove(user, p):
 
 
 HANDLERS = {
+    "account/prefs": prefs_get, "account/prefs-set": prefs_set,
     "connectors/list": connectors_list, "connectors/version": connectors_version, "connectors/connect": connectors_connect,
     "connectors/install": connectors_install, "connectors/status": connectors_status,
     "connectors/disconnect": connectors_disconnect, "personal-mcp/list": personal_mcp_list,
