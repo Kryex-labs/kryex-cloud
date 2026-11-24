@@ -1263,6 +1263,12 @@ def _upstream_failed(user_id, model_key, t0, breakdown, status, text):
     """Book a failed upstream call and let the model-call doctor classify it
     (incidents + staff alerts for Kryex-managed models; app/model_health.py)."""
     _record(user_id, model_key, 0, 0, t0, "upstream_error", bd=breakdown)
+    if _is_own_key(model_key):
+        # The person's own key: their provider account, nothing Kryex runs -- never a Kryex model incident or a staff
+        # alert (a person out of OpenRouter credit filed "billing" incidents against "own:openrouter:..." models).
+        log.info("own key call failed: model=%s status=%s kind=%s", model_key, status,
+                 _model_health.classify(status, text or ""))
+        return
     _model_health.note_failure(db, model_key, user_id, status, text)
 
 
@@ -1533,7 +1539,76 @@ def _working_alternatives(user_id: str, model_key: str, base_url: str) -> list:
         return []
 
 
-def _upstream_error(r) -> HTTPException:
+# The person's own key (model key "own:<provider>:<model>"), refused by THEIR provider account. Codes agreed with the
+# desktop (it never retries these, never reads them as a Kryex licence problem, never shrinks-and-retries on them).
+_OWN_PROVIDER_NAMES = {"openrouter": "OpenRouter", "anthropic": "Anthropic", "openai": "OpenAI", "gemini": "Google",
+                       "google": "Google", "xai": "xAI", "deepseek": "DeepSeek", "mistral": "Mistral", "groq": "Groq",
+                       "together": "Together AI", "fireworks": "Fireworks", "moonshot": "Moonshot", "zai": "Z.ai",
+                       "qwen": "Qwen", "cerebras": "Cerebras", "perplexity": "Perplexity"}
+_OWN_CREDIT_LINKS = {"openrouter": "openrouter.ai/settings/credits", "anthropic": "console.anthropic.com/settings/billing",
+                     "openai": "platform.openai.com/settings/organization/billing"}
+_OWN_KEY_REFUSED = ("invalid api key", "invalid_api_key", "incorrect api key", "invalid x-api-key", "api key not valid",
+                    "no auth credentials", "user not found", "key not found", "unauthorized", "authentication",
+                    "revoked", "disabled", "expired")
+
+
+def _own_provider(model_key: str) -> str:
+    parts = str(model_key or "").split(":")
+    return parts[1].lower() if len(parts) >= 3 else ""
+
+
+def _own_key_error(status: int, text: str, model_key: str) -> HTTPException:
+    """The person's provider refused their own key's call: their account, their words. A prompt too big for the model
+    stays the client's 400 (it compresses); a refused key -> 401 own_key_rejected; no credit / spending limit -> 402
+    own_key_no_credit; anything else a 502 that names their provider and keeps its words -- never "Kryex's account"."""
+    low = (text or "").lower()
+    prov = _own_provider(model_key)
+    name = _OWN_PROVIDER_NAMES.get(prov, "your provider")
+    if status in (400, 413) and (any(t in low for t in _TOKEN_LIMIT_PHRASES) or ("context" in low and "exceed" in low)):
+        return HTTPException(400, f"Upstream error {status}: {text[:600]}")
+    if status == 402 or _model_health.classify(status, low) == "billing":
+        if prov == "openrouter":
+            msg = ("Your OpenRouter account needs more credit for this reply. Add credit on OpenRouter "
+                   "(openrouter.ai/settings/credits), then try again.")
+        else:
+            where = _OWN_CREDIT_LINKS.get(prov)
+            msg = (f"Your {name} account needs more credit for this reply (or its spending limit is reached). "
+                   f"Add credit with {name}" + (f" ({where})" if where else "") + ", then try again.")
+        return HTTPException(402, detail={"code": "own_key_no_credit", "message": msg, "provider": prov or None})
+    if status in (401, 403) and (status == 401 or any(t in low for t in _OWN_KEY_REFUSED)):
+        return HTTPException(401, detail={"code": "own_key_rejected", "provider": prov or None,
+                                          "message": f"{name} refused your API key: it may have been revoked or have "
+                                                     f"expired. Reconnect it in Settings \u203a Models, then try again."})
+    return HTTPException(502, f"Upstream error {status}: {name} couldn't answer with your key: {text[:300]}")
+
+
+# OpenRouter: "This request requires more credits, or fewer max_tokens. You requested up to 64000 tokens, but can only
+# afford 2381." -- a reply sent without max_tokens is priced at the model's whole output. One retry at what the
+# account can pay for (a little under it) answers instead of failing; too little for a real reply -> the 402 above.
+_OWN_AFFORD_MIN = 1024
+
+
+def _affordable_tokens(r) -> int:
+    import re
+    if getattr(r, "status_code", 0) != 402:
+        return 0
+    m = re.search(r"can only afford (\d+)", r.text or "")
+    if not m:
+        return 0
+    n = int(m.group(1)) * 95 // 100
+    return n if n >= _OWN_AFFORD_MIN else 0
+
+
+def _with_max_tokens(body: dict, n: int) -> dict:
+    b = dict(body)
+    if "max_completion_tokens" in b and "max_tokens" not in b:
+        b["max_completion_tokens"] = min(int(b.get("max_completion_tokens") or n), n)
+    else:
+        b["max_tokens"] = min(int(b.get("max_tokens") or n), n)
+    return b
+
+
+def _upstream_error(r, model_key: str = "") -> HTTPException:
     """The error to raise for a non-200 upstream reply.
 
     A prompt that is too big for the model is the CLIENT's to fix (compress and
@@ -1544,6 +1619,8 @@ def _upstream_error(r) -> HTTPException:
     app retried it ten times and never compressed)."""
     text = r.text or ""
     low = text.lower()
+    if _is_own_key(model_key):
+        return _own_key_error(r.status_code, text, model_key)
     if r.status_code in (400, 413) and (any(p in low for p in _TOKEN_LIMIT_PHRASES)
                                         or ("context" in low and "exceed" in low)):
         return HTTPException(400, f"Upstream error {r.status_code}: {text[:600]}")
@@ -1627,12 +1704,18 @@ def _proxy_openai(body, base_url, upstream_model, api_key, user_id, model_key, t
             r.close()
             r = requests.post(url, headers=headers,
                               json=plain_body, stream=stream, timeout=_UPSTREAM_TIMEOUT, allow_redirects=False)
+        fit = _affordable_tokens(r) if _is_own_key(model_key) else 0
+        if fit:
+            log.info("own key: %s can only afford %s output tokens, sent again at that", model_key, fit)
+            r.close()
+            r = requests.post(url, headers=headers, json=_with_max_tokens(up_body, fit), stream=stream,
+                              timeout=_UPSTREAM_TIMEOUT, allow_redirects=False)
     except requests.RequestException as e:
         _upstream_failed(user_id, model_key, t0, breakdown, 0, f"unreachable: {e.__class__.__name__}: {e}")
         raise HTTPException(502, f"Upstream unreachable: {e.__class__.__name__}")
     if r.status_code != 200:
         _upstream_failed(user_id, model_key, t0, breakdown, r.status_code, r.text or "")
-        raise _upstream_error(r)
+        raise _upstream_error(r, model_key)
 
     if not stream:
         data = r.json()
@@ -2124,7 +2207,7 @@ def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
         raise HTTPException(502, f"Upstream unreachable: {e.__class__.__name__}")
     if r.status_code != 200:
         _upstream_failed(user_id, model_key, t0, breakdown, r.status_code, r.text or "")
-        raise _upstream_error(r)
+        raise _upstream_error(r, model_key)
 
     created = int(datetime.now(timezone.utc).timestamp())
     rid = f"chatcmpl-kryex-{created}"
@@ -2472,7 +2555,7 @@ def _proxy_gemini(body, base_url, upstream_model, api_key, user_id, model_key, t
         raise HTTPException(502, f"Upstream unreachable: {e.__class__.__name__}")
     if r.status_code != 200:
         _upstream_failed(user_id, model_key, t0, breakdown, r.status_code, r.text or "")
-        raise _upstream_error(r)
+        raise _upstream_error(r, model_key)
 
     created = int(datetime.now(timezone.utc).timestamp())
     rid = f"chatcmpl-kryex-{created}"
