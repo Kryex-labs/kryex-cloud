@@ -1369,8 +1369,11 @@ def _upstream_failed(user_id, model_key, t0, breakdown, status, text):
 def _record(user_id, model_key, tin, tout, t0, status="ok", bd=None, cached=None, cache_write=None,
             cost=None, cost_source=None, cache_write_1h=None):
     # A call with the person's OWN key (Kryex Chat, app/chat/ownkey.py): their provider bills them; nothing is charged
-    # to Kryex limits or counted as Kryex usage.
+    # to Kryex limits or counted as Kryex usage -- it goes to own-key usage instead (what it cost, where it came from).
     if str(model_key or "").startswith("own:"):
+        from . import own_key_usage as _oku
+        _oku.record_server_call(user_id, model_key, int(tin or 0), int(tout or 0), int((time.time() - t0) * 1000),
+                                status, bd, cached=cached, cache_write=cache_write, cost=cost, cost_source=cost_source)
         return
     try:
         with db() as con:

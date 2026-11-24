@@ -37,18 +37,24 @@ from . import policy as _policy
 
 router = APIRouter()
 
+log = __import__("logging").getLogger("kryex.own_key_usage")
 MAX_CALLS = 200
 MAX_INT = 2_147_483_647            # the columns are int
 FUTURE_SLACK = timedelta(minutes=5)
 MAX_AGE = timedelta(days=400)      # older than any Insights range: refused, not stored
-_STR_LIMITS = {"id": 100, "model": 200, "provider": 64, "cost_source": 64}
+_STR_LIMITS = {"id": 100, "model": 200, "provider": 64, "cost_source": 64, "calc_source": 32, "conv_id": 100,
+               "turn_id": 100, "kind": 32, "surface": 16}
+_UUID = __import__("re").compile(r"^[0-9a-fA-F-]{36}$")
+# Migration 094's columns (calc_cost_usd ... key_id): what each call cost by list price, where it came from.
+DETAIL_COLS = ("calc_cost_usd", "calc_source", "conv_id", "turn_id", "kind", "surface", "key_id")
 
 
 def reporting_on(org_id: str, setting) -> bool:
     """The org setting as stored (orgs.settings->'kryex_code'->'own_key_usage_reporting', JSON
-    text or a Python bool) -> whether usage is collected. Absent = on; never for FREE_ORG."""
+    text or a Python bool) -> whether usage is collected. Absent = on. The free plan ALWAYS (nobody administers it;
+    Deepak 2026-11-24: "for free users no admin right"); an organization's admin may turn it off for their people."""
     if str(org_id or "") == _policy.FREE_ORG:
-        return False
+        return True
     if setting is None:
         return True
     if isinstance(setting, bool):
@@ -124,7 +130,22 @@ def clean_call(c, now: datetime):
             "tokens_out": _int(c.get("tokens_out")), "duration_ms": _int(c.get("duration_ms")),
             "status": "ok" if str(c.get("status") or "").strip().lower() == "ok" else "error",
             "cost_usd": cost,
-            "cost_source": (_str(c.get("cost_source"), _STR_LIMITS["cost_source"]).lower() or None) if cost is not None else None}
+            "cost_source": (_str(c.get("cost_source"), _STR_LIMITS["cost_source"]).lower() or None) if cost is not None else None,
+            **_detail(c)}
+
+
+def _detail(c: dict) -> dict:
+    """Migration 094's fields, clamped like the rest (absent -> null)."""
+    calc = _cost(c.get("calc_cost_usd"))
+    kid = str(c.get("key_id") or "").strip()
+    out = {"calc_cost_usd": calc,
+           "calc_source": (_str(c.get("calc_source"), _STR_LIMITS["calc_source"]).lower() or "list_price") if calc is not None else None,
+           "key_id": kid if _UUID.match(kid) else None}
+    for k in ("conv_id", "turn_id", "kind", "surface"):
+        out[k] = _str(c.get(k), _STR_LIMITS[k]) or None
+    if out["surface"] and out["surface"].lower() not in ("code", "chat"):
+        out["surface"] = None
+    return out
 
 
 def _org_and_setting(con, uid: str):
@@ -136,6 +157,73 @@ def _org_and_setting(con, uid: str):
     if not rows:
         return _policy.DEFAULT_ORG, None
     return rows[0][0], rows[0][1]
+
+
+def insert_rows(con, uid: str, org: str, rows: list, client: str) -> int:
+    """Store cleaned calls (idempotent on the call id). Uses migration 086's client column and 094's detail columns when
+    they're there; before them, the row is stored exactly as it always was. -> how many were new."""
+    from . import client_filter as _cf
+    with_client = _cf.has_column(con, "own_key_usage", "client")
+    with_detail = _cf.has_column(con, "own_key_usage", "calc_cost_usd")
+    dcols = ", " + ", ".join(DETAIL_COLS) if with_detail else ""
+    dsel = (", r.calc_cost_usd, r.calc_source, r.conv_id, r.turn_id, r.kind, r.surface, r.key_id") if with_detail else ""
+    dtypes = (", calc_cost_usd numeric, calc_source text, conv_id text, turn_id text, kind text, surface text, key_id uuid"
+              ) if with_detail else ""
+    ins = con.run(
+        f"""insert into kryex.own_key_usage
+               (user_id, org_id, client_call_id, ts, model, provider, tokens_in, tokens_cached,
+                tokens_cache_write, tokens_out, duration_ms, status, cost_usd, cost_source
+                {", client" if with_client else ""}{dcols})
+           select cast(:u as uuid), cast(:o as uuid), r.id, r.ts, r.model, r.provider, r.tokens_in,
+                  r.tokens_cached, r.tokens_cache_write, r.tokens_out, r.duration_ms, r.status,
+                  r.cost_usd, r.cost_source {", cast(:cl as text)" if with_client else ""}{dsel}
+             from jsonb_to_recordset(cast(:rows as jsonb)) as r(
+                  id text, ts timestamptz, model text, provider text, tokens_in int, tokens_cached int,
+                  tokens_cache_write int, tokens_out int, duration_ms int, status text,
+                  cost_usd numeric, cost_source text{dtypes})
+           on conflict (user_id, client_call_id) do nothing
+           returning 1""", u=uid, o=org, rows=json.dumps(rows), **({"cl": client} if with_client else {}))
+    return len(ins)
+
+
+def record_server_call(uid: str, model_key: str, tin: int, tout: int, ms: int, status: str, bd: dict | None,
+                       cached=None, cache_write=None, cost=None, cost_source=None) -> None:
+    """A call the cloud itself made with the person's own key (Kryex Chat, or an account model through the gateway):
+    the same row the desktop reports for its direct calls, so every own-key call is counted once, wherever it ran.
+    The list-price figure when the provider sent no cost. Never raises."""
+    try:
+        import uuid as _uuid
+        from datetime import datetime, timezone
+        from .main import db
+        bd = bd or {}
+        parts = str(model_key or "").split(":", 2)
+        provider, model = (parts[1], parts[2]) if len(parts) == 3 else ("", str(model_key or ""))
+        calc = None
+        if cost is None and status == "ok":
+            try:
+                from .chat import prices as _prices
+                calc = _prices.calculated(provider, model, {"prompt_tokens": tin, "completion_tokens": tout,
+                                                            "prompt_tokens_details": {"cached_tokens": cached or 0,
+                                                                                      "cache_write_tokens": cache_write or 0}},
+                                          base_url=bd.get("base_url") or "")
+            except Exception:
+                calc = None
+        call = {"id": "srv_" + _uuid.uuid4().hex, "ts": datetime.now(timezone.utc).isoformat(), "model": model[:200],
+                "provider": provider, "tokens_in": tin, "tokens_cached": cached or 0, "tokens_cache_write": cache_write or 0,
+                "tokens_out": tout, "duration_ms": ms, "status": "ok" if status == "ok" else "error",
+                "cost_usd": cost, "cost_source": cost_source, "calc_cost_usd": calc, "calc_source": "list_price" if calc is not None else None,
+                "conv_id": bd.get("conv_id"), "turn_id": bd.get("turn_id"), "kind": bd.get("kind") or "reply",
+                "surface": bd.get("surface"), "key_id": bd.get("key_id")}
+        row = clean_call(call, datetime.now(timezone.utc))
+        if not row:
+            return
+        with db() as con:
+            org, setting = _org_and_setting(con, uid)
+            if not reporting_on(org, setting):
+                return
+            insert_rows(con, uid, org, [row], bd.get("client") or "chat")
+    except Exception as e:
+        log.info("own-key usage not recorded: %s", type(e).__name__)
 
 
 @router.post("/v1/usage/own-key")
@@ -166,22 +254,6 @@ def report_own_key_usage(body: dict, user: dict = Depends(license_user)):
             # Which app reported them (desktop app or web machine, from the licence): migration 086,
             # app/client_filter.py. Before the migration, the row is stored exactly as it always was.
             from . import client_filter as _cf
-            with_client = _cf.has_column(con, "own_key_usage", "client")
-            ins = con.run(
-                f"""insert into kryex.own_key_usage
-                       (user_id, org_id, client_call_id, ts, model, provider, tokens_in, tokens_cached,
-                        tokens_cache_write, tokens_out, duration_ms, status, cost_usd, cost_source
-                        {", client" if with_client else ""})
-                   select cast(:u as uuid), cast(:o as uuid), r.id, r.ts, r.model, r.provider, r.tokens_in,
-                          r.tokens_cached, r.tokens_cache_write, r.tokens_out, r.duration_ms, r.status,
-                          r.cost_usd, r.cost_source {", cast(:cl as text)" if with_client else ""}
-                     from jsonb_to_recordset(cast(:rows as jsonb)) as r(
-                          id text, ts timestamptz, model text, provider text, tokens_in int, tokens_cached int,
-                          tokens_cache_write int, tokens_out int, duration_ms int, status text,
-                          cost_usd numeric, cost_source text)
-                   on conflict (user_id, client_call_id) do nothing
-                   returning 1""", u=uid, o=org, rows=json.dumps(rows),
-                **({"cl": _cf.client_of_claims(user)} if with_client else {}))
-            accepted = len(ins)
+            accepted = insert_rows(con, uid, org, rows, _cf.client_of_claims(user))
     return {"reporting": True, "accepted": accepted, "duplicates": len(calls) - rejected - accepted,
             "rejected": rejected}

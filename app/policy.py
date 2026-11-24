@@ -1298,7 +1298,8 @@ def own_key_and_search_flags(con, org_id: str) -> dict:
     Never raises: a read failure reports both as off."""
     off = {"own_key_usage_reporting": False, "org_search": {"available": False, "provider": None}}
     if str(org_id) == FREE_ORG:
-        return off
+        # The free plan always reports own-key usage (nobody administers it); it has no organization search key.
+        return {"own_key_usage_reporting": True, "org_search": {"available": False, "provider": None}}
     try:
         r = con.run("""select (select settings->'kryex_code'->>'own_key_usage_reporting'
                                  from kryex.orgs where id = cast(:o as uuid)),

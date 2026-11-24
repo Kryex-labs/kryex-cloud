@@ -279,9 +279,14 @@ def list_keys(user: dict = Depends(chat_user)):
 @router.post("/v1/chat/keys")
 def save_key(body: dict, user: dict = Depends(chat_user)):
     """Save a key to the account {provider, key, models, label?}. The key is never returned again (only its last 4)."""
+    b = body or {}
     with _db() as con:
-        return _ownkey.save_key(con, user, (body or {}).get("provider"), (body or {}).get("key"),
-                                (body or {}).get("models"), (body or {}).get("label") or "")
+        if str(b.get("provider") or "").strip().lower() == _ownkey.CUSTOM:
+            # A connection kept for the person's own computers (never called by Kryex's servers).
+            return _ownkey.save_custom(con, user, b.get("kind"), b.get("connection") if isinstance(b.get("connection"), dict) else {},
+                                       b.get("models"), b.get("label") or "", key=str(b.get("key") or ""),
+                                       base_url=str(b.get("base_url") or ""))
+        return _ownkey.save_key(con, user, b.get("provider"), b.get("key"), b.get("models"), b.get("label") or "")
 
 
 @router.post("/v1/chat/keys/openrouter")
@@ -343,6 +348,37 @@ def update_key(kid: str, body: dict, user: dict = Depends(chat_user)):
         if not _ownkey.update_models(con, user["sub"], kid, b.get("models")):
             raise HTTPException(404, "Key not found")
         return {"ok": True}
+
+
+_SECRET_FETCHES: dict = {}
+SECRET_FETCH_LIMIT = 30          # an hour, per person: one sign-in adopting all their custom connections fits
+
+
+@router.get("/v1/chat/keys/{kid}/secret")
+def key_secret(kid: str, request: Request, user: dict = Depends(chat_user)):
+    """A connection kept for the person's own computers (provider "custom"), for THEIR signed-in desktop to use
+    locally: never a browser, never a web machine (both arrive as client "web"), never one of the 15 providers' keys
+    (those are called through Kryex). Each fetch is audited; at most SECRET_FETCH_LIMIT an hour."""
+    if user.get("client") == "web" or request.headers.get("x-kryex-broker"):
+        raise HTTPException(403, detail={"code": "desktop_only", "message": "Only the Kryex desktop app can fetch a saved connection."})
+    _ownkey._refuse_if_off(user)
+    if not _uuid_ok(kid):
+        raise HTTPException(404, "Key not found")
+    now = time.time()
+    seen = [t for t in _SECRET_FETCHES.get(user["sub"], []) if now - t < 3600]
+    if len(seen) >= SECRET_FETCH_LIMIT:
+        raise HTTPException(429, detail={"code": "slow_down", "message": "Too many saved connections fetched; try again later."})
+    _SECRET_FETCHES[user["sub"]] = seen + [now]
+    with _db() as con:
+        out = _ownkey.custom_secret(con, user, kid)
+        try:
+            from .. import policy as _policy
+            _policy.audit_event(con, "user", user["sub"], "own_key.secret_fetched",
+                                {"key_id": kid, "kind": out.get("kind"), "device_id": user.get("device_id") or ""},
+                                org_id=user.get("org_id"))
+        except Exception:
+            pass
+    return out
 
 
 @router.get("/v1/chat/keys/{kid}/account")

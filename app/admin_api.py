@@ -1399,7 +1399,7 @@ def get_code_policy(org_id: str = "", admin: dict = Depends(admin_auth)):
             # [] = no restriction. Applies to every model members use, their own keys too.
             "effort_levels": _model_policy.valid_effort_levels(kc.get("effort_levels")),
             "effort_level_options": list(_effort_caps.LEVELS),
-            # Usage of people's own model keys (metadata only). Absent = on; never for the free org.
+            # Usage of people's own model keys (metadata only). Absent = on; always for the free plan (not adjustable).
             "own_key_usage_reporting": _own_key_reporting(oid, kc),
             "own_key_usage_reporting_available": oid != _model_policy.FREE_ORG,
             "revoke_on_tamper": bool(kc.get("revoke_on_tamper")),
@@ -1429,8 +1429,8 @@ def set_code_policy(body: CodePolicyBody, admin: dict = Depends(admin_auth)):
         oid = _caller_org(con, admin)  # org_id in the request body is now ignored for scoping -- see _caller_org
         if not oid:
             raise HTTPException(404, "no organization found")
-        if own_key and oid == _model_policy.FREE_ORG:
-            raise HTTPException(409, "Usage of personal model keys is never collected for the free-users organization")
+        if own_key is False and oid == _model_policy.FREE_ORG:
+            raise HTTPException(409, "Usage of personal model keys is always recorded for the free plan (nobody administers it)")
         # Read-merge-write, not a blind jsonb_set of the whole 'kryex_code'
         # object -- same reasoning as set_user_policy just above: a wholesale
         # replace would silently drop any other kryex_code key this endpoint

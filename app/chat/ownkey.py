@@ -56,6 +56,17 @@ def _clean_models(models) -> list:
     return out[:50]
 
 
+def _clean_custom_models(models) -> list:
+    """A custom connection's model ids are whatever that server calls them (an Azure deployment name with spaces, an
+    Ollama tag): any printable text up to 200 characters, at most 50."""
+    out = []
+    for m in models or []:
+        m = str(m or "").strip()
+        if m and len(m) <= 200 and m.isprintable() and m not in out:
+            out.append(m)
+    return out[:50]
+
+
 def personal_keys_allowed(user: dict) -> bool:
     return user.get("local_models_enabled", True) is not False
 
@@ -68,16 +79,142 @@ def _refuse_if_off(user: dict) -> None:
 
 # ── saved keys ──────────────────────────────────────────────────────────────────────────────────────────────────────
 def list_keys(con, uid: str) -> list:
-    rows = con.run("select id, provider, label, hint, models, created_at, last_used_at from kryex.user_api_keys "
+    with_kind = _has_kind_columns(con)
+    rows = con.run("select id, provider, label, hint, models, created_at, last_used_at"
+                   + (", kind, host" if with_kind else "") + " from kryex.user_api_keys "
                    "where user_id = cast(:u as uuid) order by created_at", u=uid)
     out = []
     for r in rows:
         models = r[4] if isinstance(r[4], list) else json.loads(r[4] or "[]")
-        out.append({"id": str(r[0]), "provider": r[1], "provider_name": PROVIDERS.get(r[1], (r[1],))[0], "label": r[2] or "",
-                    "hint": r[3] or "", "models": models, "created_at": r[5].isoformat() if r[5] else None,
-                    "last_used_at": r[6].isoformat() if r[6] else None,
-                    "source": "oauth" if (r[2] or "") in OAUTH_LABELS else "key"})
+        custom = r[1] == CUSTOM
+        e = {"id": str(r[0]), "provider": r[1],
+             "provider_name": ("Custom connection" if custom else PROVIDERS.get(r[1], (r[1],))[0]), "label": r[2] or "",
+             "hint": r[3] or "", "models": models, "created_at": r[5].isoformat() if r[5] else None,
+             "last_used_at": r[6].isoformat() if r[6] else None,
+             "source": "custom" if custom else ("oauth" if (r[2] or "") in OAUTH_LABELS else "key")}
+        if custom:
+            e.update(kind=(r[7] if with_kind else "") or "", host=(r[8] if with_kind else "") or "", store_only=True)
+        out.append(e)
     return out
+
+
+# ── keys kept for the person's own computers (provider "custom") ─────────────────────────────────────────────────────
+# A desktop connection Kryex's servers never call: a custom address (Ollama, LM Studio, a company proxy, an
+# OpenAI-compatible server, Azure, Anthropic at another address, Bedrock, Vertex) -- or one of the 15 providers at a
+# non-public address. Kept sealed with the person's data key so their other computers get it (GET .../secret, a
+# signed-in desktop only); never used by Chat or the gateway (resolve refuses it), never in the web's model list.
+CUSTOM = "custom"
+CUSTOM_KINDS = frozenset({"openai", "custom", "azure-openai", "anthropic", "ollama", "lmstudio", "bedrock", "bedrock-key",
+                          "vertex-gemini", "vertex-anthropic"}) | frozenset(PROVIDERS)
+CONN_FIELDS = ("base_url", "key", "api_version", "extra_headers", "aws_access_key_id", "aws_secret_access_key",
+               "aws_session_token", "aws_region", "vertex_region")
+CONN_STR_MAX = 16_384
+CONN_BLOB_MAX = 32_768
+
+
+def _has_kind_columns(con) -> bool:
+    try:
+        from ..client_filter import has_column
+        return has_column(con, "user_api_keys", "kind")
+    except Exception:
+        return False
+
+
+def _host_of(base_url: str) -> str:
+    """host[:port] of an address -- never its path or query (a proxy URL can carry a token there)."""
+    from urllib.parse import urlparse
+    try:
+        u = urlparse(str(base_url or "").strip())
+        h = (u.hostname or "")[:120]
+        return f"{h}:{u.port}" if h and u.port else h
+    except Exception:
+        return ""
+
+
+def _custom_connection(kind: str, connection: dict, key: str = "", base_url: str = "") -> dict:
+    conn = {}
+    src = dict(connection or {})
+    if key and not src.get("key"):
+        src["key"] = key
+    if base_url and not src.get("base_url"):
+        src["base_url"] = base_url
+    for f in CONN_FIELDS:
+        v = src.get(f)
+        if v is None or v == "":
+            continue
+        if f == "extra_headers":
+            if not isinstance(v, dict):
+                continue
+            hv = {str(k)[:200]: str(x) for k, x in v.items() if isinstance(x, (str, int, float)) and len(str(x)) <= CONN_STR_MAX}
+            if hv:
+                conn[f] = hv
+            continue
+        v = str(v)
+        if len(v) > CONN_STR_MAX:
+            raise HTTPException(400, f"The connection's {f} is too long.")
+        conn[f] = v if f in ("key",) else v.strip()        # a Vertex service-account JSON keeps its newlines
+    if len(json.dumps(conn)) > CONN_BLOB_MAX:
+        raise HTTPException(400, "That connection is too large to keep.")
+    return conn
+
+
+def _custom_hint(kind: str, conn: dict, host: str) -> str:
+    """Never a secret: the last 4 of the key (or the AWS secret), else the host, else the Vertex project, else the kind."""
+    for f in ("key", "aws_secret_access_key"):
+        v = str(conn.get(f) or "").strip()
+        if v and not v.lstrip().startswith("{"):
+            return v[-4:]
+    if host:
+        return host
+    if kind.startswith("vertex"):
+        try:
+            pid = json.loads(conn.get("key") or "{}").get("project_id")
+            if pid:
+                return str(pid)[:60]
+        except Exception:
+            pass
+    return kind
+
+
+def save_custom(con, user: dict, kind: str, connection: dict, models, label: str = "", key: str = "",
+                base_url: str = "") -> dict:
+    from .. import crypto_vault as _vault
+    _refuse_if_off(user)
+    kind = str(kind or "").strip().lower()
+    if kind not in CUSTOM_KINDS:
+        raise HTTPException(400, "Unknown connection kind.")
+    conn = _custom_connection(kind, connection, key, base_url)
+    host = _host_of(conn.get("base_url") or "")
+    models = _clean_custom_models(models)
+    if not models:
+        raise HTTPException(400, "Add at least one model to use with this connection.")
+    blob, _ = _vault.encrypt_user_secret(con, user["sub"], {"kind": kind, **conn})
+    with_kind = _has_kind_columns(con)
+    rows = con.run("insert into kryex.user_api_keys (user_id, provider, label, sealed, hint, models"
+                   + (", kind, host" if with_kind else "") + ") values "
+                   "(cast(:u as uuid), :p, :l, :s, :h, cast(:m as jsonb)" + (", :k, :ho" if with_kind else "") + ") returning id",
+                   u=user["sub"], p=CUSTOM, l=str(label or "")[:80], s=blob, h=_custom_hint(kind, conn, host),
+                   m=json.dumps(models), **({"k": kind, "ho": host} if with_kind else {}))
+    return next(k for k in list_keys(con, user["sub"]) if k["id"] == str(rows[0][0]))
+
+
+def custom_secret(con, user: dict, kid: str) -> dict:
+    """The connection itself, for the owner's own desktop (api.key_secret checks who asks). 404 / 403 otherwise."""
+    from .. import crypto_vault as _vault
+    rows = con.run("select provider, sealed, models, label from kryex.user_api_keys where id = cast(:k as uuid) "
+                   "and user_id = cast(:u as uuid)", k=kid, u=user["sub"])
+    if not rows:
+        raise HTTPException(404, detail={"code": "own_key_missing", "message": "That saved connection isn't there any more."})
+    if rows[0][0] != CUSTOM:
+        raise HTTPException(403, detail={"code": "not_store_only", "message": "Only connections kept for your computers can be fetched."})
+    try:
+        data = _vault.decrypt_user_secret(con, user["sub"], bytes(rows[0][1]))
+    except Exception:
+        raise HTTPException(409, detail={"code": "own_key_unreadable", "message": "That saved connection can't be read any more. Save it again."})
+    models = rows[0][2] if isinstance(rows[0][2], list) else json.loads(rows[0][2] or "[]")
+    kind = str(data.pop("kind", "") or "")
+    return {"id": kid, "kind": kind, "connection": {k: v for k, v in data.items() if k in CONN_FIELDS},
+            "models": models, "label": rows[0][3] or ""}
 
 
 # An OpenRouter connection made by signing in (web or desktop), rather than a pasted key. One row per account.
@@ -118,14 +255,15 @@ def change_models(con, uid: str, kid: str, add=None, remove=None) -> list | None
     """Add and/or remove models on a saved key without replacing the rest (two devices picking at once never undo
     each other). At most 50; removing the last model is refused (Disconnect removes the connection). None when the key
     isn't this person's."""
-    rows = con.run("select models from kryex.user_api_keys where id = cast(:k as uuid) and user_id = cast(:u as uuid) for update",
+    rows = con.run("select models, provider from kryex.user_api_keys where id = cast(:k as uuid) and user_id = cast(:u as uuid) for update",
                    k=kid, u=uid)
     if not rows:
         return None
+    clean = _clean_custom_models if rows[0][1] == CUSTOM else _clean_models
     cur = rows[0][0] if isinstance(rows[0][0], list) else json.loads(rows[0][0] or "[]")
-    gone = set(_clean_models(remove or []) if remove else [])
+    gone = set(clean(remove or []) if remove else [])
     out = [m for m in cur if m not in gone]
-    for m in _clean_models(add or []):
+    for m in clean(add or []):
         if m not in out:
             out.append(m)
     if len(out) > 50:
@@ -163,6 +301,8 @@ def own_models(con, user: dict) -> list:
         return []
     out = []
     for k in list_keys(con, user["sub"]):
+        if k["provider"] == CUSTOM:
+            continue                     # kept for the person's own computers: Kryex's servers never call it
         for m in k["models"]:
             e = {"id": f"own:{k['id']}:{m}", "name": m, "label": _display_name(k["provider"], m), "provider": k["provider"],
                  "provider_name": k["provider_name"], "own_key": True, "saved": True, "key_hint": k["hint"],
@@ -515,6 +655,10 @@ def resolve(con, user: dict, model: str, transient: dict | None) -> dict:
         except ValueError:
             raise HTTPException(400, "Bad model id")
         provider, key = _open_saved(con, user, kid)
+        if provider == CUSTOM:
+            raise HTTPException(400, detail={"code": "own_key_store_only",
+                                             "message": "This connection is kept for your computers; Kryex's servers never "
+                                                        "call it. Use it in the Kryex desktop app."})
     elif model.startswith("byo:"):
         try:
             _, provider, upstream = model.split(":", 2)
@@ -533,7 +677,7 @@ def resolve(con, user: dict, model: str, transient: dict | None) -> dict:
         raise HTTPException(400, "Bad model name")
     name, kind, base = PROVIDERS[provider]
     return {"provider": provider, "kind": kind, "base_url": base, "model": upstream, "key": key,
-            "model_key": f"own:{provider}:{upstream}"}
+            "model_key": f"own:{provider}:{upstream}", **({"key_id": kid} if model.startswith("own:") else {})}
 
 
 def _has_marks(messages) -> bool:
@@ -580,6 +724,8 @@ def complete(request, body: dict, user: dict, spec: dict, client: str = "chat", 
     if code and not session:
         session = _conversation_id(body.get("messages"))
     call_kind = str(body.get("kryex_call") or "")
+    conv_ref = str(body.get("kryex_conv") or "")[:100]           # the app's own conversation / turn ids (own-key usage)
+    turn_ref = str(body.get("kryex_turn") or "")[:100]
     side = call_kind == "side"
     show_thinking = str(body.get("kryex_thinking") or "") == "show"
     effort = None
@@ -590,7 +736,10 @@ def complete(request, body: dict, user: dict, spec: dict, client: str = "chat", 
                                          spec["provider"], spec["base_url"], spec["model"])
     body = dict(body, model=spec["model"])
     t0 = time.time()
-    bd = {"client": client or "chat", "surface": (surface or "code") if code else "chat", "own_key": True}
+    bd = {"client": client or "chat", "surface": (surface or "code") if code else "chat", "own_key": True,
+          # for own-key usage (own_key_usage.record_server_call): which conversation, key and kind of call
+          "conv_id": conv_ref or session or None, "turn_id": turn_ref or None,
+          "kind": call_kind or "reply", "key_id": spec.get("key_id"), "base_url": spec.get("base_url")}
     if code:
         bd["kryex_calc"] = True
     if spec["provider"] == "openrouter" and OWNKEY_CACHE:
