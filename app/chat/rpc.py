@@ -379,6 +379,18 @@ def artifact_save_user(user, p):
     return dict(rec, ok=True)
 
 
+def _chat_path(p: dict) -> str:
+    """The chat file a request names. The file panel sends full paths under the folder chats are shown in
+    (".../kryex_local_session/plan.md", or under the request's repo_path / root): only the chat's own name counts."""
+    raw = str(p.get("path") or "").strip().replace("\\", "/")
+    for base in (p.get("repo_path"), p.get("root")):
+        b = str(base or "").strip().replace("\\", "/").rstrip("/")
+        if b and raw.lower().startswith(b.lower() + "/"):
+            return raw[len(b) + 1:]
+    m = re.search(r"(?:^|/)kryex_local_session/(.+)$", raw, re.I)
+    return m.group(1) if m else raw
+
+
 def file_read(user, p):
     uid = user["sub"]
     cid = _own_conv(uid, p)
@@ -386,7 +398,7 @@ def file_read(user, p):
         return _err(404, "File not found")
     conv = _store.load_conv(uid, cid)
     conv["id"] = cid
-    path = str(p.get("path") or "")
+    path = _chat_path(p)
     f = _tools.find_upload(conv, path)
     if f:
         if f.get("kind") != "text":
@@ -425,7 +437,7 @@ def files_preview(user, p):
         return {"ok": False, "error": "File not found"}
     conv = _store.load_conv(uid, cid)
     conv["id"] = cid
-    got = _chat_file_bytes(uid, cid, conv, str(p.get("path") or ""))
+    got = _chat_file_bytes(uid, cid, conv, _chat_path(p))
     if got is None:
         return {"ok": False, "error": "File not found"}
     page = p.get("page")
@@ -448,7 +460,7 @@ def files_image(user, p):
         return {"ok": False, "error": "File not found"}
     conv = _store.load_conv(uid, cid)
     conv["id"] = cid
-    got = _chat_file_bytes(uid, cid, conv, str(p.get("path") or ""))
+    got = _chat_file_bytes(uid, cid, conv, _chat_path(p))
     if got is None:
         return {"ok": False, "error": "File not found"}
     raw, mime, name = got
@@ -585,7 +597,7 @@ def files_raw(user, p):
         return {"ok": False, "error": "File not found"}
     conv = _store.load_conv(uid, cid)
     conv["id"] = cid
-    path = str(p.get("path") or "")
+    path = _chat_path(p)
     got = _chat_file_bytes(uid, cid, conv, path)
     if got is None:
         return {"ok": False, "error": "File not found"}
