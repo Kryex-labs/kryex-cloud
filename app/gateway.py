@@ -1209,6 +1209,64 @@ def _resolve_effort(con, user_id, model_key, requested, kind, provider, base_url
         return None
 
 
+# ── effort for the person's OWN key (app/chat/ownkey.py; gateway._own_key_call) ──────────────────────────────────
+# Their provider bills them, so Kryex's rules for the models Kryex pays for never apply: not the free models' levels
+# (an own key has no model org, which _is_free_model would read as "Kryex's free model"), not "run at Medium". The
+# model's own levels, narrowed only by the organization's and the person's own effort settings; no pick sends nothing
+# (the model's own default, exactly as when the app calls the provider directly) unless the organization's levels
+# leave that default out.
+def _own_effort_scope(spec, policy_levels) -> tuple:
+    allowed = _effort.allowed_levels(spec, policy_levels or [])
+    default = _effort.default_level(spec, allowed, spec.get("default") or "")
+    reason = "org" if allowed != list(spec["levels"]) else ""
+    return allowed, default, reason
+
+
+def own_effort_public(kind, provider, base_url, upstream_model, policy_levels) -> dict | None:
+    """The Effort row for an own-key model (the Chat model list): every level the real model has, the ones this person
+    may use when their organization narrows them, and the level they get with no pick. None: no Effort row."""
+    try:
+        spec = _effort_spec(kind, provider, base_url, upstream_model)
+        if not spec:
+            return None
+        allowed, default, reason = _own_effort_scope(spec, policy_levels)
+        return _effort.public_spec(spec, allowed, default, reason)
+    except Exception:
+        return None
+
+
+def _resolve_own_effort(con, user_id, model_key, requested, kind, provider, base_url, upstream_model):
+    """_resolve_effort for an own key: same {"key", "applied", "fields", "report"} or None. Never raises."""
+    try:
+        spec = _effort_spec(kind, provider, base_url, upstream_model)
+        report = {"requested": requested or None, "applied": None, "capped_by": None}
+        if not spec:
+            if not requested:
+                return None
+            report["capped_by"] = "model"
+            return {"key": model_key, "applied": "", "fields": {}, "report": report}
+        allowed, default, reason = _own_effort_scope(spec, _effort_inputs(con, user_id, model_key)[0])
+        if requested:
+            applied = _effort.pick(allowed, requested)
+            if applied != requested:
+                in_model = _effort.pick(list(spec["levels"]), requested)
+                report["capped_by"] = (reason or "model") if applied != in_model else "model"
+        else:
+            applied = default
+            if not applied or applied == spec.get("default"):
+                return None                      # the model's own default: send nothing
+            report["capped_by"] = reason or None
+        if applied and _effort_was_rejected(model_key, applied):
+            if not requested:
+                return None
+            applied, report["capped_by"] = "", "model"
+        report["applied"] = applied or None
+        return {"key": model_key, "applied": applied, "fields": _effort_wire(kind, spec, applied), "report": report}
+    except Exception:
+        log.exception("effort: could not resolve %r for own key %s; sending none", requested, model_key)
+        return None
+
+
 def _effort_was_rejected(model_key: str, level: str) -> bool:
     exp = _EFFORT_REJECTED.get((model_key, level))
     return bool(exp and exp > time.time())

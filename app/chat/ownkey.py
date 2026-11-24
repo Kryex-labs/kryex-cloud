@@ -568,10 +568,10 @@ def complete(request, body: dict, user: dict, spec: dict, client: str = "chat", 
     """Like gateway._chat_completions, for the person's own key: the organization's rules apply (brain prepare / gate),
     nothing is charged to Kryex limits (model key "own:...", skipped by gateway._record).
 
-    code=True: Kryex Code calling an account model through the gateway (gateway._own_key_call) -- the effort it asked
-    for (within what the model takes), readable thinking when asked, its own call kind, the app and surface it came
-    from, and the list-price figure on the usage when the provider sends no cost. Kryex Chat (code=False) is exactly as
-    before: no effort, no thinking shown, surface "chat"."""
+    Both Chat and Code: the effort asked for (the model's own levels within what the organization allows --
+    gateway._resolve_own_effort; no pick = the model's own default) and readable thinking when asked.
+    code=True: Kryex Code calling an account model through the gateway (gateway._own_key_call) -- its own call kind,
+    the app and surface it came from, and the list-price figure on the usage when the provider sends no cost."""
     from .. import gateway as _gw
     from .. import brain as _brain
     from ..main import db
@@ -581,14 +581,13 @@ def complete(request, body: dict, user: dict, spec: dict, client: str = "chat", 
         session = _conversation_id(body.get("messages"))
     call_kind = str(body.get("kryex_call") or "")
     side = call_kind == "side"
-    show_thinking = code and str(body.get("kryex_thinking") or "") == "show"
+    show_thinking = str(body.get("kryex_thinking") or "") == "show"
     effort = None
     with db() as con:
         body, brain_ctx = _brain.prepare(con, body, user, spec["model_key"])
         body, requested = _gw._strip_effort(body)
-        if code:
-            effort = _gw._resolve_effort(con, user["sub"], spec["model_key"], requested, spec["kind"],
-                                         spec["provider"], spec["base_url"], spec["model"], None)
+        effort = _gw._resolve_own_effort(con, user["sub"], spec["model_key"], requested, spec["kind"],
+                                         spec["provider"], spec["base_url"], spec["model"])
     body = dict(body, model=spec["model"])
     t0 = time.time()
     bd = {"client": client or "chat", "surface": (surface or "code") if code else "chat", "own_key": True}

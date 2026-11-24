@@ -181,6 +181,11 @@ def bootstrap(user: dict = Depends(chat_user)):
         except Exception:
             edition = "individual"
         or_note = openrouter_note_for(con, user)
+        try:
+            from .. import effort_caps as _effort_caps, policy as _policy
+            effort_levels = _effort_caps.clean_levels(_policy.effort_levels_for(con, user["sub"])) if own else []
+        except Exception:
+            effort_levels = []
     models, default_id = [], None
     for m in kryex.get("data") or []:
         key = str((m or {}).get("id") or "")
@@ -210,6 +215,14 @@ def bootstrap(user: dict = Depends(chat_user)):
              "account_key_hint": o.get("key_hint") or ""}
         if o.get("context_window"):
             e["context_window"] = e["context_window_static"] = o["context_window"]
+        # The Effort row and Show thinking of the REAL provider and model (the gateway resolves the pick the same way:
+        # gateway._resolve_own_effort), as the desktop's effort.py does for account models.
+        prov = _ownkey.PROVIDERS.get(o["provider"])
+        if prov:
+            eff = _gw.own_effort_public(prov[1], o["provider"], prov[2], o["name"], effort_levels)
+            if eff:
+                e["effort"] = eff
+            e["shows_thinking"] = bool(_gw._shows_thinking(prov[1], o["provider"], prov[2], o["name"]))
         models.append(e)
     default_id = default_id or (models[0]["id"] if models else None)
     tier = str(user.get("tier") or "free")
