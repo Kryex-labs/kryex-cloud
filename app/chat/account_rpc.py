@@ -360,6 +360,41 @@ def prefs_set(user, p):
     return {"ok": True, "saved": {k: v["t"] for k, v in out.items()}}
 
 
+# ── Settings > Memory > Remember things about you (app/chat/memory.py) ──────────────────────────────────────────────
+def chat_memory_list(user, p):
+    from . import memory as _memory
+    with _db() as con:
+        st = _memory.state(con, user["sub"])
+    return {"ok": True, **st}
+
+
+def chat_memory_save(user, p):
+    """{text, id?}: add one (the person's own words: kept like 'remember this'), or change item id."""
+    from . import memory as _memory
+    with _db() as con:
+        if p.get("id"):
+            return _memory.update(con, user["sub"], str(p["id"]), p.get("text"), src="edited")
+        return _memory.remember(con, user["sub"], p.get("text"), src="edited")
+
+
+def chat_memory_delete(user, p):
+    from . import memory as _memory
+    with _db() as con:
+        return _memory.forget(con, user["sub"], str(p.get("id") or ""))
+
+
+def chat_memory_clear(user, p):
+    from . import memory as _memory
+    with _db() as con:
+        return _memory.clear(con, user["sub"])
+
+
+def chat_memory_toggle(user, p):
+    from . import memory as _memory
+    with _db() as con:
+        return _memory.set_on(con, user["sub"], bool(p.get("on")))
+
+
 def org_content(user, p):
     from .. import org_agent as _oa
     with _db() as con:
@@ -573,6 +608,9 @@ def personal_mcp_remove(user, p):
 
 HANDLERS = {
     "account/prefs": prefs_get, "account/prefs-set": prefs_set,
+    "code/chat_memory/list": chat_memory_list, "code/chat_memory/save": chat_memory_save,
+    "code/chat_memory/delete": chat_memory_delete, "code/chat_memory/clear": chat_memory_clear,
+    "code/chat_memory/toggle": chat_memory_toggle,
     "connectors/list": connectors_list, "connectors/version": connectors_version, "connectors/connect": connectors_connect,
     "connectors/install": connectors_install, "connectors/status": connectors_status,
     "connectors/disconnect": connectors_disconnect, "personal-mcp/list": personal_mcp_list,

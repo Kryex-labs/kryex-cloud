@@ -554,11 +554,31 @@ def update_working_notes(conv: dict, args: dict) -> tuple[str, bool, dict | None
 
 
 # ── running one call ────────────────────────────────────────────────────────────────────────────────────────────────────
+def _asked_to_remember(conv: dict) -> bool:
+    """The person's latest message asks to remember / forget something (kept as "asked" so it outlasts auto-saved ones)."""
+    for m in reversed(conv.get("messages") or []):
+        if m.get("role") != "user" or m.get("_nudge") or m.get("_retry_marker"):
+            continue
+        c = m.get("content")
+        if isinstance(c, list) and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in c):
+            continue                                   # a tool's answer, kept in a user message: not the person
+        text = c if isinstance(c, str) else " ".join(str(b.get("text") or "") for b in (c or []) if isinstance(b, dict))
+        return bool(_REMEMBER_RE.search(text or ""))
+    return False
+
+
+_REMEMBER_RE = re.compile(r"\b(remember|don'?t forget|keep in mind|forget)\b", re.I)
+
+
 def run(uid: str, conv: dict, name: str, args: dict, tool_id: str) -> tuple[str, bool, dict | None]:
     """-> (result text for the model, is_error, an extra event for the app or None). The result text is the
     desktop's own for the same tool, so the app's tool row reads the same."""
     cid = conv["id"]
     try:
+        if name == "memory":
+            from . import memory as _memory
+            out, err = _memory.run_tool(uid, args, asked=_asked_to_remember(conv))
+            return out, err, None
         if name == "web_research":
             out = web_research(uid, args)
             return out, out.startswith(("[web_research] Search failed", "[Bad arguments")), None

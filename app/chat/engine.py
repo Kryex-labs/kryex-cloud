@@ -34,6 +34,7 @@ from starlette.concurrency import run_in_threadpool
 from . import artifacts as _arts
 from . import connect as _connect
 from . import index as _index
+from . import memory as _memory
 from . import ownkey as _ownkey
 from . import prices as _prices
 from . import store as _store
@@ -520,11 +521,16 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
         except Exception as e:
             log.warning("chat: instructions unavailable (%s)", type(e).__name__)
             about = ""
+        try:      # what Kryex remembers about the person across chats (app/chat/memory.py), read once for this turn
+            mem_state = await run_in_threadpool(_with_db, lambda con: _memory.state(con, uid))
+        except Exception:
+            mem_state = {"active": False}
+        about = (about or "") + _memory.prompt_section(mem_state)
         try:      # the person's connectors, read once for this turn (Gmail, Drive ... and MCP servers they added)
             conns = await run_in_threadpool(_connect.connections, user)
         except Exception:
             conns = {"granted": [], "no_access": []}
-        turn_tools = _tools.TOOL_DEFS + _connect.tool_defs(conns)
+        turn_tools = _tools.TOOL_DEFS + ([_memory.TOOL] if mem_state.get("active") else []) + _connect.tool_defs(conns)
         turn_names = {t["function"]["name"] for t in turn_tools}
 
         async def ask(tool_id: str, tname: str, targs: dict, reason: str, out: dict):
