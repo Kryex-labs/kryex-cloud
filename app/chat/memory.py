@@ -263,11 +263,14 @@ RULES = (
     "- category \"topics\": themes of their life, e.g. \"Background\" (career and education), \"Interests\", "
     "\"Preferences\" (how they like answers: length, tone, format, language).\n"
     "- category \"areas\": each thing they work on -- a company, product, project, course -- titled by its name.\n"
-    "Save what will still matter in later chats; always save when they say \"remember ...\"; remove what they ask you "
-    "to forget or what is no longer true. Never save chit-chat, one-off tasks or questions, things only true today, "
-    "guesses, or secrets (passwords, keys, codes, card or ID numbers); health or other sensitive details only if they "
-    "explicitly ask. Write detail points as short third-person facts. Mention a save only when they asked you to "
-    "remember something.\n"
+    "What weighs most: who they are and what they do (e.g. \"I'm a founder\", \"I'm a student\", where they work or "
+    "study), what they're building or learning, people and things that matter to them, and how they like answers -- "
+    "save these when they share them, even if they didn't say remember. Always save when they ask you to remember "
+    "something; remove what they ask you to forget or what is no longer true. Never save chit-chat, passing moods, "
+    "one-off tasks or questions, things only true today, guesses, or secrets (passwords, keys, codes, card or ID "
+    "numbers); health or other sensitive details only if they explicitly ask. Write detail points as short third-person "
+    "facts. Never say you saved or will remember something unless the `memory` tool said Saved in this turn; mention a "
+    "save only when they asked you to remember something.\n"
 )
 
 
@@ -381,8 +384,8 @@ def instruct_prompt(st: dict, text: str) -> str:
     return "Notebook:\n" + json.dumps(book, ensure_ascii=False) + "\n\nInstruction: " + str(text or "")[:2000]
 
 
-def apply_instruct(con, uid: str, reply: str) -> dict:
-    """The model's JSON answer -> changes applied. {ok, note, changed} | {ok: False, error}."""
+def apply_instruct(con, uid: str, reply: str, src: str = "edited") -> dict:
+    """The model's JSON answer -> changes applied. {ok, note, changed, titles} | {ok: False, error}."""
     raw = str(reply or "").strip()
     raw = re.sub(r"^```(?:json)?|```$", "", raw, flags=re.M).strip()
     m = re.search(r"\{.*\}", raw, re.S)
@@ -390,19 +393,106 @@ def apply_instruct(con, uid: str, reply: str) -> dict:
         data = json.loads(m.group(0) if m else raw)
     except Exception:
         return {"ok": False, "error": "Kryex couldn't work out that change. Try saying it another way."}
-    changed = 0
+    changed, titles = 0, []
     for ch in (data.get("changes") or [])[:20]:
         if not isinstance(ch, dict):
             continue
         if ch.get("op") == "delete" and ch.get("id"):
             if delete_entry(con, uid, str(ch["id"]))["ok"]:
                 changed += 1
+                titles.append("")
         elif ch.get("op") == "save":
             r = save_entry(con, uid, cat=str(ch.get("category") or ""), title=str(ch.get("title") or ""),
                            summary=ch.get("summary"), details=ch.get("details") if isinstance(ch.get("details"), list) else None,
-                           eid=str(ch.get("id") or ""), src="edited")
+                           eid=str(ch.get("id") or ""), src=src)
             if r["ok"]:
                 changed += 1
+                titles.append(r["entry"]["title"])
             elif "never keeps" in r.get("error", ""):
                 return {"ok": False, "error": r["error"]}
-    return {"ok": True, "note": str(data.get("note") or "")[:300], "changed": changed}
+    return {"ok": True, "note": str(data.get("note") or "")[:300], "changed": changed,
+            "titles": [t for t in titles if t]}
+
+# ── when a turn should touch memory: plain text checks, never a model call ──────────────────────────────────────────
+# Small models often skip the tool, or say "I'll remember that" without saving (2026-11-24: "I'm a founder ... remebr
+# this" -> "Got it, I'll remember" and nothing kept). These checks cost nothing and run on every turn.
+_REM = r"rem[a-z]{0,4}b[a-z]?r"          # remember and its usual typos: remebr, rember, remmber, remeber, remenber
+_ASK_RE = re.compile(
+    rf"\b{_REM}\b(?!\s+(?:when|what|how|who|where|if|whether|the\s+time)\b)"
+    r"|\bdon'?t\s+forget\b|\bdo\s+not\s+forget\b|\bkeep\s+(?:this|that|it)?\s*in\s+mind\b"
+    r"|\b(?:save|store|put|add|keep|note|write|update)\b[^.?!\n]{0,40}\b(?:memory|memories)\b"
+    r"|\bmake\s+a\s+note\b|\bnote\s+(?:this|that|it)\s+down\b|\bmemori[sz]e\b"
+    r"|\byaa?d\s+rakh|\bgurthu\s+pettu|याद\s*रख|\brecuerda(?:lo)?\b|\bno\s+olvides\b|\bsouviens[- ]toi\b"
+    r"|\brappelle[- ]toi\b|\bn'?oublie\s+pas\b|\bmerk\s+dir\b|\bvergiss\s+(?:das\s+)?nicht\b|\blembr[ae]-?se\b"
+    r"|\bn[ãa]o\s+esque[çc]a\b|\bricorda(?:ti)?\b|\bnon\s+dimenticare\b|覚えて|记住|記住|기억해|запомни|не\s+забудь|تذكر",
+    re.I)
+_RECALL_RE = re.compile(rf"\b(?:do|did|don'?t|didn'?t)\s+you\s+(?:still\s+|even\s+)?{_REM}\b", re.I)
+_SAVE_WORD_RE = re.compile(r"\b(?:save|store|note|memory|memori[sz]e)\b|\bdon'?t\s+forget\b|\bkeep\s+(?:this|that|it)?\s*in\s+mind\b", re.I)
+_FORGET_RE = re.compile(
+    r"(?:^|[.!?,;]\s*|\b(?:please|pls|plz|now|and|also|so)\s+)forget\s+(?:that\s+i|what\s+i|everything|all\s+about|my|the\s+fact)\b"
+    r"|\b(?:delete|remove|erase|clear)\b[^.?!\n]{0,40}\b(?:memory|memories|from\s+your\s+memory)\b"
+    r"|\bdon'?t\s+(?:remember|keep)\s+(?:that|this)\b", re.I)
+_SHARE_RE = re.compile(
+    r"\b(?:i\s*am|i'?m|i\s+m|im|am)\s+(?:a|an|the)\s+(?!(?:bit|little|lot|few|big\s+fan|good\s+time)\b)[a-z]"
+    r"|\bmy\s+name(?:'s|\s+is)\b|\bcall\s+me\b|\bi\s+(?:work|worked)\s+(?:at|as|for|in|on)\b"
+    r"|\bi\s+(?:study|studied|teach|founded|co-?founded|run\s+a|own\s+a|lead|manage)\b"
+    r"|\b(?:i'?m|i\s+am|im)\s+(?:studying|learning|building|working\s+on|from|based\s+in|founder|co-?founder|ceo|cto)\b"
+    r"|\bi\s+live\s+in\b|\bmy\s+(?:company|startup|job|role|team|school|college|university|class|major|wife|husband|"
+    r"partner|son|daughter|kids?|boss|project|app|product)\b|\bi\s+prefer\b"
+    r"|\bi\s+(?:always\s+)?(?:like|want)\s+(?:short|long|detailed|concise|brief|simple)\b|\b(?:i'?m|i\s+am)\s+\d{1,2}\s*(?:years?|yrs?|y/?o)\b",
+    re.I)
+_CLAIM_RE = re.compile(
+    r"\b(?:i'?ll|i\s+will|i'?m\s+going\s+to)\s+(?:always\s+|definitely\s+|be\s+sure\s+to\s+)?(?:remember|keep\s+(?:that|this|it)\s+in\s+mind|make\s+a\s+note)\b"
+    r"|\b(?:i'?ve|i\s+have)\s+(?:made\s+a\s+note|noted)\b"
+    r"|\b(?:saved|stored|noted|added|updated|recorded)\b[^.!?\n]{0,40}\b(?:memory|memories|profile)\b|\bin\s+my\s+memory\b",
+    re.I)
+
+
+def ask_kind(text: str) -> str:
+    """"remember" when the message asks to keep something, "forget" when it asks to drop something, else ""."""
+    t = str(text or "")[:4000]
+    if _FORGET_RE.search(t):
+        return "forget"
+    if _ASK_RE.search(t) and not (_RECALL_RE.search(t) and not _SAVE_WORD_RE.search(t)):
+        return "remember"
+    return ""
+
+
+def shares_about_self(text: str) -> bool:
+    """They said something about themselves that may matter later (who they are, their work, what they build...)."""
+    return bool(_SHARE_RE.search(str(text or "")[:4000]))
+
+
+def claims_saved(text: str) -> bool:
+    """The reply says it saved / will remember something."""
+    return bool(_CLAIM_RE.search(str(text or "")[:8000]))
+
+
+def turn_hint(text: str, st: dict) -> str:
+    """One line for the model with THIS message only (never kept in the chat), or ""."""
+    if not st or not st.get("enabled") or not st.get("allowed"):
+        return ""
+    kind = ask_kind(text)
+    if not st.get("generate"):
+        return ("[Memory updates are off for this person (Settings > Memory), so nothing can be saved. If they asked you "
+                "to remember something, say so in a few words and point them to Settings > Memory.]" if kind else "")
+    if kind == "remember":
+        return ("[Memory: in this message they asked you to remember something. Save it with the `memory` tool before "
+                "you answer, then confirm in a few words. Never say it's saved unless the tool said Saved.]")
+    if kind == "forget":
+        return ("[Memory: if this message asks you to forget something you have saved, remove it with the `memory` tool "
+                "(remove the points, or delete the entry) before you answer.]")
+    if shares_about_self(text):
+        return ("[Memory: they told you something about themselves. If it will still matter in later chats -- who they "
+                "are, their work or studies, what they're building, people who matter to them, how they like answers -- "
+                "save it with the `memory` tool before you answer, quietly. Skip passing moods and one-off details.]")
+    return ""
+
+
+def backstop_prompt(st: dict, user_text: str, claimed: bool) -> str:
+    """The instruction for the one small call made when the model was asked (or said it would) but saved nothing."""
+    why = ("You told them you'd remember what they said in this message -- save it now" if claimed and ask_kind(user_text) != "remember"
+           else "In this message they asked you to remember something -- save it")
+    return instruct_prompt(st, f"{why}. Keep only what will still matter in later chats; change nothing else. Their "
+                               f"message: <<{str(user_text or '')[:2000]}>>")
+

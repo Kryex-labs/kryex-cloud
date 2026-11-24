@@ -191,6 +191,8 @@ def _wire(uid: str, conv: dict) -> list:
         text = m.get("_task") or _text_of(blocks)
         if m.get("_extra"):
             text = (text + "\n\n" + m["_extra"]).strip()
+        if m.get("_memhint"):
+            text = (text + "\n\n" + m["_memhint"]).strip()
         parts = [{"type": "text", "text": text}] if text else []
         for b in blocks:
             if b.get("type") == "image" and (b.get("source") or {}).get("type") == "kx_file":
@@ -530,6 +532,12 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
         about = (about or "") + _memory.prompt_section(mem_state)
         if mem_state.get("entries"):
             yield _ev({"type": "status", "text": "Checking memory"})   # the app shows it until the model answers
+        user_text = _text_of(umsg.get("content")) if umsg.get("content") else ""
+        mem_hint = _memory.turn_hint(user_text, mem_state)
+        if mem_hint:
+            umsg["_memhint"] = mem_hint                                # this turn only: dropped before the chat is kept
+        turn_from = len(conv["messages"])
+        mem_saved = False
         try:      # the person's connectors, read once for this turn (Gmail, Drive ... and MCP servers they added)
             conns = await run_in_threadpool(_connect.connections, user)
         except Exception:
@@ -807,11 +815,43 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
                             res, is_err, extra_ev = f"[{name}] something went wrong ({type(e).__name__}).", True, None
                     if extra_ev:
                         yield _ev(extra_ev)
+                    if name == "memory" and not is_err:
+                        mem_saved = True
                     yield _ev({"type": "tool_result", "tool_id": t["id"], "result": res, "is_error": bool(is_err)})
                 results.append({"type": "tool_result", "tool_use_id": t["id"], "content": str(res), "is_error": bool(is_err)})
             conv["messages"].append({"role": "user", "_ts": time.time(), "content": results})
             await run_in_threadpool(_store.save_conv, uid, cid, conv)
             await run_in_threadpool(_with_db, lambda con: _index.renew_lease(con, uid, cid))
+        if (not stopped and rec["outcome"] == "ok" and not mem_saved and user_text and mem_state.get("generate")
+                and "memory" in turn_names and not _memory.refused(user_text)):
+            said = " ".join(_text_of(m.get("content")) for m in conv["messages"][turn_from:]
+                            if m.get("role") == "assistant" and not m.get("_display_only"))
+            asked, claimed = _memory.ask_kind(user_text) == "remember", bool(said) and _memory.claims_saved(said)
+            if said and (asked or claimed):
+                # The model was asked (or said it would remember) but saved nothing: one small call with just this
+                # message and the notebook -- the same path as Settings > Memory's "Tell Kryex what to change".
+                tid = "mem_" + uuid.uuid4().hex[:16]
+                rec["tools"]["memory_backstop"] = 1
+                yield _ev({"type": "tool_call", "id": tid, "name": "memory", "args": {"text": "Saving to memory"}, "repo_root": ""})
+                res, ok, titles = "[memory] Couldn't save that to memory -- add it in Settings > Memory.", False, []
+                try:
+                    st_now = await run_in_threadpool(_with_db, lambda con: _memory.state(con, uid))
+                    reply, answered = await side_call_ex(request, user, model_key, _memory.INSTRUCT_SYSTEM,
+                                                         _memory.backstop_prompt(st_now, user_text, claimed), 1500, own_spec)
+                    if answered and str(reply or "").strip():
+                        out = await run_in_threadpool(_with_db, lambda con: _memory.apply_instruct(
+                            con, uid, reply, src="asked" if asked else "auto"))
+                        if out.get("ok") and out.get("changed"):
+                            titles = out.get("titles") or []
+                            ok = True
+                            res = "[memory] Saved" + (f": {', '.join(titles)}" if titles else "") + "."
+                except Exception as e:
+                    trace("WARNING", "chat memory backstop failed", uid=uid, cid=cid, error=type(e).__name__)
+                yield _ev({"type": "tool_result", "tool_id": tid, "result": res, "is_error": not ok})
+                if ok:
+                    mem_saved = True
+                    conv["messages"].append(_display_note("memory_saved", res, _mem_titles=titles[:5]))
+        umsg.pop("_memhint", None)
         last_answer = next((m.get("_id") for m in reversed(conv["messages"])
                             if m.get("role") == "assistant" and not m.get("_display_only")), "")
         if stopped:
@@ -870,6 +910,9 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
         # awaiting isn't reliable. The answer so far is kept, and the chat is released at once (not after the lease).
         try:
             c = live["conv"]
+            for m in (c or {}).get("messages") or []:
+                if isinstance(m, dict):
+                    m.pop("_memhint", None)
             if c is not None and not live["saved"]:
                 if live["partial"]:
                     c["messages"].append({"role": "assistant", "_id": new_id("m"), "_ts": time.time(), "_model": app_model,
@@ -998,7 +1041,7 @@ def load_view(uid: str, conv: dict, row: dict) -> dict:
     msgs = []
     for m in conv.get("messages") or []:
         m = copy.deepcopy(m)
-        for k in ("_extra", "_task", "_pdf"):
+        for k in ("_extra", "_task", "_pdf", "_memhint"):
             m.pop(k, None)
         blocks = m.get("content") if isinstance(m.get("content"), list) else None
         if blocks:

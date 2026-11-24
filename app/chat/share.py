@@ -103,7 +103,8 @@ def _strip_images(msgs: list) -> tuple[list, int]:
 
 def snapshot(view: dict) -> dict:
     """{payload, title, removed, images_dropped, bytes} from a chat as /code/sessions/load shows it."""
-    display = [m for m in view.get("messages") or [] if isinstance(m, dict) and m.get("_display_kind") != "import_notice"]
+    display = [m for m in view.get("messages") or [] if isinstance(m, dict)
+               and m.get("_display_kind") not in ("import_notice", "memory_saved")]
     if not any(m.get("role") == "user" and not m.get("_nudge") for m in display):
         raise ValueError("There's nothing in this conversation to share yet.")
     counts: dict = {}

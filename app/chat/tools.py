@@ -563,11 +563,9 @@ def _asked_to_remember(conv: dict) -> bool:
         if isinstance(c, list) and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in c):
             continue                                   # a tool's answer, kept in a user message: not the person
         text = c if isinstance(c, str) else " ".join(str(b.get("text") or "") for b in (c or []) if isinstance(b, dict))
-        return bool(_REMEMBER_RE.search(text or ""))
+        from . import memory as _memory
+        return _memory.ask_kind(text or "") != ""
     return False
-
-
-_REMEMBER_RE = re.compile(r"\b(remember|don'?t forget|keep in mind|forget)\b", re.I)
 
 
 def run(uid: str, conv: dict, name: str, args: dict, tool_id: str) -> tuple[str, bool, dict | None]:
