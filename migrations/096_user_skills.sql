@@ -1,3 +1,4 @@
+-- (numbered 096: 095 is own_key_errors, added the same day)
 -- Skills in Kryex Chat (Deepak, 2026-11-25: "make sure the skills carry to the web too"): a person's own skills --
 -- reusable instructions Kryex loads when a task calls for them ("remember this as a skill", or Settings > Skills).
 -- Kept with the account so Chat on any device has them. Same limits as Kryex Code's own skills: name 80, trigger
