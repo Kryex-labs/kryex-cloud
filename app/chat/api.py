@@ -166,18 +166,6 @@ def openrouter_note_for(con, user: dict) -> bool:
         return False
 
 
-def _own_label(o: dict) -> str:
-    if o.get("provider") == "openrouter":
-        try:
-            from .. import gateway as _gw
-            n = ((_gw._openrouter_catalogue() or {}).get(o["name"]) or {}).get("name")
-            if n:
-                return str(n)
-        except Exception:
-            pass
-    return o["name"]
-
-
 @router.get("/v1/chat/bootstrap")
 def bootstrap(user: dict = Depends(chat_user)):
     """The answers a page's startup requests get from a desktop backend, built from the cloud for this person, so the
@@ -214,10 +202,12 @@ def bootstrap(user: dict = Depends(chat_user)):
     for o in own:
         # The desktop's model card shows an account model under its real provider, by its own name (OpenRouter's name
         # for it when known: "Anthropic: Claude Haiku 5.5"), with "from your Kryex account" -- the same fields here.
-        e = {"id": o["id"], "label": _own_label(o), "provider": o["provider"], "model_id": o["name"], "api_key": _MASK,
+        e = {"id": o["id"], "label": o.get("label") or o["name"], "provider": o["provider"], "model_id": o["name"], "api_key": _MASK,
              "base_url": "", "enabled": True, "own_key": True, "shows_thinking": False, "tier": "unknown", "small": False,
              "prompt_caching": o.get("prompt_caching") or "unknown", "provider_name": o.get("provider_name") or o["provider"],
-             "account_key_id": o.get("account_key_id"), "account_model": True}
+             "account_key_id": o.get("account_key_id"), "account_model": True, "account_provider": o["provider"],
+             "account_provider_name": o.get("provider_name") or o["provider"], "account_model_name": o["name"],
+             "account_key_hint": o.get("key_hint") or ""}
         if o.get("context_window"):
             e["context_window"] = e["context_window_static"] = o["context_window"]
         models.append(e)

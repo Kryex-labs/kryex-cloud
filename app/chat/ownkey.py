@@ -163,7 +163,7 @@ def own_models(con, user: dict) -> list:
     out = []
     for k in list_keys(con, user["sub"]):
         for m in k["models"]:
-            e = {"id": f"own:{k['id']}:{m}", "name": m, "label": m, "provider": k["provider"],
+            e = {"id": f"own:{k['id']}:{m}", "name": m, "label": _display_name(k["provider"], m), "provider": k["provider"],
                  "provider_name": k["provider_name"], "own_key": True, "saved": True, "key_hint": k["hint"],
                  "prompt_caching": caching(k["provider"], m), "key_id": k["id"], "account_key_id": k["id"],
                  "account_model": True, "source": "account"}
@@ -172,6 +172,20 @@ def own_models(con, user: dict) -> list:
                 e["context_window"] = cw
             out.append(e)
     return out
+
+
+def _display_name(provider: str, model: str) -> str:
+    """OpenRouter's name for a model ("GPT-6 Luna", "Anthropic: Claude Sonnet 5.5") when its list knows it; else the id.
+    The web's list and the desktop's account models show the same name."""
+    if provider == "openrouter":
+        try:
+            from .. import gateway as _gw
+            n = ((_gw._openrouter_catalogue() or {}).get(model) or {}).get("name")
+            if n:
+                return str(n)
+        except Exception:
+            pass
+    return model
 
 
 def _context_window(provider: str, model: str):
