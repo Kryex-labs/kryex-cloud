@@ -56,6 +56,49 @@ def _clean_models(models) -> list:
     return out[:50]
 
 
+# OpenRouter lists ~90 ":batch" models (2026-11): they answer only through its batch service (/api/v1/batches, the
+# reply comes back later), never in a chat or a Code turn. A person picked one and every message failed with a raw
+# 404 (2026-11-24). Never offered, never saved, refused before any call with a plain reason.
+BATCH_ONLY_MESSAGE = ("{m} only works through OpenRouter's batch service (answers come back later), so it can't reply "
+                      "in a chat. Pick its normal version{alt} in the model picker.")
+
+
+def openrouter_chat_capable(model_id: str, entry: dict | None = None) -> bool:
+    """False for a model OpenRouter serves only in batches: the ":batch" variants, or a catalogue entry whose
+    `endpoints` don't include chat completions. Unknown models (no entry, or no `endpoints` listed) count as chat."""
+    mid = str(model_id or "")
+    if mid.endswith(":batch"):
+        return False
+    eps = (entry or {}).get("endpoints") if isinstance(entry, dict) else None
+    if isinstance(eps, list) and eps and not any("chat/completions" in str(e) for e in eps):
+        return False
+    return True
+
+
+def _openrouter_entry(model_id: str) -> dict | None:
+    """OpenRouter's cached public entry for a model, or None (cold cache: the ":batch" suffix still decides)."""
+    try:
+        from .. import gateway as _gw
+        return (_gw._openrouter_catalogue() or {}).get(str(model_id or ""))
+    except Exception:
+        return None
+
+
+def refuse_batch_models(provider: str, models) -> None:
+    """400 own_model_not_chat when an OpenRouter key is given a batch-only model (any save path)."""
+    if str(provider or "").lower() != "openrouter":
+        return
+    bad = [m for m in models or [] if not openrouter_chat_capable(m, _openrouter_entry(m))]
+    if bad:
+        raise HTTPException(400, detail={"code": "own_model_not_chat", "message": batch_only_reason(bad[0])})
+
+
+def batch_only_reason(model_id: str) -> str:
+    mid = str(model_id or "")
+    base = mid[:-len(":batch")] if mid.endswith(":batch") else ""
+    return BATCH_ONLY_MESSAGE.format(m=mid, alt=f" ({base})" if base else "")
+
+
 def _clean_custom_models(models) -> list:
     """A custom connection's model ids are whatever that server calls them (an Azure deployment name with spaces, an
     Ollama tag): any printable text up to 200 characters, at most 50."""
@@ -235,6 +278,7 @@ def save_key(con, user: dict, provider: str, key: str, models, label: str = "") 
     models = _clean_models(models)
     if not models:
         raise HTTPException(400, "Add at least one model to use with this key.")
+    refuse_batch_models(provider, models)
     blob, _ = _vault.encrypt_user_secret(con, user["sub"], {"key": key})
     rows = con.run("insert into kryex.user_api_keys (user_id, provider, label, sealed, hint, models) values "
                    "(cast(:u as uuid), :p, :l, :s, :h, cast(:m as jsonb)) returning id",
@@ -246,6 +290,10 @@ def update_models(con, uid: str, kid: str, models) -> bool:
     models = _clean_models(models)
     if not models:
         raise HTTPException(400, "Keep at least one model.")
+    prov = con.run("select provider from kryex.user_api_keys where id = cast(:k as uuid) and user_id = cast(:u as uuid)",
+                   k=kid, u=uid)
+    if prov:
+        refuse_batch_models(prov[0][0], models)
     rows = con.run("update kryex.user_api_keys set models = cast(:m as jsonb) where id = cast(:k as uuid) "
                    "and user_id = cast(:u as uuid) returning id", m=json.dumps(models), k=kid, u=uid)
     return bool(rows)
@@ -263,7 +311,9 @@ def change_models(con, uid: str, kid: str, add=None, remove=None) -> list | None
     cur = rows[0][0] if isinstance(rows[0][0], list) else json.loads(rows[0][0] or "[]")
     gone = set(clean(remove or []) if remove else [])
     out = [m for m in cur if m not in gone]
-    for m in clean(add or []):
+    adding = clean(add or [])
+    refuse_batch_models(rows[0][1], adding)
+    for m in adding:
         if m not in out:
             out.append(m)
     if len(out) > 50:
@@ -577,7 +627,7 @@ def openrouter_catalogue_entries() -> list:
         cat = _gw._OPENROUTER.get("data") or {}
     out = []
     for mid, m in cat.items():
-        if not isinstance(m, dict):
+        if not isinstance(m, dict) or not openrouter_chat_capable(m.get("id") or mid, m):
             continue
         pricing = m.get("pricing") or {}
         extra = []
@@ -675,6 +725,8 @@ def resolve(con, user: dict, model: str, transient: dict | None) -> dict:
         raise HTTPException(400, "Kryex Chat can't use that provider; it works in Code.")
     if not _MODEL_RE.match(upstream):
         raise HTTPException(400, "Bad model name")
+    if provider == "openrouter" and not openrouter_chat_capable(upstream, _openrouter_entry(upstream)):
+        raise HTTPException(400, detail={"code": "own_model_not_chat", "message": batch_only_reason(upstream)})
     name, kind, base = PROVIDERS[provider]
     return {"provider": provider, "kind": kind, "base_url": base, "model": upstream, "key": key,
             "model_key": f"own:{provider}:{upstream}", **({"key_id": kid} if model.startswith("own:") else {})}
