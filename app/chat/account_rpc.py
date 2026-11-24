@@ -407,6 +407,79 @@ def chat_memory_switches(user, p):
                                     search_chats=p.get("search_chats") if isinstance(p.get("search_chats"), bool) else None)
 
 
+# ── Settings > Skills: the person's own, their organization's and Kryex's built-in skills (app/chat/skills.py) ─────
+def skills_list(user, p):
+    from . import skills as _skills
+    with _db() as con:
+        return _skills.settings_list(con, user["sub"])
+
+
+def _skill_scope_refusal(scope: str):
+    if scope == "org":
+        return {"ok": False, "error": "This skill is managed by your organization's admin and can't be changed here."}
+    if scope == "kryex":
+        return {"ok": False, "error": "This is one of Kryex's built-in skills; it can't be changed."}
+    return None
+
+
+def skills_save(user, p):
+    """{scope, id?, name, trigger?, content, enabled?}: the person's own skill (Chat keeps them all as 'global')."""
+    from . import skills as _skills
+    refusal = _skill_scope_refusal(str(p.get("scope") or "global").lower())
+    if refusal:
+        return refusal
+    with _db() as con:
+        r = _skills.save(con, user["sub"], p.get("name") or "", p.get("trigger") or "", p.get("content") or "",
+                         enabled=(bool(p["enabled"]) if "enabled" in p else None), sid=str(p.get("id") or ""))
+    if not r["ok"]:
+        return {"ok": False, "error": r["error"]}
+    return {"ok": True, "message": f"{'Saved new' if r['created'] else 'Updated'} skill '{r['skill']['name']}'.",
+            "skill": r["skill"]}
+
+
+def skills_delete(user, p):
+    from . import skills as _skills
+    refusal = _skill_scope_refusal(str(p.get("scope") or "").lower())
+    if refusal:
+        return refusal
+    with _db() as con:
+        ok = _skills.delete(con, user["sub"], str(p.get("id") or ""))
+    return {"ok": True} if ok else {"ok": False, "error": "No skill with that id"}
+
+
+def skills_toggle(user, p):
+    from . import skills as _skills
+    refusal = _skill_scope_refusal(str(p.get("scope") or "").lower())
+    if refusal:
+        return refusal
+    with _db() as con:
+        ok = _skills.set_enabled(con, user["sub"], str(p.get("id") or ""), bool(p.get("enabled")))
+    return {"ok": True, "enabled": bool(p.get("enabled"))} if ok else {"ok": False, "error": "No skill with that id"}
+
+
+def skills_extract_file(user, p):
+    # Kryex Code reads a file from the computer for "Add file"; in Chat the page reads it itself (text) and sends it.
+    return {"ok": False, "error": "On the web, paste the instructions or drop a .md / .txt file into the box."}
+
+
+def org_suggest_skill(user, p):
+    """{scope, id, note?}: offer one of the person's own skills to their organization's admins (as from Kryex Code)."""
+    from fastapi import HTTPException as _HE
+    from . import skills as _skills
+    from .. import org_agent as _oa
+    with _db() as con:
+        own = next((s for s in _skills.own_records(con, user["sub"]) if s["id"] == str(p.get("id") or "")), None)
+    if not own:
+        return {"ok": False, "error": "Only your own skills can be suggested."}
+    try:
+        sug = _oa.suggest_skill(_oa.SuggestBody(name=own["name"], description=own.get("trigger") or "",
+                                                content=own["content"], note=str(p.get("note") or "")[:1000]),
+                                user)
+    except _HE as e:
+        return {"ok": False, "error": str(e.detail)}
+    return {"ok": True, **({"suggestion": sug} if isinstance(sug, dict) else {})}
+
+
 def org_content(user, p):
     from .. import org_agent as _oa
     with _db() as con:
@@ -623,6 +696,9 @@ HANDLERS = {
     "code/chat_memory/list": chat_memory_list, "code/chat_memory/save": chat_memory_save,
     "code/chat_memory/delete": chat_memory_delete, "code/chat_memory/clear": chat_memory_clear,
     "code/chat_memory/switches": chat_memory_switches, "code/chat_memory/news": chat_memory_news,
+    "code/skills/list": skills_list, "code/skills/save": skills_save, "code/skills/delete": skills_delete,
+    "code/skills/toggle": skills_toggle, "code/skills/extract_file": skills_extract_file,
+    "code/org/suggest_skill": org_suggest_skill,
     "connectors/list": connectors_list, "connectors/version": connectors_version, "connectors/connect": connectors_connect,
     "connectors/install": connectors_install, "connectors/status": connectors_status,
     "connectors/disconnect": connectors_disconnect, "personal-mcp/list": personal_mcp_list,

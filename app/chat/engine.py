@@ -37,6 +37,7 @@ from . import index as _index
 from . import memory as _memory
 from . import ownkey as _ownkey
 from . import prices as _prices
+from . import skills as _skills
 from . import store as _store
 from . import tools as _tools
 
@@ -530,6 +531,10 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
         except Exception:
             mem_state = {}
         about = (about or "") + _memory.prompt_section(mem_state)
+        try:      # the skills that exist (organization, theirs, Kryex's own), named so a model thinks of them
+            about += await run_in_threadpool(_with_db, lambda con: _skills.prompt_section(con, uid))
+        except Exception as e:
+            log.warning("chat: skills index unavailable (%s)", type(e).__name__)
         if mem_state.get("entries"):
             yield _ev({"type": "status", "text": "Checking memory"})   # the app shows it until the model answers
         user_text = _text_of(umsg.get("content")) if umsg.get("content") else ""
@@ -542,8 +547,9 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
             conns = await run_in_threadpool(_connect.connections, user)
         except Exception:
             conns = {"granted": [], "no_access": []}
-        turn_tools = (_tools.TOOL_DEFS + ([_memory.MEMORY_TOOL] if mem_state.get("generate") else [])
-                      + ([_memory.SEARCH_TOOL] if mem_state.get("search_chats") else []) + _connect.tool_defs(conns))
+        conn_defs = _connect.tool_defs(conns)       # the connectors note only when there are connectors
+        turn_tools = (_tools.TOOL_DEFS + _skills.TOOL_DEFS + ([_memory.MEMORY_TOOL] if mem_state.get("generate") else [])
+                      + ([_memory.SEARCH_TOOL] if mem_state.get("search_chats") else []) + conn_defs)
         turn_names = {t["function"]["name"] for t in turn_tools}
 
         async def ask(tool_id: str, tname: str, targs: dict, reason: str, out: dict):
@@ -596,7 +602,7 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
                 yield _ev({"type": "steer_applied", "id": s["id"], "text": s["text"], "msg_id": s["id"]})
             body = {"model": model_key, "stream": True, "stream_options": {"include_usage": True},
                     "messages": [{"role": "system", "content": _system(uid, cid, str(p.get("ui_language") or ""), about,
-                                                                       len(turn_tools) > len(_tools.TOOL_DEFS))}]
+                                                                       bool(conn_defs))}]
                     + _wire(uid, conv),
                     "tools": turn_tools, "kryex_surface": "chat", "kryex_session": cid, "kryex_thinking": "show"}
             if effort:

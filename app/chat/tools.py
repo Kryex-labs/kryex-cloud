@@ -134,29 +134,53 @@ TOOL_DEFS = [
     _fn("create_document",
         "Make a Word (.docx), Excel (.xlsx), PowerPoint (.pptx) or PDF (.pdf) file for the person -- a report, letter, "
         "proposal, CV, budget, tracker, table of data, slide deck -- when they ask for one of those files or will want "
-        "to download, edit, print or send it. It shows as a file card they can open and download. The file name's "
-        "ending picks the kind. Give real, complete content from this conversation, never placeholders.\n"
-        "- .docx and .pdf: `content` in markdown -- # headings, paragraphs, **bold**, *italic*, - bullets, 1. numbered "
-        "items, | tables | with a header row, > quotes, and --- for a new page.\n"
-        "- .xlsx: `sheets`, each {name, rows}; the first row is the header; give numbers as numbers; formulas such as "
-        "=SUM(B2:B9) are kept and work in Excel.\n"
-        "- .pptx: `slides`, each {title, bullets, notes}; keep bullets short (3-6 per slide); `title` (and `subtitle`) "
-        "add a title slide first.\n"
+        "to download, edit, print or send it. Kryex lays it out in its premium house style (cover, typography, styled "
+        "tables, charts, slide layouts); your job is excellent content and structure. Before making one, load the "
+        "matching skill with load_skill (kryex-docx, kryex-xlsx, kryex-pptx or kryex-pdf) for how. It shows as a file "
+        "card they can open and download. The file name's ending picks the kind. Give real, complete content from "
+        "this conversation, never placeholders.\n"
+        "- .docx and .pdf: `content` in markdown -- # headings, paragraphs, **bold**, *italic*, `code`, [links](https://...), "
+        "- bullets (indent two spaces for a sub-point), 1. numbered items, | tables | with a header row, > callouts, "
+        "``` code blocks ```, --- a divider, [pagebreak] a new page. `title` and `subtitle` make the cover block.\n"
+        "- .xlsx: `sheets`, each {name, rows, columns?, totals?, chart?, title?, note?}; the first row is the header; give "
+        "numbers as numbers (₹1,200 / 12% / 2026-11-25 are understood too); formulas such as =SUM(B2:B9) are kept.\n"
+        "- .pptx: `slides`, each {title, layout?, bullets?, notes?, ...}; layouts: bullets (default), section, two_column, "
+        "stat, quote, table; `title` (and `subtitle`) add a title slide first.\n"
         "Making the same file name again replaces it. For a page to view in the app instead (a dashboard, an "
         "interactive report), use create_artifact; for code or plain text files, use write_file.",
         {"path": {"type": "string", "description": "The file name, ending in .docx, .xlsx, .pptx or .pdf, e.g. Q3_report.docx"},
-         "title": {"type": "string", "description": "The document's title (a title line for .docx/.pdf, a title slide for .pptx)"},
-         "subtitle": {"type": "string", "description": ".pptx only: a line under the title on the title slide"},
+         "title": {"type": "string", "description": "The document's title (the cover for .docx/.pdf, a title slide for .pptx)"},
+         "subtitle": {"type": "string", "description": "A line under the title: who it's for, the date, the version"},
+         "accent": {"type": "string", "description": "Optional brand colour as a hex code, e.g. #0F766E (Kryex blue when left out)"},
          "content": {"type": "string", "description": ".docx and .pdf: the whole document in markdown"},
          "sheets": {"type": "array", "description": ".xlsx: the workbook's sheets",
                     "items": {"type": "object", "properties": {
                         "name": {"type": "string", "description": "The sheet's name (31 characters at most)"},
                         "rows": {"type": "array", "description": "Rows of cells; the first row is the header",
-                                 "items": {"type": "array", "items": {"type": "string"}}}}}},
+                                 "items": {"type": "array", "items": {"type": "string"}}},
+                        "columns": {"type": "array", "description": "Optional, one per column in order: {format: currency|"
+                                    "number|integer|percent|date|text, currency: '₹'|'$'|'€'|'£', width}",
+                                    "items": {"type": "object"}},
+                        "totals": {"type": "boolean", "description": "Add a Total row (SUM of each number column)"},
+                        "chart": {"type": "object", "description": "Optional chart below the table: {type: bar|column|line|"
+                                  "pie, title, x: label column index, y: [value column indexes]}"},
+                        "title": {"type": "string", "description": "Optional heading above the table"},
+                        "note": {"type": "string", "description": "Optional one-line note under the heading"}}}},
          "slides": {"type": "array", "description": ".pptx: the slides after the title slide",
                     "items": {"type": "object", "properties": {
                         "title": {"type": "string"},
-                        "bullets": {"type": "array", "items": {"type": "string"}},
+                        "layout": {"type": "string", "enum": ["bullets", "section", "two_column", "stat", "quote", "table"]},
+                        "bullets": {"type": "array", "items": {"type": "string"},
+                                    "description": "3-6 short points; start one with two spaces for a sub-point"},
+                        "subtitle": {"type": "string", "description": "section: a line under the section title"},
+                        "stats": {"type": "array", "description": "stat: up to 4 {value, label}, e.g. {value: '38%', label: 'growth'}",
+                                  "items": {"type": "object"}},
+                        "text": {"type": "string", "description": "stat: a caption under the numbers; bullets: a paragraph instead of bullets"},
+                        "left_title": {"type": "string"}, "left": {"type": "array", "items": {"type": "string"}},
+                        "right_title": {"type": "string"}, "right": {"type": "array", "items": {"type": "string"}},
+                        "quote": {"type": "string"}, "by": {"type": "string"},
+                        "rows": {"type": "array", "description": "table: rows of cells, the first is the header",
+                                 "items": {"type": "array", "items": {"type": "string"}}},
                         "notes": {"type": "string", "description": "Speaker notes"}}}}},
         ["path"]),
     _fn("update_working_notes",
@@ -573,6 +597,10 @@ def run(uid: str, conv: dict, name: str, args: dict, tool_id: str) -> tuple[str,
     desktop's own for the same tool, so the app's tool row reads the same."""
     cid = conv["id"]
     try:
+        if name in ("search_skills", "load_skill", "list_skills", "save_skill"):
+            from . import skills as _skills
+            out, err = _skills.run_tool(uid, name, args)
+            return out, err, None
         if name in ("memory", "search_chats"):
             from . import memory as _memory
             out, err = _memory.run_tool(uid, name, args, conv_id=cid, asked=_asked_to_remember(conv))
