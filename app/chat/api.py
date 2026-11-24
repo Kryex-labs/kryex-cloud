@@ -166,6 +166,18 @@ def openrouter_note_for(con, user: dict) -> bool:
         return False
 
 
+def _own_label(o: dict) -> str:
+    if o.get("provider") == "openrouter":
+        try:
+            from .. import gateway as _gw
+            n = ((_gw._openrouter_catalogue() or {}).get(o["name"]) or {}).get("name")
+            if n:
+                return str(n)
+        except Exception:
+            pass
+    return o["name"]
+
+
 @router.get("/v1/chat/bootstrap")
 def bootstrap(user: dict = Depends(chat_user)):
     """The answers a page's startup requests get from a desktop backend, built from the cloud for this person, so the
@@ -200,11 +212,15 @@ def bootstrap(user: dict = Depends(chat_user)):
             default_id = e["id"]
         models.append(e)
     for o in own:
-        models.append({"id": o["id"], "label": f"{o['name']} · your {o.get('provider_name') or o['provider']} key",
-                       "provider": o["provider"], "model_id": o["name"], "api_key": _MASK, "base_url": "",
-                       "enabled": True, "own_key": True, "shows_thinking": False, "tier": "unknown", "small": False,
-                       "prompt_caching": o.get("prompt_caching") or "unknown",
-                       "provider_name": o.get("provider_name") or o["provider"]})
+        # The desktop's model card shows an account model under its real provider, by its own name (OpenRouter's name
+        # for it when known: "Anthropic: Claude Haiku 5.5"), with "from your Kryex account" -- the same fields here.
+        e = {"id": o["id"], "label": _own_label(o), "provider": o["provider"], "model_id": o["name"], "api_key": _MASK,
+             "base_url": "", "enabled": True, "own_key": True, "shows_thinking": False, "tier": "unknown", "small": False,
+             "prompt_caching": o.get("prompt_caching") or "unknown", "provider_name": o.get("provider_name") or o["provider"],
+             "account_key_id": o.get("account_key_id"), "account_model": True}
+        if o.get("context_window"):
+            e["context_window"] = e["context_window_static"] = o["context_window"]
+        models.append(e)
     default_id = default_id or (models[0]["id"] if models else None)
     tier = str(user.get("tier") or "free")
     day = int(time.time()) + 86400
@@ -301,12 +317,39 @@ def _uuid_ok(v: str) -> bool:
 
 @router.patch("/v1/chat/keys/{kid}")
 def update_key(kid: str, body: dict, user: dict = Depends(chat_user)):
+    """{models:[...]} replaces the list; {add:[...]} / {remove:[...]} change it without touching the rest (what the
+    app's model picker and the desktop's account sync send). Answers {ok, models}."""
+    if not _uuid_ok(kid):
+        raise HTTPException(404, "Key not found")
+    b = body or {}
+    with _db() as con:
+        if "add" in b or "remove" in b:
+            out = _ownkey.change_models(con, user["sub"], kid, add=b.get("add") or [], remove=b.get("remove") or [])
+            if out is None:
+                raise HTTPException(404, "Key not found")
+            return {"ok": True, "models": out}
+        if not _ownkey.update_models(con, user["sub"], kid, b.get("models")):
+            raise HTTPException(404, "Key not found")
+        return {"ok": True}
+
+
+@router.get("/v1/chat/keys/{kid}/account")
+def key_account(kid: str, user: dict = Depends(chat_user)):
+    """What OpenRouter says about a key kept on the account -- spend today / this month / in all, its limit, the
+    account's credit -- in the desktop's /models/openrouter-account shape. The key never leaves the cloud."""
+    _ownkey._refuse_if_off(user)
     if not _uuid_ok(kid):
         raise HTTPException(404, "Key not found")
     with _db() as con:
-        if not _ownkey.update_models(con, user["sub"], kid, (body or {}).get("models")):
-            raise HTTPException(404, "Key not found")
-        return {"ok": True}
+        return _ownkey.openrouter_account(con, user, kid)
+
+
+@router.post("/v1/chat/keys/openrouter/models")
+def openrouter_models(user: dict = Depends(chat_user)):
+    """OpenRouter's public model list as the app's model picker shows it (no key needed)."""
+    if not _ownkey.personal_keys_allowed(user):
+        raise HTTPException(403, "Your organization has turned off personal API keys.")
+    return {"ok": True, "models": _ownkey.openrouter_catalogue_entries()}
 
 
 @router.delete("/v1/chat/keys/{kid}")

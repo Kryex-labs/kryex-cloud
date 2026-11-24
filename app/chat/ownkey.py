@@ -74,8 +74,14 @@ def list_keys(con, uid: str) -> list:
         models = r[4] if isinstance(r[4], list) else json.loads(r[4] or "[]")
         out.append({"id": str(r[0]), "provider": r[1], "provider_name": PROVIDERS.get(r[1], (r[1],))[0], "label": r[2] or "",
                     "hint": r[3] or "", "models": models, "created_at": r[5].isoformat() if r[5] else None,
-                    "last_used_at": r[6].isoformat() if r[6] else None})
+                    "last_used_at": r[6].isoformat() if r[6] else None,
+                    "source": "oauth" if (r[2] or "") in OAUTH_LABELS else "key"})
     return out
+
+
+# An OpenRouter connection made by signing in (web or desktop), rather than a pasted key. One row per account.
+OPENROUTER_LABEL = "OpenRouter"
+OAUTH_LABELS = {"OpenRouter", "OpenRouter · connected on the web", "OpenRouter · Kryex Code"}
 
 
 def save_key(con, user: dict, provider: str, key: str, models, label: str = "") -> dict:
@@ -107,6 +113,28 @@ def update_models(con, uid: str, kid: str, models) -> bool:
     return bool(rows)
 
 
+def change_models(con, uid: str, kid: str, add=None, remove=None) -> list | None:
+    """Add and/or remove models on a saved key without replacing the rest (two devices picking at once never undo
+    each other). At most 50; removing the last model is refused (Disconnect removes the connection). None when the key
+    isn't this person's."""
+    rows = con.run("select models from kryex.user_api_keys where id = cast(:k as uuid) and user_id = cast(:u as uuid) for update",
+                   k=kid, u=uid)
+    if not rows:
+        return None
+    cur = rows[0][0] if isinstance(rows[0][0], list) else json.loads(rows[0][0] or "[]")
+    gone = set(_clean_models(remove or []) if remove else [])
+    out = [m for m in cur if m not in gone]
+    for m in _clean_models(add or []):
+        if m not in out:
+            out.append(m)
+    if len(out) > 50:
+        raise HTTPException(400, "A key can hold at most 50 models.")
+    if not out and cur:
+        raise HTTPException(400, "Keep at least one model, or disconnect to remove this key.")
+    con.run("update kryex.user_api_keys set models = cast(:m as jsonb) where id = cast(:k as uuid)", m=json.dumps(out), k=kid)
+    return out
+
+
 def delete_key(con, uid: str, kid: str) -> bool:
     rows = con.run("delete from kryex.user_api_keys where id = cast(:k as uuid) and user_id = cast(:u as uuid) "
                    "returning id", k=kid, u=uid)
@@ -135,10 +163,26 @@ def own_models(con, user: dict) -> list:
     out = []
     for k in list_keys(con, user["sub"]):
         for m in k["models"]:
-            out.append({"id": f"own:{k['id']}:{m}", "name": m, "provider": k["provider"],
-                        "provider_name": k["provider_name"], "own_key": True, "saved": True, "key_hint": k["hint"],
-                        "prompt_caching": caching(k["provider"], m)})
+            e = {"id": f"own:{k['id']}:{m}", "name": m, "label": m, "provider": k["provider"],
+                 "provider_name": k["provider_name"], "own_key": True, "saved": True, "key_hint": k["hint"],
+                 "prompt_caching": caching(k["provider"], m), "key_id": k["id"], "account_key_id": k["id"],
+                 "account_model": True, "source": "account"}
+            cw = _context_window(k["provider"], m)
+            if cw:
+                e["context_window"] = cw
+            out.append(e)
     return out
+
+
+def _context_window(provider: str, model: str):
+    if provider != "openrouter":
+        return None
+    try:
+        from .. import gateway as _gw
+        v = ((_gw._openrouter_catalogue() or {}).get(model) or {}).get("context_length")
+        return int(v) if v else None
+    except Exception:
+        return None
 
 
 # ── prompt caching with the person's own key ────────────────────────────────────────────────────────────────────────
@@ -331,18 +375,114 @@ def openrouter_exchange(code: str, verifier: str) -> str:
 
 
 def connect_openrouter(con, user: dict, code: str, verifier: str) -> dict:
-    """Exchange the code, save the key to the account with the starter models, and drop any earlier key connected
-    this way (connecting again replaces it). Returns the saved key's listing (never the key)."""
+    """Exchange the code and keep the key on the account: ONE OpenRouter row per account. An existing one (connected
+    on the web or the desktop, or a pasted OpenRouter key) gets the new key and keeps its models; otherwise a new row
+    starts with no models -- the person picks them in the app's model picker (nothing is picked for them). Returns
+    the row's listing (never the key)."""
+    from .. import crypto_vault as _vault
     _refuse_if_off(user)
     code, verifier = str(code or "").strip(), str(verifier or "").strip()
     if not _PKCE_RE.match(code) or not _PKCE_RE.match(verifier):
         raise HTTPException(400, detail={"code": "openrouter_code_invalid",
                                          "message": "That OpenRouter sign-in didn't come back complete. Connect again."})
     key = openrouter_exchange(code, verifier)
-    saved = save_key(con, user, "openrouter", key, openrouter_default_models(), CONNECT_LABEL)
-    con.run("delete from kryex.user_api_keys where user_id = cast(:u as uuid) and provider = 'openrouter' "
-            "and label = :l and id <> cast(:k as uuid)", u=user["sub"], l=CONNECT_LABEL, k=saved["id"])
-    return saved
+    if len(key) < 8 or len(key) > 400 or any(c.isspace() for c in key):
+        raise HTTPException(502, detail={"code": "openrouter_failed", "message": "OpenRouter sent back a key Kryex can't use."})
+    blob, _ = _vault.encrypt_user_secret(con, user["sub"], {"key": key})
+    rows = con.run("select id from kryex.user_api_keys where user_id = cast(:u as uuid) and provider = 'openrouter' "
+                   "order by (label = :l) desc, created_at", u=user["sub"], l=OPENROUTER_LABEL)
+    if rows:
+        kid = str(rows[0][0])
+        con.run("update kryex.user_api_keys set sealed = :s, hint = :h, label = :l where id = cast(:k as uuid)",
+                s=blob, h=key[-4:], l=OPENROUTER_LABEL, k=kid)
+        if len(rows) > 1:          # older duplicates (a web and a desktop connection): their models move to this row
+            for (other,) in rows[1:]:
+                o = con.run("select models from kryex.user_api_keys where id = cast(:k as uuid)", k=str(other))
+                more = (o[0][0] if isinstance(o[0][0], list) else json.loads(o[0][0] or "[]")) if o else []
+                change_models(con, user["sub"], kid, add=more)
+                con.run("delete from kryex.user_api_keys where id = cast(:k as uuid)", k=str(other))
+    else:
+        r = con.run("insert into kryex.user_api_keys (user_id, provider, label, sealed, hint, models) values "
+                    "(cast(:u as uuid), 'openrouter', :l, :s, :h, '[]'::jsonb) returning id",
+                    u=user["sub"], l=OPENROUTER_LABEL, s=blob, h=key[-4:])
+        kid = str(r[0][0])
+    return next(k for k in list_keys(con, user["sub"]) if k["id"] == kid)
+
+
+def openrouter_catalogue_entries() -> list:
+    """OpenRouter's public model list as the app's model picker shows it (the desktop's /models/discover entries):
+    {id, label, context_window, free, vision, extra: "in $x/tok · out $y/tok"}. No key: the list is public."""
+    from .. import gateway as _gw
+    cat = _gw._openrouter_catalogue() or {}
+    if not cat:
+        try:
+            _gw._refresh_openrouter()
+        except Exception:
+            pass
+        cat = _gw._OPENROUTER.get("data") or {}
+    out = []
+    for mid, m in cat.items():
+        if not isinstance(m, dict):
+            continue
+        pricing = m.get("pricing") or {}
+        extra = []
+        try:
+            free = float(pricing.get("prompt", 1) or 0) == 0 and float(pricing.get("completion", 1) or 0) == 0
+        except (TypeError, ValueError):
+            free = None
+        if pricing.get("prompt") is not None:
+            extra.append(f"in ${pricing.get('prompt')}/tok")
+        if pricing.get("completion") is not None:
+            extra.append(f"out ${pricing.get('completion')}/tok")
+        tp = m.get("top_provider") if isinstance(m.get("top_provider"), dict) else {}
+        arch = m.get("architecture") or {}
+        mods = arch.get("input_modalities")
+        vision = (any("image" in str(x).lower() for x in mods) if isinstance(mods, list)
+                  else (("image" in arch["modality"].lower()) if isinstance(arch.get("modality"), str) else None))
+        out.append({"id": m.get("id") or mid, "label": m.get("name") or mid,
+                    "context_window": m.get("context_length") or tp.get("context_length"),
+                    "free": free, "vision": vision, "extra": " · ".join(extra)})
+    out.sort(key=lambda e: str(e["label"]).lower())
+    return out
+
+
+# What OpenRouter says about a saved key (GET /api/v1/key) and the account's credit (/api/v1/credits: documented as
+# management-key only; tried once per key and not again after a refusal, like the desktop).
+_CREDITS_REFUSED: set = set()
+
+
+def openrouter_account(con, user: dict, kid: str) -> dict:
+    """The desktop's /models/openrouter-account shape for a key kept on the account (it never leaves the cloud)."""
+    provider, key = _open_saved(con, user, kid)
+    if provider != "openrouter":
+        return {"ok": False, "error": "That key isn't an OpenRouter key."}
+    hdr = {"Authorization": f"Bearer {key}"}
+    try:
+        r = requests.get("https://openrouter.ai/api/v1/key", headers=hdr, timeout=12)
+    except requests.RequestException:
+        return {"ok": False, "error": "OpenRouter didn't answer. Try again in a moment."}
+    if r.status_code != 200:
+        return {"ok": False, "error": "OpenRouter didn't accept this key (revoked, or the account is closed). Connect again."}
+    d = (r.json() or {}).get("data") or {}
+    keep = ("label", "usage", "usage_daily", "usage_weekly", "usage_monthly", "limit", "limit_remaining", "limit_reset",
+            "is_free_tier")
+    info = {k: d.get(k) for k in keep}
+    rl = d.get("rate_limit") if isinstance(d.get("rate_limit"), dict) else None
+    fm = d.get("free_model_daily_requests") if isinstance(d.get("free_model_daily_requests"), dict) else None
+    info["free_model_daily_requests"] = fm
+    credits = None
+    fp = key[-12:]
+    if fp not in _CREDITS_REFUSED:
+        try:
+            c = requests.get("https://openrouter.ai/api/v1/credits", headers=hdr, timeout=12)
+            if c.status_code == 200:
+                cd = (c.json() or {}).get("data") or {}
+                credits = {"total_credits": cd.get("total_credits"), "total_usage": cd.get("total_usage")}
+            elif c.status_code in (401, 403):
+                _CREDITS_REFUSED.add(fp)
+        except requests.RequestException:
+            pass
+    return {"ok": True, "key": info, "credits": credits, "checked_at": int(time.time()), "account_saved": True}
 
 
 # ── a model step with the person's own key ──────────────────────────────────────────────────────────────────────────
