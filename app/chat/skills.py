@@ -129,7 +129,7 @@ BUILTIN = [
 
 def builtin_records() -> list:
     return [{"id": f"kryex:{b['name']}", "name": b["name"], "trigger": b["trigger"], "content": b["content"],
-             "scope": "kryex", "enabled": True, "readonly": True} for b in BUILTIN]
+             "scope": "kryex", "enabled": True, "read_only": True} for b in BUILTIN]
 
 
 # ── the person's organization's ─────────────────────────────────────────────────────────────────────────────────────
@@ -142,7 +142,7 @@ def org_records(con, uid: str) -> list:
         from .. import org_agent as _oa
         ctx = _oa.org_agent_context(con, oid, uid)
         return [{"id": s["id"], "name": s["name"], "trigger": s.get("description") or "", "content": s.get("content") or "",
-                 "scope": "org", "enabled": True, "readonly": True, "version": s.get("version"),
+                 "scope": "org", "enabled": True, "read_only": True, "version": s.get("version"),
                  "updated_at": s.get("updated_at")} for s in ctx.get("org_skills") or []]
     except Exception as e:
         log.warning("chat skills: organization skills unavailable (%s)", type(e).__name__)
