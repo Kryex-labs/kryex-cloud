@@ -505,9 +505,9 @@ def memory_state(user, p):
     uid, cid = user["sub"], _cid(p)
     if not cid:
         return _err(400, "conv_id is required")
-    if not _row_or_none(uid, cid):
-        return _err(404, f"No conversation '{cid}'")
-    conv = _store.load_conv(uid, cid)
+    # A chat the page opened but nothing was sent in yet (a new session) has no row: its meter is simply empty -- not a
+    # 404 on every page load.
+    conv = _store.load_conv(uid, cid) if _row_or_none(uid, cid) else {}
     msgs = [m for m in conv.get("messages") or [] if not m.get("_display_only")]
     pins = set(conv.get("pinned_ids") or [])
     pinned_texts = [_engine._text_of(m.get("content")) for m in msgs if m.get("_id") in pins]

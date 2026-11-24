@@ -226,10 +226,19 @@ def bootstrap(user: dict = Depends(chat_user)):
         models.append(e)
     default_id = default_id or (models[0]["id"] if models else None)
     tier = str(user.get("tier") or "free")
+    # The person's name and photo (Settings > Account), as the desktop's /account/state carries them: the sidebar chip
+    # and the home greeting use them ("Geetha", not the email's "ecode950").
+    try:
+        from . import account_rpc as _account_rpc
+        prof = _account_rpc._local(user)
+    except Exception:
+        prof = {}
     day = int(time.time()) + 86400
     return {
         "/account/state": {"ok": True, "signed_in": True, "cloud_url": "", "web": True,
                            "account": {"email": user.get("email") or "", "tier": tier, "license_exp": day,
+                                       "name": prof.get("name") or "", "full_name": prof.get("full_name") or "",
+                                       "display_name": prof.get("display_name") or "", "avatar": prof.get("avatar") or "",
                                        "license_hours_left": 24, "suspended": False,
                                        "gateway_models": [x["label"] for x in models if x.get("kryex_managed")]},
                            "signin_progress": {}, "session": {"license_seconds_left": 86400, "offline_grace": False,
