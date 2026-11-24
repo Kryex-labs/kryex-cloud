@@ -526,13 +526,14 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
         try:      # what Kryex remembers about the person across chats (app/chat/memory.py), read once for this turn
             mem_state = await run_in_threadpool(_with_db, lambda con: _memory.state(con, uid))
         except Exception:
-            mem_state = {"active": False}
+            mem_state = {}
         about = (about or "") + _memory.prompt_section(mem_state)
         try:      # the person's connectors, read once for this turn (Gmail, Drive ... and MCP servers they added)
             conns = await run_in_threadpool(_connect.connections, user)
         except Exception:
             conns = {"granted": [], "no_access": []}
-        turn_tools = _tools.TOOL_DEFS + ([_memory.TOOL] if mem_state.get("active") else []) + _connect.tool_defs(conns)
+        turn_tools = (_tools.TOOL_DEFS + ([_memory.MEMORY_TOOL] if mem_state.get("generate") else [])
+                      + ([_memory.SEARCH_TOOL] if mem_state.get("search_chats") else []) + _connect.tool_defs(conns))
         turn_names = {t["function"]["name"] for t in turn_tools}
 
         async def ask(tool_id: str, tname: str, targs: dict, reason: str, out: dict):
@@ -827,6 +828,19 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
         await run_in_threadpool(_with_db, lambda con: _index.update(
             con, uid, cid, message_count=n_msgs, model_key=model_key, touch=True,
             **({"title": provisional, "title_source": "provisional"} if provisional else {})))
+        if mem_state.get("search_chats"):
+            # Search and reference chats: this turn's words (theirs, and Kryex's final answer) become findable later.
+            ans_text = _text_of(next((m.get("content") for m in reversed(conv["messages"]) if m.get("_id") == last_answer), []))
+
+            def _index_turn(con):
+                t = ((_index.get(con, uid, cid) or {}).get("title") or provisional or "")
+                _memory.index_message(con, uid, cid, umsg["_id"], "user", _text_of(umsg.get("content")), t)
+                if last_answer and ans_text:
+                    _memory.index_message(con, uid, cid, last_answer, "assistant", ans_text, t)
+            try:
+                await run_in_threadpool(_with_db, _index_turn)
+            except Exception:
+                pass
         yield _ev({"type": "done", "aborted": stopped, "conv_id": cid, "model_id": app_model, "msg_id": last_answer,
                    "output_tokens": out_tokens, "steer_applied": steer_applied, "retries": [],
                    **_cost_fields(money, own_spec)})

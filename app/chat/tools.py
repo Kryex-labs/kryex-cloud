@@ -575,9 +575,9 @@ def run(uid: str, conv: dict, name: str, args: dict, tool_id: str) -> tuple[str,
     desktop's own for the same tool, so the app's tool row reads the same."""
     cid = conv["id"]
     try:
-        if name == "memory":
+        if name in ("memory", "search_chats"):
             from . import memory as _memory
-            out, err = _memory.run_tool(uid, args, asked=_asked_to_remember(conv))
+            out, err = _memory.run_tool(uid, name, args, conv_id=cid, asked=_asked_to_remember(conv))
             return out, err, None
         if name == "web_research":
             out = web_research(uid, args)

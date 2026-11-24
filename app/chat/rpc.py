@@ -113,6 +113,8 @@ def sessions_delete(user, p):
         return _err(409, "This conversation is still running — stop it, then delete it.")
     with _db() as con:
         _index.soft_delete(con, uid, cid)
+        from . import memory as _memory
+        _memory.forget_chat(con, uid, cid)            # its words leave "search and reference chats" with it
     try:
         _store.delete_conv(uid, cid)
     except Exception:
@@ -978,8 +980,45 @@ SYNC = {
 async def account_rating(request, user, p):
     return await run_in_threadpool(account_rating_with, request, user, p)
 
+async def chat_memory_instruct(request, user, p):
+    """Settings > Memory's "Tell Kryex what to change": the person's own model (the one they chat with: p.model_id)
+    rewrites their memory as they say -- one short call, its JSON changes applied (app/chat/memory.py)."""
+    from . import memory as _memory
+    uid, text = user["sub"], str(p.get("text") or "").strip()
+    if not _memory.ENABLED:
+        return {"ok": False, "error": "not available yet"}
+    if not text:
+        return {"ok": False, "error": "Type what to change."}
+    why = _memory.refused(text)
+    if why:
+        return {"ok": False, "error": why}
+    with _db() as con:
+        st = _memory.state(con, uid)
+    if not st.get("allowed"):
+        return {"ok": False, "error": "Your organization has turned memory off."}
+    model = _engine.resolve_model(user, str(p.get("model_id") or ""))
+    if not model:
+        return {"ok": False, "error": "Pick a model first."}
+    own_spec = None
+    if _ownkey.is_own(model):
+        try:
+            with _db() as con:
+                own_spec = _ownkey.resolve(con, user, model, None)
+        except HTTPException:
+            return {"ok": False, "error": "That model's key isn't available: pick another model."}
+    reply, answered = await _engine.side_call_ex(request, user, model, _memory.INSTRUCT_SYSTEM,
+                                                 _memory.instruct_prompt(st, text), 4000, own_spec)
+    if not answered or not str(reply or "").strip():
+        return {"ok": False, "error": "Kryex couldn't make that change right now. Try again."}
+    with _db() as con:
+        out = _memory.apply_instruct(con, uid, reply)
+        if out.get("ok"):
+            out["state"] = _memory.state(con, uid)
+    return out
+
+
 ASYNC = {"code/chat": chat, "code/sessions/autotitle": sessions_autotitle, "code/next_prompt": next_prompt,
-         "account/rating": account_rating}
+         "account/rating": account_rating, "code/chat_memory/instruct": chat_memory_instruct}
 # Settings on the web (Account, My requests / reports, Usage, global instructions, the organization's content): the
 # cloud's own answers in the desktop's shapes, so opening Settings in Chat never starts the person's machine.
 from . import account_rpc as _account_rpc  # noqa: E402

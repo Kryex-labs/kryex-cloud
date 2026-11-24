@@ -360,29 +360,28 @@ def prefs_set(user, p):
     return {"ok": True, "saved": {k: v["t"] for k, v in out.items()}}
 
 
-# ── Settings > Memory > Remember things about you (app/chat/memory.py) ──────────────────────────────────────────────
+# ── Settings > Memory: Kryex's memory of the person (app/chat/memory.py) ────────────────────────────────────────────
 def chat_memory_list(user, p):
     from . import memory as _memory
     if not _memory.ENABLED:
-        return {"ok": False, "error": "not available yet"}          # the Memory page doesn't show the row
+        return {"ok": False, "error": "not available yet"}          # the Memory page doesn't show it
     with _db() as con:
-        st = _memory.state(con, user["sub"])
-    return {"ok": True, **st}
+        return {"ok": True, **_memory.state(con, user["sub"]), "categories": _memory.CAT_NAMES}
 
 
 def chat_memory_save(user, p):
-    """{text, id?}: add one (the person's own words: kept like 'remember this'), or change item id."""
+    """{id?, category, title, summary, details: [..]}: the person's own edit or new entry (details replace the list)."""
     from . import memory as _memory
+    details = p.get("details") if isinstance(p.get("details"), list) else None
     with _db() as con:
-        if p.get("id"):
-            return _memory.update(con, user["sub"], str(p["id"]), p.get("text"), src="edited")
-        return _memory.remember(con, user["sub"], p.get("text"), src="edited")
+        return _memory.save_entry(con, user["sub"], cat=str(p.get("category") or ""), title=str(p.get("title") or ""),
+                                  summary=p.get("summary"), details=details, eid=str(p.get("id") or ""), src="edited")
 
 
 def chat_memory_delete(user, p):
     from . import memory as _memory
     with _db() as con:
-        return _memory.forget(con, user["sub"], str(p.get("id") or ""))
+        return _memory.delete_entry(con, user["sub"], str(p.get("id") or ""))
 
 
 def chat_memory_clear(user, p):
@@ -391,10 +390,12 @@ def chat_memory_clear(user, p):
         return _memory.clear(con, user["sub"])
 
 
-def chat_memory_toggle(user, p):
+def chat_memory_switches(user, p):
     from . import memory as _memory
     with _db() as con:
-        return _memory.set_on(con, user["sub"], bool(p.get("on")))
+        return _memory.set_switches(con, user["sub"],
+                                    generate=p.get("generate") if isinstance(p.get("generate"), bool) else None,
+                                    search_chats=p.get("search_chats") if isinstance(p.get("search_chats"), bool) else None)
 
 
 def org_content(user, p):
@@ -612,7 +613,7 @@ HANDLERS = {
     "account/prefs": prefs_get, "account/prefs-set": prefs_set,
     "code/chat_memory/list": chat_memory_list, "code/chat_memory/save": chat_memory_save,
     "code/chat_memory/delete": chat_memory_delete, "code/chat_memory/clear": chat_memory_clear,
-    "code/chat_memory/toggle": chat_memory_toggle,
+    "code/chat_memory/switches": chat_memory_switches,
     "connectors/list": connectors_list, "connectors/version": connectors_version, "connectors/connect": connectors_connect,
     "connectors/install": connectors_install, "connectors/status": connectors_status,
     "connectors/disconnect": connectors_disconnect, "personal-mcp/list": personal_mcp_list,
