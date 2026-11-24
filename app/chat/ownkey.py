@@ -14,6 +14,7 @@ any address (and a model on their own computer isn't reachable from the cloud an
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -549,6 +550,20 @@ def _has_marks(messages) -> bool:
     return False
 
 
+def _conversation_id(messages) -> str:
+    """A Code call that brought no kryex_session (a web machine's backend sends none): the conversation's own stable
+    prefix -- the system message and the first turn, exactly as the client sent them (before the rules or any cache
+    breakpoint are added), hashed whole like the desktop's _openrouter_session_id. Same on every step of a
+    conversation, different across conversations, so OpenRouter keeps it on the host that holds its cache. "" on
+    anything odd (then no session id, as before)."""
+    try:
+        if not isinstance(messages, list) or not messages:
+            return ""
+        return hashlib.sha256(json.dumps(messages[:2], sort_keys=True, default=str).encode("utf-8")).hexdigest()[:32]
+    except Exception:
+        return ""
+
+
 def complete(request, body: dict, user: dict, spec: dict, client: str = "chat", surface=None, code: bool = False):
     """Like gateway._chat_completions, for the person's own key: the organization's rules apply (brain prepare / gate),
     nothing is charged to Kryex limits (model key "own:...", skipped by gateway._record).
@@ -562,6 +577,8 @@ def complete(request, body: dict, user: dict, spec: dict, client: str = "chat", 
     from ..main import db
     brain_ctx = None
     session = str(body.get("kryex_session") or "")[:256]      # read before _strip_effort drops every kryex_* field
+    if code and not session:
+        session = _conversation_id(body.get("messages"))
     call_kind = str(body.get("kryex_call") or "")
     side = call_kind == "side"
     show_thinking = code and str(body.get("kryex_thinking") or "") == "show"
