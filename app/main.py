@@ -1285,6 +1285,8 @@ app.include_router(_chat_api.router)          # /v1/chat/*: Kryex Chat v2, chats
 from . import careers as _careers  # noqa: E402
 app.include_router(_careers.router)            # /v1/careers/applications: kryexlabs.com/careers stores applications (migration 084)
 app.include_router(_careers.platform_router)   # /platform/careers/*: Kryex Labs staff read them (Kryex Admin > Applicants)
+from . import own_models_report as _own_models_report  # noqa: E402
+app.include_router(_own_models_report.platform_router)  # /platform/own-models: Kryex Admin > Own models (staff)
 
 from . import background as _background  # noqa: E402
 # /internal/tasks/notify + /internal/jobs/<name>: Cloud Tasks / Cloud Scheduler on Cloud Run

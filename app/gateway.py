@@ -1356,6 +1356,14 @@ def _client_usage(u: dict) -> dict:
 def _upstream_failed(user_id, model_key, t0, breakdown, status, text):
     """Book a failed upstream call and let the model-call doctor classify it
     (incidents + staff alerts for Kryex-managed models; app/model_health.py)."""
+    if _is_own_key(model_key):
+        # Why it failed, for Kryex Admin > Own models (migration 095): status, kind and the provider's own words.
+        try:
+            kind = _model_health.classify(status, text or "")
+        except Exception:
+            kind = ""
+        said = " ".join(str(text or "").split())
+        breakdown = {**(breakdown or {}), "error": f"HTTP {status}{(' ' + kind) if kind else ''}: {said}"[:300]}
     _record(user_id, model_key, 0, 0, t0, "upstream_error", bd=breakdown)
     if _is_own_key(model_key):
         # The person's own key: their provider account, nothing Kryex runs -- never a Kryex model incident or a staff

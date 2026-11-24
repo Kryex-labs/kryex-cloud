@@ -43,7 +43,7 @@ MAX_INT = 2_147_483_647            # the columns are int
 FUTURE_SLACK = timedelta(minutes=5)
 MAX_AGE = timedelta(days=400)      # older than any Insights range: refused, not stored
 _STR_LIMITS = {"id": 100, "model": 200, "provider": 64, "cost_source": 64, "calc_source": 32, "conv_id": 100,
-               "turn_id": 100, "kind": 32, "surface": 16}
+               "turn_id": 100, "kind": 32, "surface": 16, "error": 300}
 _UUID = __import__("re").compile(r"^[0-9a-fA-F-]{36}$")
 # Migration 094's columns (calc_cost_usd ... key_id): what each call cost by list price, where it came from.
 DETAIL_COLS = ("calc_cost_usd", "calc_source", "conv_id", "turn_id", "kind", "surface", "key_id")
@@ -131,7 +131,21 @@ def clean_call(c, now: datetime):
             "status": "ok" if str(c.get("status") or "").strip().lower() == "ok" else "error",
             "cost_usd": cost,
             "cost_source": (_str(c.get("cost_source"), _STR_LIMITS["cost_source"]).lower() or None) if cost is not None else None,
+            "error": _error_reason(c, "ok" if str(c.get("status") or "").strip().lower() == "ok" else "error"),
             **_detail(c)}
+
+
+_KEYLIKE = __import__("re").compile(r"(sk-[A-Za-z0-9_-]{6,}|nvapi-[A-Za-z0-9_-]{6,}|AIza[A-Za-z0-9_-]{10,}|"
+                                    r"gsk_[A-Za-z0-9]{6,}|[A-Za-z0-9_-]{32,})")
+
+
+def _error_reason(c: dict, status: str):
+    """Migration 095: a failed call's short reason (the provider's status / kind / message), anything key-like masked;
+    None for a call that worked."""
+    if status == "ok":
+        return None
+    e = _str(c.get("error"), _STR_LIMITS["error"])
+    return _KEYLIKE.sub("[…]", e) or None
 
 
 def _detail(c: dict) -> dict:
@@ -165,10 +179,15 @@ def insert_rows(con, uid: str, org: str, rows: list, client: str) -> int:
     from . import client_filter as _cf
     with_client = _cf.has_column(con, "own_key_usage", "client")
     with_detail = _cf.has_column(con, "own_key_usage", "calc_cost_usd")
+    with_error = _cf.has_column(con, "own_key_usage", "error")
     dcols = ", " + ", ".join(DETAIL_COLS) if with_detail else ""
     dsel = (", r.calc_cost_usd, r.calc_source, r.conv_id, r.turn_id, r.kind, r.surface, r.key_id") if with_detail else ""
     dtypes = (", calc_cost_usd numeric, calc_source text, conv_id text, turn_id text, kind text, surface text, key_id uuid"
               ) if with_detail else ""
+    if with_error:
+        dcols += ", error"
+        dsel += ", r.error"
+        dtypes += ", error text"
     ins = con.run(
         f"""insert into kryex.own_key_usage
                (user_id, org_id, client_call_id, ts, model, provider, tokens_in, tokens_cached,
@@ -213,7 +232,7 @@ def record_server_call(uid: str, model_key: str, tin: int, tout: int, ms: int, s
                 "tokens_out": tout, "duration_ms": ms, "status": "ok" if status == "ok" else "error",
                 "cost_usd": cost, "cost_source": cost_source, "calc_cost_usd": calc, "calc_source": "list_price" if calc is not None else None,
                 "conv_id": bd.get("conv_id"), "turn_id": bd.get("turn_id"), "kind": bd.get("kind") or "reply",
-                "surface": bd.get("surface"), "key_id": bd.get("key_id")}
+                "surface": bd.get("surface"), "key_id": bd.get("key_id"), "error": bd.get("error")}
         row = clean_call(call, datetime.now(timezone.utc))
         if not row:
             return
