@@ -927,8 +927,10 @@ def _hopscotch_call(body: dict, spec: dict, user: dict, t0: float, bd: dict, eff
         low = str(e.detail).lower()
         if (body.get("tools") and _hs.tools_need_no_reasoning(model) and e.status_code in (400, 502)
                 and ("reasoning_effort" in low or "function tools" in low or "gave no reason" in low)):
-            raise HTTPException(400, detail={"code": "own_model_no_tools", "provider": "hopscotch",
-                                             "message": _hs.tools_refused_message(model)})
+            msg = _hs.tools_refused_message(model)
+            ex = HTTPException(400, detail={"code": "own_model_no_tools", "provider": "hopscotch", "message": msg})
+            ex.kryex_status, ex.kryex_said = 400, msg      # what gateway._own_failure_card reads (tools_unsupported)
+            raise ex
         raise
 
 
