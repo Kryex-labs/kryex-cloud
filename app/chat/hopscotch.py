@@ -102,13 +102,33 @@ def _pretty(name: str, model_id: str) -> str:
     return " ".join(words)
 
 
+def _when(v):
+    """A catalogue date (epoch milliseconds or seconds, or an ISO date) as epoch seconds, or None."""
+    if v in (None, "", 0):
+        return None
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        return float(v) / 1000 if v > 1e11 else float(v)
+    try:
+        from datetime import datetime
+        return datetime.fromisoformat(str(v).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
 def _entry(m: dict) -> dict | None:
     """One chat model as Kryex keeps it, or None (not a chat model, deprecated, shut down)."""
     if not isinstance(m, dict) or not m.get("id"):
         return None
     u = m.get("uniblock") if isinstance(m.get("uniblock"), dict) else {}
     fams = u.get("endpoint_families") or []
-    if "chat_completions" not in fams or u.get("deprecated_at") or m.get("shutdown_date") or u.get("shutdown_date"):
+    # A chat model: on the OpenAI-style endpoint, or a Claude Hopscotch serves only on Anthropic's Messages API (Claude
+    # Sonnet 5, Opus 5, Fable 5, the 4.x line) -- Kryex calls those through its own Claude path (uses_messages).
+    native = "messages" in fams and "claude" in str(m["id"]).lower()
+    # deprecated_at / shutdown_date are SCHEDULED dates (milliseconds or seconds): a model is left out only once its
+    # date has passed. Before 2026-11-25 any date at all hid the model -- Claude Sonnet 5 (retiring mid-2027) included.
+    now = time.time()
+    deprecated, shutdown = _when(u.get("deprecated_at")), _when(m.get("shutdown_date") or u.get("shutdown_date"))
+    if ("chat_completions" not in fams and not native) or (deprecated and deprecated <= now) or (shutdown and shutdown <= now):
         return None
     caps = u.get("capabilities") if isinstance(u.get("capabilities"), dict) else {}
     tools = caps.get("tools")
@@ -124,6 +144,8 @@ def _entry(m: dict) -> dict | None:
             "in": _rate(u, "input_rate_thousandths"), "out": _rate(u, "output_rate_thousandths"),
             "cache_read": _rate(u, "cache_read_rate_thousandths"), "cache_write": _rate(u, "cache_write_rate_thousandths"),
             "tools": True if tools in (True, "yes") else (False if tools in (False, "no") else None),
+            "messages": "messages" in fams, "chat": "chat_completions" in fams,
+            "retires": min([t for t in (deprecated, shutdown) if t] or [0]) or None,
             "vision": vision,
             "first_token_ms": speed[0] if speed else None, "tokens_per_s": speed[1] if speed else None}
 
@@ -157,6 +179,45 @@ def catalogue(key: str = "") -> dict:
 
 def model(model_id: str, key: str = "") -> dict | None:
     return catalogue(key).get(str(model_id or ""))
+
+
+# ── Claude on Anthropic's own Messages API ────────────────────────────────────────────────────────────────────────────
+# On the OpenAI-style endpoint Hopscotch drops Claude's thinking text whatever is asked (measured 2026-11-25: empty
+# deltas, with every reasoning / thinking switch). For the Claude models it also serves on /v1/messages (Claude Sonnet
+# 5, Opus 5, Fable 5, the 4.x line -- not the 5.5 family, which it lists for chat_completions only) the Messages API
+# streams the summarized thinking, caches with cache_control (8,336 written, then read), and takes tools: Kryex sends
+# those through its own Claude path (readable thinking under "Show thinking", Anthropic's cache breakpoints, thinking
+# kept across tool calls).
+def uses_messages(model_id: str, key: str = "") -> bool:
+    m = str(model_id or "")
+    if "claude" not in m.lower():
+        return False
+    e = model(m, key)
+    return bool(e and e.get("messages"))
+
+
+def thinking_visible(model_id: str, key: str = "") -> bool | None:
+    """Does this model's thinking text reach Kryex through Hopscotch? True: Claude on the Messages API, and the
+    families that stream reasoning_content (DeepSeek, Qwen, GLM, Kimi, Grok, MiniMax -- measured); False: other Claude
+    (5.5), GPT, Gemini (they think, Hopscotch passes no text); None: not known."""
+    m = str(model_id or "").lower()
+    if "claude" in m:
+        return uses_messages(model_id, key)
+    if re.search(r"deepseek|qwen|glm|kimi|grok|minimax", m):
+        return True
+    if re.search(r"(^|/)(gpt-|o[1-9])|gemini", m):
+        return False
+    return None
+
+
+def price_native(model_id: str, usage: dict, key: str = "") -> float | None:
+    """Exact cost of a call made through Kryex's Claude path, from its usage: input_tokens = the whole prompt,
+    cache_read_tokens / cache_write_tokens, output_tokens."""
+    if not isinstance(usage, dict):
+        return None
+    return cost(model_id, {"prompt_tokens": _int(usage.get("input_tokens")), "completion_tokens": _int(usage.get("output_tokens")),
+                           "prompt_tokens_details": {"cached_tokens": _int(usage.get("cache_read_tokens")),
+                                                     "cache_write_tokens": _int(usage.get("cache_write_tokens"))}}, key)
 
 
 # ── prompt caching ────────────────────────────────────────────────────────────────────────────────────────────────
@@ -532,6 +593,8 @@ def picker_entries(key: str = "") -> list:
         cache = caching_label(e["id"])
         if cache == "unknown" and e["id"].lower().startswith(NO_CACHE):
             extra.append("no prompt caching")
+        if e.get("retires"):
+            extra.append("retires " + time.strftime("%b %Y", time.gmtime(e["retires"])))
         tools = tools_ok(e)
         if tools is False:
             extra.append("no tools on Hopscotch" if tools_refused(e["id"]) else "no tools")

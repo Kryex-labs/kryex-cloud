@@ -918,14 +918,22 @@ def _conversation_id(messages) -> str:
         return ""
 
 
-def _hopscotch_call(body: dict, spec: dict, user: dict, t0: float, bd: dict, effort, session: str, side: bool):
+def _hopscotch_call(body: dict, spec: dict, user: dict, t0: float, bd: dict, effort, session: str, side: bool,
+                    show_thinking: bool = False, call_kind: str = ""):
     """One model step on Hopscotch with the caching engine (app/chat/hopscotch.py, measured in agent tool loops):
     Claude / atlas Qwen get the breakpoints (unless the caller placed its own), GPT / Grok / Gemini a prompt_cache_key
     for the conversation, everything else plain content; a GPT-5.5+/6 call with tools goes with reasoning off. Refused
-    breakpoints -> the same call without them; a model that can't take tools there -> a plain reason, not a bare 400."""
+    breakpoints -> the same call without them; a model that can't take tools there -> a plain reason, not a bare 400.
+    A Claude Hopscotch also serves on Anthropic's Messages API goes through Kryex's Claude proxy instead (readable
+    thinking when the app shows it, Anthropic's cache breakpoints -- never a one-hour one there, prefix_ttl is for
+    anthropic.com only)."""
     from .. import gateway as _gw
     from . import hopscotch as _hs
     model = spec["model"]
+    if _hs.uses_messages(model, spec["key"]):
+        return _gw._proxy_anthropic(body, f"{_hs.BASE}/messages", model, spec["key"], "", user["sub"], spec["model_key"],
+                                    t0, {}, extra_headers={"User-Agent": "Kryex-Cloud"}, breakdown=bd, effort=effort,
+                                    show_thinking=show_thinking, call_kind=call_kind)
     conv = session or _conversation_id(body.get("messages"))
 
     def send(b):
@@ -1107,7 +1115,8 @@ def _send(body: dict, user: dict, spec: dict, effort, ctx: dict):
                                          spec["model_key"], t0, {}, extra_headers={}, azure=False, api_version="",
                                          breakdown=bd, effort=effort, kryex_paid=False)
     if spec["provider"] == "hopscotch" and isinstance(body.get("messages"), list):
-        return _hopscotch_call(body, spec, user, t0, bd, effort, session, side)
+        return _hopscotch_call(body, spec, user, t0, bd, effort, session, side, show_thinking=ctx["show_thinking"],
+                               call_kind=call_kind if code else ("side" if side else ""))
     if spec["kind"] == "anthropic":
         return _gw._proxy_anthropic(body, spec["base_url"], spec["model"], spec["key"], ANTHROPIC_VERSION,
                                     user["sub"], spec["model_key"], t0, {}, extra_headers={}, breakdown=bd,
