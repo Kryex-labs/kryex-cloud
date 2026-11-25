@@ -418,6 +418,9 @@ def usage_limits(user: dict = Depends(license_user)):
         credit = None
         try:
             credit = _free_credit.snapshot(con, user["sub"]) if snap is not None else None
+            # Only for someone who can use a model in it (an organization's people on their own models never see it).
+            if credit and not any(m["key"] in credit["models"] for m in snap["models"]):
+                credit = None
         except Exception as e:
             log.info("free credit snapshot skipped: %s", e)
         # Kryex's free plan only (app/free_access.py, app/free_guard.py): why the free models are off, and which are
