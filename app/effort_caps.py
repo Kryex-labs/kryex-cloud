@@ -235,6 +235,25 @@ def deepseek_spec(model_id: str) -> dict | None:
     return {"style": "deepseek", "levels": ["off", "low", "high", "max"], "default": "high", "max_out": 32000}
 
 
+def hopscotch_spec(model_id: str) -> dict | None:
+    """Hopscotch (api.hopscotchlabs.ai, "<host>/<model>" ids), measured 2026-11-25 with tools in the request (Chat and
+    Code always send them):
+      * GPT-5.4+ / GPT-6: tools only at reasoning 'none' (anything else, even leaving it out, is refused) -- no control;
+        app/chat/hopscotch.prepare_body sends 'none'.
+      * DeepSeek V4.x, NVIDIA Nemotron 3.5: only 'none' does the same thing every time (no thinking). low / medium /
+        high changed nothing reliably (a DeepSeek 'low' thought 1,894 tokens and a 'high' 100; a Nemotron 'low' once ran
+        to the token cap with no answer) -- so thinking on (the model's own default) / off, nothing pretending to be more.
+      * GLM 5.3 Flash: no switch changed its short thinking -- no control.
+      * gpt-oss: reasoning_effort as on every host. Anything else: no control until measured."""
+    m = str(model_id or "").strip().lower()
+    name = m.split("/", 1)[-1]
+    if re.match(r"^(gpt-5[.-]([4-9]|\d\d)|gpt-([6-9]|\d\d))", name):
+        return None
+    if re.search(r"deepseek-v4|nemotron-3\.5", name):
+        return {"style": "omit_toggle", "levels": list(TOGGLE), "default": "on", "toggle": True, "max_out": 32000}
+    return gpt_oss_spec(name)
+
+
 def wire_openai_body(spec: dict, level: str) -> dict:
     """Fields to merge into a Chat Completions body for styles that ride that wire."""
     if not spec or not level:
@@ -245,6 +264,8 @@ def wire_openai_body(spec: dict, level: str) -> dict:
         if level == "on":
             v = "high"
         return {"reasoning_effort": v}
+    if style == "omit_toggle":                     # Hopscotch DeepSeek V4 / Nemotron: off = none, on = the model's default
+        return {} if level == "on" else {"reasoning_effort": "none"}
     if style == "toggle_effort":                   # e.g. Cohere compat: none | high
         return {"reasoning_effort": "high" if level == "on" else "none"}
     if style == "openrouter":
@@ -315,6 +336,8 @@ def spec_for(provider: str, model_id: str, openrouter_meta: dict | None = None) 
         return openai_spec(model_id)
     if p == "openrouter":
         return openrouter_spec(openrouter_meta)
+    if p == "hopscotch":
+        return hopscotch_spec(model_id)
     if p == "deepseek":
         return deepseek_spec(model_id)
     if p == "xai":
@@ -342,6 +365,8 @@ def spec_for_gateway(kind: str, provider: str, base_url: str, upstream_model: st
         return openai_spec(upstream_model)
     if "openrouter.ai" in host or provider == "openrouter":
         return openrouter_spec(openrouter_meta)
+    if "hopscotchlabs.ai" in host or provider == "hopscotch":
+        return hopscotch_spec(upstream_model)
     if "generativelanguage.googleapis.com" in host:
         s = gemini_spec(upstream_model)
         if s and s["style"] == "gemini_level":
@@ -522,6 +547,17 @@ def shows_thinking(route: str, model_id: str, openrouter_meta: dict | None = Non
         return False
     if r == "deepseek" or "api.deepseek.com" in host:
         return True
+    if r == "hopscotch" or "hopscotchlabs.ai" in host:
+        # measured per family (app/chat/hopscotch.thinking_visible); a family not measured yet: by its name
+        try:
+            try:
+                from .chat import hopscotch as _hs           # Kryex Cloud
+            except ImportError:
+                import hopscotch as _hs                      # the desktop app (same file, its own copy)
+            v = _hs.thinking_visible(model_id)
+        except Exception:
+            v = None
+        return bool(v) if v is not None else _thinks_by_name(str(model_id or "").lower().split("/", 1)[-1])
     return _thinks_by_name(m)
 
 

@@ -205,7 +205,7 @@ def thinking_visible(model_id: str, key: str = "") -> bool | None:
     m = str(model_id or "").lower()
     if "claude" in m:
         return uses_messages(model_id, key)
-    if re.search(r"deepseek|qwen|glm|kimi|grok|minimax", m):
+    if re.search(r"deepseek|qwen|glm|kimi|grok|minimax|nemotron", m):     # Nemotron as `reasoning` (read the same)
         return True
     if re.search(r"(^|/)(gpt-|o[1-9])|gemini", m):
         return False
