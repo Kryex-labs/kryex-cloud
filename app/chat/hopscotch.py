@@ -417,7 +417,11 @@ def _per_m(v) -> str:
     if x >= 0.01:
         s = f"{x:.2f}"
         return "$" + (s[:-3] if s.endswith(".00") else s)
-    return "$" + (f"{x:.4f}".rstrip("0").rstrip(".") or "0")
+    if x == 0:
+        return "$0"
+    import math
+    places = max(4, -int(math.floor(math.log10(x))) + 1)       # two significant digits: $0.006, $0.00004
+    return "$" + (f"{x:.{places}f}".rstrip("0").rstrip(".") or "0")
 
 
 # Every model id names the HOST serving it. The same model is often offered by its maker's own servers AND by other
@@ -429,13 +433,17 @@ _HOST_NAMES = {"openai-main": "OpenAI", "anthropic": "Anthropic", "google": "Goo
                "novita": "Novita", "arcee": "Arcee", "fireworks-ai": "Fireworks", "together": "Together AI",
                "groq": "Groq", "deepseek": "DeepSeek", "mistral": "Mistral", "xai": "xAI", "moonshot": "Moonshot",
                "cerebras": "Cerebras", "novita-ai": "Novita AI", "byteplus": "BytePlus", "wandb": "W&B",
-               "relace": "Relace", "wafer": "Wafer"}
+               "relace": "Relace", "wafer": "Wafer", "z-ai": "Z.ai", "moonshot-kimi": "Moonshot",
+               "google-aistudio": "Google AI Studio", "vertex-ai": "Google Vertex AI", "cohere": "Cohere",
+               "morph": "Morph", "makora": "Makora", "akash": "Akash", "darkbloom": "Darkbloom"}
 # A host that IS the model's maker, and the maker's model names.
 _MAKER_HOSTS = {"openai-main": re.compile(r"^(gpt-|o[1-9]|chatgpt)", re.I), "anthropic": re.compile(r"claude", re.I),
                 "google": re.compile(r"gemini|gemma", re.I), "google-ai-studio": re.compile(r"gemini|gemma", re.I),
                 "deepseek": re.compile(r"deepseek", re.I), "xai": re.compile(r"grok", re.I),
                 "mistral": re.compile(r"mistral|codestral|devstral|magistral|ministral|pixtral", re.I),
-                "moonshot": re.compile(r"kimi", re.I)}
+                "moonshot": re.compile(r"kimi", re.I), "moonshot-kimi": re.compile(r"kimi", re.I),
+                "z-ai": re.compile(r"glm", re.I), "google-aistudio": re.compile(r"gemini|gemma", re.I),
+                "vertex-ai": re.compile(r"gemini|gemma", re.I), "cohere": re.compile(r"command|aya|c4ai", re.I)}
 
 
 def host_name(host: str) -> str:
@@ -461,6 +469,53 @@ def tools_ok(e: dict):
     return e.get("tools")
 
 
+# What one agent step costs, per token of its prompt: in a tool loop ~90% of the prompt is read from the cache and the
+# reply is short (~5% of the prompt) -- so a host without a cache discount costs several times more in real use even
+# at the same list price. Used only to rank hosts of the same model and say how they compare.
+AGENT_CACHED, AGENT_OUT = 0.9, 0.05
+
+
+def agent_cost(e: dict):
+    """Dollars per prompt token of a typical agent step on this host, or None without prices. A host that doesn't
+    cache (or prices no cache read) pays the full input rate for the cached part."""
+    if e.get("in") is None or e.get("out") is None:
+        return None
+    no_cache = str(e.get("id") or "").lower().startswith(NO_CACHE) or caching_label(e.get("id") or "") == "unknown"
+    cr = e["in"] if (no_cache or e.get("cache_read") is None) else e["cache_read"]
+    return (1 - AGENT_CACHED) * e["in"] + AGENT_CACHED * cr + AGENT_OUT * e["out"]
+
+
+def _recommend(rows: list) -> None:
+    """Among the hosts of the same model, the one to recommend: the lowest cost of a real agent step (agent_cost --
+    prompt caching counted), and within 5% of that the maker's own servers (same price as the maker's list, 21 of 21
+    checked against OpenRouter on 2026-11-25, and the most reliable in the tests), then the fastest to its first word.
+    Its note starts "Recommended"; every other host says how its cost compares ("costs 33% more", "about 4x the cost",
+    "40% cheaper"), so nothing cheaper is ever hidden."""
+    groups: dict = {}
+    for r in rows:
+        groups.setdefault(r["_name"], []).append(r)
+    for g in groups.values():
+        if len(g) < 2:
+            continue
+        priced = [r for r in g if r["_eff"] is not None]
+        if not priced:
+            continue
+        low = min(r["_eff"] for r in priced)
+        near = [r for r in priced if r["_eff"] <= low * 1.05]
+        best = min(near, key=lambda r: (0 if r["official"] else 1, r["_first"] or 1e9, r["_eff"]))
+        best["recommended"] = True
+        for r in g:
+            if r is best:
+                head = "Recommended"
+            elif r["_eff"] is not None and best["_eff"]:
+                d = r["_eff"] / best["_eff"] - 1
+                head = (f"about {d + 1:.0f}x the cost" if d >= 0.95 else f"costs {d * 100:.0f}% more" if d >= 0.01
+                        else f"{-d * 100:.0f}% cheaper" if d <= -0.01 else "same cost")
+            else:
+                head = ""
+            r["note"] = " · ".join(x for x in (head, r["note"]) if x)
+
+
 def picker_entries(key: str = "") -> list:
     """Chat models for the app's model picker (the desktop's /models/discover shape): {id, label, context_window,
     max_output_tokens, free, vision, tools, caching, extra: "in $2/M · out $10/M · cached $0.10/M"}, the model's own
@@ -472,7 +527,7 @@ def picker_entries(key: str = "") -> list:
             extra.append(f"in {_per_m(e['in'])}/M")
         if e.get("out") is not None:
             extra.append(f"out {_per_m(e['out'])}/M")
-        if e.get("cache_read") is not None:
+        if e.get("cache_read") is not None and not e["id"].lower().startswith(NO_CACHE):   # measured never caching
             extra.append(f"cached {_per_m(e['cache_read'])}/M")
         cache = caching_label(e["id"])
         if cache == "unknown" and e["id"].lower().startswith(NO_CACHE):
@@ -495,12 +550,16 @@ def picker_entries(key: str = "") -> list:
                     # the line under the name: Hopscotch's measured speed for this host (the name already says
                     # "by <maker>" for the maker's own servers or "via <host>" for a reseller); prices on the right
                     "note": " · ".join(speed), "extra": " · ".join(extra),
+                    "_name": str(e["name"]).lower(), "_first": first if isinstance(first, (int, float)) else None,
+                    "_eff": agent_cost(e),
                     "_sort": (str(e["name"]).lower(), 0 if mine else 1, 0 if cache != "unknown" else 1,
                               first if isinstance(first, (int, float)) and first > 0 else 1e9,
                               e.get("in") if e.get("in") is not None else 1e9)})
-    out.sort(key=lambda x: x["_sort"])
+    _recommend(out)
+    out.sort(key=lambda x: (x["_sort"][0], 0 if x.get("recommended") else 1) + x["_sort"][1:])
     for x in out:
-        x.pop("_sort", None)
+        for k in ("_sort", "_name", "_first", "_eff"):
+            x.pop(k, None)
     return out
 
 

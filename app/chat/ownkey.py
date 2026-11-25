@@ -750,6 +750,25 @@ def openrouter_dismiss(con, user: dict) -> dict:
     return {"ok": True}
 
 
+def per_million(per_token) -> str:
+    """A price OpenRouter lists per token ("0.0000005") as dollars per million tokens ("$0.50/M"), the unit the model
+    pickers say they use (and Hopscotch's rows use). "" when it isn't a price."""
+    try:
+        x = float(per_token) * 1e6
+    except (TypeError, ValueError):
+        return ""
+    if x < 0:
+        return ""
+    if x >= 0.01:
+        s = f"{x:.2f}"
+        return "$" + (s[:-3] if s.endswith(".00") else s) + "/M"
+    if x == 0:
+        return "$0" + "/M"
+    import math
+    places = max(4, -int(math.floor(math.log10(x))) + 1)       # two significant digits: $0.006, $0.00004
+    return "$" + (f"{x:.{places}f}".rstrip("0").rstrip(".") or "0") + "/M"
+
+
 def openrouter_catalogue_entries() -> list:
     """OpenRouter's public model list as the app's model picker shows it (the desktop's /models/discover entries):
     {id, label, context_window, free, vision, extra: "in $x/tok · out $y/tok"}. No key: the list is public."""
@@ -771,10 +790,10 @@ def openrouter_catalogue_entries() -> list:
             free = float(pricing.get("prompt", 1) or 0) == 0 and float(pricing.get("completion", 1) or 0) == 0
         except (TypeError, ValueError):
             free = None
-        if pricing.get("prompt") is not None:
-            extra.append(f"in ${pricing.get('prompt')}/tok")
-        if pricing.get("completion") is not None:
-            extra.append(f"out ${pricing.get('completion')}/tok")
+        if per_million(pricing.get("prompt")):
+            extra.append(f"in {per_million(pricing.get('prompt'))}")
+        if per_million(pricing.get("completion")):
+            extra.append(f"out {per_million(pricing.get('completion'))}")
         tp = m.get("top_provider") if isinstance(m.get("top_provider"), dict) else {}
         arch = m.get("architecture") or {}
         mods = arch.get("input_modalities")
