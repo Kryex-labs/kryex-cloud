@@ -146,7 +146,7 @@ def _entry(m: dict) -> dict | None:
             "in": _rate(u, "input_rate_thousandths"), "out": _rate(u, "output_rate_thousandths"),
             "cache_read": _rate(u, "cache_read_rate_thousandths"), "cache_write": _rate(u, "cache_write_rate_thousandths"),
             "tools": True if tools in (True, "yes") else (False if tools in (False, "no") else None),
-            "messages": "messages" in fams, "chat": "chat_completions" in fams,
+            "messages": "messages" in fams, "chat": "chat_completions" in fams, "responses": "responses" in fams,
             "retires": min([t for t in (deprecated, shutdown) if t] or [0]) or None,
             "vision": vision,
             "first_token_ms": speed[0] if speed else None, "tokens_per_s": speed[1] if speed else None}
@@ -413,7 +413,8 @@ _TOOLS_NO_REASONING = re.compile(r"(^|/)gpt-(5\.[5-9]|6)", re.I)
 
 # Measured refusing function tools on the chat endpoint whatever is sent (2026-11-25): GPT-6 Astra on OpenAI's own host
 # and novita (tools only on /v1/responses), and atlas-cloud's GPT-6 except Luna.
-_TOOLS_REFUSED = re.compile(r"^(openai-main/gpt-6(\.[0-9]+)?-astra|novita/gpt-6(\.[0-9]+)?-astra|atlas-cloud/gpt-6[.0-9a-z-]*)$", re.I)
+# (OpenAI's own GPT-6 Astra / 6.1 Sol / 6.2 now go through the Responses API instead: uses_responses.)
+_TOOLS_REFUSED = re.compile(r"^(novita/gpt-6(\.[0-9]+)?-astra|atlas-cloud/gpt-6[.0-9a-z-]*)$", re.I)
 
 
 def tools_refused(model_id: str) -> bool:
@@ -433,6 +434,269 @@ def tools_refused_message(model_id: str) -> str:
             f"Terra, Claude or Qwen work with tools on Hopscotch.")
 
 
+# ── Hopscotch's Responses API, for the GPT-6 models its chat endpoint refuses with tools ───────────────────────────
+# Measured 2026-11-25: GPT-6 Astra, GPT-6.1 Sol, GPT-6.2 Astra and GPT-6.2 Sol (OpenAI's own host) take no reasoning
+# 'none', and the chat endpoint takes function tools only at 'none' -- so with tools it refused them whatever was sent.
+# The same models on /v1/responses take tools at any effort (low ... max), cache the conversation (a tool loop's second
+# step read 99% of its prompt from the cache) and need no reasoning items passed back. Kryex sends such a call there in
+# the Responses shape and reads the answer back in Chat Completions' shape, so everything after it -- usage, cost,
+# caching, the failure card, both apps -- is the same code. GPT-6 Luna / Sol and GPT-6.1 Terra stay on the chat
+# endpoint (they take 'none' with tools there; Luna is a Kryex model and was measured there).
+_RESPONSES_WITH_TOOLS = re.compile(r"^openai-main/(gpt-6-astra|gpt-6\.1-sol|gpt-6\.2-(astra|sol))$", re.I)
+
+
+def uses_responses(model_id: str, tools: bool = False, key: str = "") -> bool:
+    """Should this call go to /v1/responses? A measured model, with tools in the request, that Hopscotch serves there
+    (the model list says so; an unknown list is trusted to the measurement)."""
+    if not tools or not _RESPONSES_WITH_TOOLS.search(str(model_id or "")):
+        return False
+    e = model(model_id, key)
+    return e is None or bool(e.get("responses"))
+
+
+def _text_of(content) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(str(p.get("text") or "") for p in content
+                       if isinstance(p, dict) and p.get("type") in (None, "text", "input_text", "output_text"))
+    return ""
+
+
+def _input_parts(content):
+    if isinstance(content, str):
+        return content
+    parts = []
+    for p in content or []:
+        if not isinstance(p, dict):
+            continue
+        t = p.get("type")
+        if t in (None, "text", "input_text") and p.get("text") is not None:
+            parts.append({"type": "input_text", "text": str(p["text"])})
+        elif t == "image_url":
+            u = p.get("image_url")
+            u = u.get("url") if isinstance(u, dict) else u
+            if u:
+                parts.append({"type": "input_image", "image_url": str(u)})
+        elif t in ("input_image", "input_file"):
+            parts.append({k: v for k, v in p.items() if k != "cache_control"})
+    return parts or ""
+
+
+def responses_body(body: dict, model_id: str = "") -> dict:
+    """A Chat Completions request (after prepare_body and the effort fields) as /v1/responses takes it: system text as
+    `instructions`, an assistant's tool calls and the tool results as their own items, tools / limits / effort renamed.
+    A reasoning 'none' is left out (these models refuse it; no field = no reasoning, measured). Nothing is stored."""
+    sys_txt, items = [], []
+    for m in body.get("messages") or []:
+        if not isinstance(m, dict):
+            continue
+        role = m.get("role")
+        if role in ("system", "developer"):
+            t = _text_of(m.get("content"))
+            if t:
+                sys_txt.append(t)
+        elif role == "tool":
+            c = m.get("content")
+            out = c if isinstance(c, str) else (_text_of(c) or json.dumps(c))
+            items.append({"type": "function_call_output", "call_id": str(m.get("tool_call_id") or ""), "output": out})
+        elif role == "assistant":
+            t = _text_of(m.get("content"))
+            if t:
+                items.append({"role": "assistant", "content": t})
+            for tc in m.get("tool_calls") or []:
+                f = (tc or {}).get("function") or {}
+                items.append({"type": "function_call", "call_id": str(tc.get("id") or ""), "name": str(f.get("name") or ""),
+                              "arguments": f.get("arguments") if isinstance(f.get("arguments"), str) else json.dumps(f.get("arguments") or {})})
+        else:
+            items.append({"role": "user", "content": _input_parts(m.get("content"))})
+    out = {"model": body.get("model") or model_id, "input": items, "store": False}
+    if sys_txt:
+        out["instructions"] = "\n\n".join(sys_txt)
+    if body.get("stream"):
+        out["stream"] = True
+    mt = body.get("max_completion_tokens") or body.get("max_tokens")
+    if mt:
+        out["max_output_tokens"] = int(mt)
+    tools = []
+    for t in body.get("tools") or []:
+        f = (t or {}).get("function") if isinstance(t, dict) and isinstance(t.get("function"), dict) else t
+        if isinstance(f, dict) and f.get("name"):
+            tools.append({"type": "function", "name": f["name"],
+                          **({"description": f["description"]} if f.get("description") else {}),
+                          "parameters": f.get("parameters") or {"type": "object", "properties": {}}})
+    if tools:
+        out["tools"] = tools
+    tc = body.get("tool_choice")
+    if isinstance(tc, str):
+        out["tool_choice"] = tc
+    elif isinstance(tc, dict) and ((tc.get("function") or {}).get("name") or tc.get("name")):
+        out["tool_choice"] = {"type": "function", "name": (tc.get("function") or {}).get("name") or tc.get("name")}
+    if "parallel_tool_calls" in body:
+        out["parallel_tool_calls"] = bool(body["parallel_tool_calls"])
+    eff = body.get("reasoning_effort")
+    if isinstance(body.get("reasoning"), dict) and body["reasoning"].get("effort"):
+        eff = body["reasoning"]["effort"]
+    if eff and eff != "none":
+        out["reasoning"] = {"effort": str(eff)}
+    for k in ("prompt_cache_key", "temperature", "top_p", "user"):
+        if body.get(k) is not None:
+            out[k] = body[k]
+    return out
+
+
+def responses_usage(u) -> dict:
+    """/v1/responses usage in Chat Completions' shape (prompt_tokens = the whole prompt, cached / written inside it)."""
+    if not isinstance(u, dict):
+        return {}
+    itd = u.get("input_tokens_details") if isinstance(u.get("input_tokens_details"), dict) else {}
+    otd = u.get("output_tokens_details") if isinstance(u.get("output_tokens_details"), dict) else {}
+    inp, out = _int(u.get("input_tokens")), _int(u.get("output_tokens"))
+    d = {"cached_tokens": _int(itd.get("cached_tokens"))}
+    if itd.get("cache_write_tokens") is not None:
+        d["cache_write_tokens"] = _int(itd.get("cache_write_tokens"))
+    res = {"prompt_tokens": inp, "completion_tokens": out, "total_tokens": _int(u.get("total_tokens")) or inp + out,
+           "prompt_tokens_details": d, "completion_tokens_details": {"reasoning_tokens": _int(otd.get("reasoning_tokens"))}}
+    if u.get("cost") is not None:
+        res["cost"] = u["cost"]
+    return res
+
+
+def _finish_of(resp: dict, n_calls: int) -> str:
+    if n_calls:
+        return "tool_calls"
+    why = ((resp or {}).get("incomplete_details") or {}).get("reason") if isinstance(resp, dict) else None
+    return "length" if why in ("max_output_tokens", "max_tokens") else "stop"
+
+
+def responses_to_chat_lines(lines, model_id: str = ""):
+    """/v1/responses server-sent events -> Chat Completions ones (bytes lines, b"" between events): the text, each
+    function call (its id, name, then its arguments as they come), the finish reason, the usage in the chat shape, and
+    an error as {"error": {...}}. Ends with [DONE]."""
+    rid, calls, sent_args, n_calls, done = "resp", {}, set(), 0, False
+
+    def ev_line(obj):
+        return b"data: " + json.dumps(obj).encode()
+
+    def chunk(delta, finish=None):
+        return ev_line({"id": rid, "object": "chat.completion.chunk", "model": model_id,
+                        "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]})
+    for raw in lines:
+        if not raw:
+            continue
+        line = (raw if isinstance(raw, (bytes, bytearray)) else str(raw).encode()).strip()
+        if not line.startswith(b"data:"):
+            continue
+        data = line[5:].strip()
+        if not data or data == b"[DONE]":
+            continue
+        try:
+            ev = json.loads(data)
+        except Exception:
+            continue
+        t = str(ev.get("type") or "")
+        if t == "response.created":
+            rid = str((ev.get("response") or {}).get("id") or rid)
+        elif t == "response.output_text.delta":
+            if ev.get("delta"):
+                yield chunk({"content": ev["delta"]}); yield b""
+        elif t in ("response.reasoning_summary_text.delta", "response.reasoning_text.delta"):
+            if ev.get("delta"):
+                yield chunk({"reasoning_content": ev["delta"]}); yield b""
+        elif t == "response.output_item.added" and (ev.get("item") or {}).get("type") == "function_call":
+            it = ev["item"]
+            key = it.get("id") or ev.get("output_index")
+            calls[key] = idx = n_calls
+            n_calls += 1
+            first = it.get("arguments") or ""
+            if first:
+                sent_args.add(idx)
+            yield chunk({"tool_calls": [{"index": idx, "id": str(it.get("call_id") or it.get("id") or f"call_{idx}"), "type": "function",
+                                         "function": {"name": str(it.get("name") or ""), "arguments": first}}]}); yield b""
+        elif t == "response.function_call_arguments.delta":
+            idx = calls.get(ev.get("item_id"), calls.get(ev.get("output_index")))
+            if idx is not None and ev.get("delta"):
+                sent_args.add(idx)
+                yield chunk({"tool_calls": [{"index": idx, "function": {"arguments": ev["delta"]}}]}); yield b""
+        elif t == "response.output_item.done" and (ev.get("item") or {}).get("type") == "function_call":
+            it = ev["item"]
+            idx = calls.get(it.get("id"), calls.get(ev.get("output_index")))
+            if idx is not None and idx not in sent_args and it.get("arguments"):
+                sent_args.add(idx)
+                yield chunk({"tool_calls": [{"index": idx, "function": {"arguments": it["arguments"]}}]}); yield b""
+        elif t in ("response.completed", "response.incomplete"):
+            resp = ev.get("response") or {}
+            yield chunk({}, finish=_finish_of(resp, n_calls) if t == "response.completed" else
+                        ("tool_calls" if n_calls else "length")); yield b""
+            u = responses_usage(resp.get("usage"))
+            if u:
+                yield ev_line({"id": rid, "object": "chat.completion.chunk", "model": model_id, "choices": [], "usage": u}); yield b""
+            done = True
+        elif t in ("response.failed", "error"):
+            err = (ev.get("response") or {}).get("error") if t == "response.failed" else (ev.get("error") or ev)
+            msg = (err or {}).get("message") if isinstance(err, dict) else str(err or "")
+            yield ev_line({"error": {"message": str(msg or "The model stopped with an error.")[:800]}}); yield b""
+            done = True
+    if not done:
+        yield chunk({}, finish="tool_calls" if n_calls else "stop"); yield b""
+    yield b"data: [DONE]"; yield b""
+
+
+def responses_to_chat_json(obj: dict, model_id: str = "") -> dict:
+    """A whole /v1/responses answer as a Chat Completions one."""
+    text, calls = "", []
+    for it in (obj or {}).get("output") or []:
+        if not isinstance(it, dict):
+            continue
+        if it.get("type") == "message":
+            text += "".join(str(c.get("text") or "") for c in it.get("content") or []
+                            if isinstance(c, dict) and c.get("type") in ("output_text", "text"))
+        elif it.get("type") == "function_call":
+            calls.append({"id": str(it.get("call_id") or it.get("id") or f"call_{len(calls)}"), "type": "function",
+                          "function": {"name": str(it.get("name") or ""), "arguments": it.get("arguments") or "{}"}})
+    msg = {"role": "assistant", "content": text or None}
+    if calls:
+        msg["tool_calls"] = calls
+    return {"id": str((obj or {}).get("id") or "resp"), "object": "chat.completion", "model": model_id,
+            "choices": [{"index": 0, "message": msg, "finish_reason": _finish_of(obj, len(calls))}],
+            "usage": responses_usage((obj or {}).get("usage"))}
+
+
+class _ResponsesAsChat:
+    """A /v1/responses answer that reads like a Chat Completions one to gateway._proxy_openai: the same status, text and
+    errors; a 200 stream's lines and a whole answer's JSON in the chat shape."""
+
+    def __init__(self, r, model_id: str):
+        self._r, self._model = r, model_id
+        self.status_code, self.headers = r.status_code, r.headers
+
+    @property
+    def text(self):
+        return self._r.text
+
+    def json(self):
+        j = self._r.json()
+        return responses_to_chat_json(j, self._model) if self.status_code == 200 else j
+
+    def iter_lines(self, decode_unicode=False, **kw):
+        it = responses_to_chat_lines(self._r.iter_lines(), self._model)
+        return (l.decode() for l in it) if decode_unicode else it
+
+    def close(self):
+        self._r.close()
+
+    def __getattr__(self, name):
+        return getattr(self._r, name)
+
+
+def responses_post(url: str, headers=None, json=None, stream=False, timeout=None, allow_redirects=False, **kw):
+    """SESSION.post for a call that goes to /v1/responses: the Chat Completions body in, a chat-shaped answer out."""
+    body = responses_body(json or {}, (json or {}).get("model") or "")
+    u = url.rsplit("/chat/completions", 1)[0] + "/responses" if url.endswith("/chat/completions") else url
+    r = SESSION.post(u, headers=headers, json=body, stream=stream, timeout=timeout, allow_redirects=allow_redirects, **kw)
+    return _ResponsesAsChat(r, body.get("model") or "")
+
+
 def prepare_body(body: dict, model_id: str, conversation: str = "", marks_on: bool = True, tail: bool = True) -> dict:
     """The whole request as Hopscotch serves this model best: messages (prepare_messages), prompt_cache_key for the
     families that follow it, reasoning off for a GPT-5.5+/6 call that brings tools (unless the caller set an effort).
@@ -446,7 +710,8 @@ def prepare_body(body: dict, model_id: str, conversation: str = "", marks_on: bo
     # them; without, the model thinks unseen (Kryex offers no effort for it and shows no thinking) -- a chat title cost
     # 4x and took 1.8 s longer for the same words (GPT-6 Luna, 2026-11-25).
     if tools_need_no_reasoning(model_id) and "reasoning_effort" not in out and "reasoning" not in out:
-        out["reasoning_effort"] = "none"
+        # GPT-6 Astra / 6.1 Sol / 6.2 take no 'none' at all: 'low' is their least (0 reasoning tokens, measured)
+        out["reasoning_effort"] = "low" if _RESPONSES_WITH_TOOLS.search(str(model_id or "")) else "none"
     return out
 
 

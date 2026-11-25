@@ -2004,6 +2004,10 @@ def _proxy_openai(body, base_url, upstream_model, api_key, user_id, model_key, t
     _post = _hopscotch.SESSION.post if hs else requests.post
     if hs:
         _hopscotch.warm(api_key)
+        if _hopscotch.uses_responses(upstream_model, tools=bool(up_body.get("tools")), key=api_key):
+            # GPT-6 Astra / 6.1 Sol / 6.2 take tools only on Hopscotch's Responses API: the same request in its shape,
+            # the answer read back in this endpoint's (app/chat/hopscotch.py) -- everything below is unchanged.
+            _post = _hopscotch.responses_post
     try:
         r = _post(url, headers=headers,
                           json=up_body, stream=stream, timeout=_UPSTREAM_TIMEOUT, allow_redirects=False)

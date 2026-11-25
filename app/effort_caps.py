@@ -239,7 +239,8 @@ def hopscotch_spec(model_id: str) -> dict | None:
     """Hopscotch (api.hopscotchlabs.ai, "<host>/<model>" ids), measured 2026-11-25 with tools in the request (Chat and
     Code always send them):
       * GPT-5.4+ / GPT-6: tools only at reasoning 'none' (anything else, even leaving it out, is refused) -- no control;
-        app/chat/hopscotch.prepare_body sends 'none'.
+        app/chat/hopscotch.prepare_body sends 'none'. Except OpenAI's own GPT-6 Astra / 6.1 Sol / 6.2 (no 'none' at all):
+        they go through the Responses API with tools, where low ... max work -- a real effort dial.
       * DeepSeek V4.x, NVIDIA Nemotron 3.5: only 'none' does the same thing every time (no thinking). low / medium /
         high changed nothing reliably (a DeepSeek 'low' thought 1,894 tokens and a 'high' 100; a Nemotron 'low' once ran
         to the token cap with no answer) -- so thinking on (the model's own default) / off, nothing pretending to be more.
@@ -247,6 +248,10 @@ def hopscotch_spec(model_id: str) -> dict | None:
       * gpt-oss: reasoning_effort as on every host. Anything else: no control until measured."""
     m = str(model_id or "").strip().lower()
     name = m.split("/", 1)[-1]
+    if m.startswith("openai-main/") and re.match(r"^(gpt-6-astra|gpt-6\.1-sol|gpt-6\.2-(astra|sol))$", name):
+        # served with tools through the Responses API (app/chat/hopscotch.uses_responses), where effort works with
+        # tools: low 0 reasoning tokens, medium ~19, high ~35-65, xhigh ~110-144, the same on a second run (2026-11-25)
+        return _effort_spec(("low", "medium", "high", "xhigh", "max"), "low")
     if re.match(r"^(gpt-5[.-]([4-9]|\d\d)|gpt-([6-9]|\d\d))", name):
         return None
     if re.search(r"deepseek-v4|nemotron-3\.5", name):
