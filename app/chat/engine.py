@@ -445,6 +445,13 @@ def error_event(e=None, resp=None, model_id: str = "") -> dict:
     return {"type": "error", "message": str(d)[:800] or "Something went wrong.", "detail": f"HTTP {status}"}
 
 
+def failure_event(failure: dict) -> dict:
+    """An own-key model that couldn't answer: a `soft_message` carrying the failure card (app/chat/failures.py). The app
+    draws the card; an older app shows the same words as a plain reply, never "I hit an error"."""
+    msg = f"{failure.get('title') or 'The model could not answer'}. {failure.get('message') or ''}".strip()
+    return {"type": "soft_message", "message": msg[:900], "failure": failure}
+
+
 def _display_note(kind: str, text: str, **extra) -> dict:
     return {"role": "assistant", "_display_only": True, "_display_kind": kind, "_id": new_id("d"), "_ts": time.time(),
             "content": [{"type": "text", "text": text}], **extra}
@@ -468,7 +475,8 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
         try:
             own_spec = await run_in_threadpool(_with_db, lambda con: _ownkey.resolve(con, user, model_key, own_key))
         except HTTPException as e:
-            yield _ev(error_event(e, model_id=app_model))
+            failure = await run_in_threadpool(_gw._own_failure_card, e, model_key, user)
+            yield _ev(failure_event(failure) if failure else error_event(e, model_id=app_model))
             yield _ev({"type": "done", "aborted": True, "conv_id": cid})
             return
     if not await run_in_threadpool(_with_db, lambda con: _index.take_lease(con, uid, cid)):
@@ -581,6 +589,7 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
             yield _ev({"type": "approval_result", "approval_id": aid, "tool_id": tool_id,
                        "approved": bool(answer and answer["approved"])})
         last_sig, repeats = None, 0
+        fallback_said = False                                  # the "answered by a free model" line, once per turn
         while True:
             if await run_in_threadpool(_with_db, lambda con: _index.stop_requested(con, uid, cid)):
                 stopped = True
@@ -610,10 +619,24 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
             rec["steps"] += 1
             try:
                 if own_spec:
-                    resp = await run_in_threadpool(_ownkey.complete, request, body, user, own_spec)
+                    spec_now = own_spec
+                    resp = await run_in_threadpool(lambda: _ownkey.complete(request, body, user, spec_now, fallback=True))
                 else:
                     resp = await run_in_threadpool(_gw._chat_completions, request, body, user)
             except HTTPException as e:
+                # The model that actually failed (a free stand-in later in the turn, after a switch, names itself).
+                failed_id = (f"own:{own_spec['key_id']}:{own_spec['model']}" if own_spec and own_spec.get("key_id")
+                             else model_key)
+                failure = (await run_in_threadpool(_gw._own_failure_card, e, failed_id, user, own_spec.get("provider") or "")
+                           if own_spec else None)
+                if failure:
+                    # The person's own key couldn't answer: the failure card (what happened in plain words, a free
+                    # model to switch to, add credit, retry). Older apps show the same words as a plain reply.
+                    ev = failure_event(failure)
+                    rec.update(outcome="own_key_failed", error=f"{failure.get('kind')}: {failure.get('said') or ''}"[:200])
+                    conv["messages"].append(_display_note("soft_message", ev["message"], _failure=failure))
+                    yield _ev(ev)
+                    break
                 ev = error_event(e, model_id=app_model)
                 rec.update(outcome=ev["type"], error=f"HTTP {e.status_code}: {str(ev.get('message') or '')[:160]}")
                 conv["messages"].append(_display_note(ev["type"], ev["message"], _model_id=app_model,
@@ -630,6 +653,7 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
             if (getattr(resp, "headers", {}) or {}).get("x-kryex-fallback"):
                 yield _ev({"type": "notice", "message": FALLBACK_NOTE})
             content, calls, buf, last_check = "", {}, "", time.time()
+            step_fallback = None                               # a free stand-in answered this step (kryex_fallback)
             step_usage = None                                  # this model call's usage (the last one it sent)
             think, think_t0, thinking = None, 0.0, []
             art_started: set = set()
@@ -646,6 +670,16 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
                     try:
                         j = json.loads(data)
                     except Exception:
+                        continue
+                    if isinstance(j.get("kryex_fallback"), dict):
+                        fb = j["kryex_fallback"]
+                        step_fallback = fb
+                        if own_spec and fb.get("to"):
+                            # The rest of this turn goes straight to the stand-in (no second refusal per step).
+                            own_spec = dict(own_spec, model=str(fb["to"]), model_key=f"own:openrouter:{fb['to']}")
+                        if not fallback_said:
+                            fallback_said = True
+                            yield _ev({"type": "notice", "message": str(fb.get("message") or "")[:400], "fallback": fb})
                         continue
                     if j.get("error"):
                         err = j["error"]
@@ -735,6 +769,8 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
                 break
             if blocks:
                 amsg = {"role": "assistant", "_id": new_id("m"), "_ts": time.time(), "_model": app_model, "content": blocks}
+                if step_fallback:
+                    amsg["_fallback"] = step_fallback
                 if thinking:
                     amsg["_thinking"] = thinking
                 conv["messages"].append(amsg)
@@ -1002,7 +1038,9 @@ async def side_call_ex(request, user, model_key: str, system: str, prompt: str, 
             body["max_tokens"] = max(max_tokens, OWN_SIDE_MAX_TOKENS)
             if own_spec.get("provider") == "openai":
                 body["max_completion_tokens"] = body.pop("max_tokens")
-            resp = await run_in_threadpool(_ownkey.complete, request, body, user, own_spec)
+            # A paid model with no credit: the title / memory note still gets written, by a free model (silently --
+            # the reply itself already said which model answered).
+            resp = await run_in_threadpool(lambda: _ownkey.complete(request, body, user, own_spec, fallback=True))
         else:
             resp = await run_in_threadpool(_gw._chat_completions, request, body, user)
         if isinstance(resp, JSONResponse):

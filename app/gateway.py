@@ -777,11 +777,61 @@ def _own_key_call(request: Request, body: dict, user: dict, surface):
     Refusals are the desktop's codes in the body: personal_keys_off 403, own_key_missing 404, own_key_unreadable 409,
     own_key_rejected 401, own_key_no_credit 402 (_own_key_error)."""
     from .chat import ownkey as _ownkey
-    with db() as con:
-        spec = _ownkey.resolve(con, user, str(body.get("model") or ""), None)
-        _policy_check_in(con, user, request.headers.get("x-kryex-policy") or "")
-    return _ownkey.complete(request, body, user, spec, client=_client_filter.client_of_claims(user), surface=surface,
-                            code=True)
+    # An app that knows the failure card and the free stand-in asks with kryex_own_fallback: "free" (Kryex Code since
+    # 2026-11-25). Older apps get exactly the answers they always had: no stand-in, no extra fields in an error body.
+    new_app = str(body.get("kryex_own_fallback") or "") == "free"
+    try:
+        with db() as con:
+            spec = _ownkey.resolve(con, user, str(body.get("model") or ""), None)
+            _policy_check_in(con, user, request.headers.get("x-kryex-policy") or "")
+        return _ownkey.complete(request, body, user, spec, client=_client_filter.client_of_claims(user),
+                                surface=surface, code=True, fallback=new_app)
+    except HTTPException as e:
+        failure = _own_failure_card(e, str(body.get("model") or ""), user) if new_app else None
+        if not failure:
+            raise
+        return JSONResponse(status_code=e.status_code, content={"detail": e.detail, "kryex_failure": failure},
+                            headers=getattr(e, "headers", None) or None)
+
+
+def _own_failure_card(e: HTTPException, model_id: str, user: dict, provider: str = ""):
+    """The failure card (app/chat/failures.describe) for an own-key call that failed, or None when it isn't one (a
+    Kryex refusal such as personal keys turned off keeps its own answer)."""
+    try:
+        from .chat import failures as _failures
+        from .chat import ownkey as _ownkey
+        d = e.detail if isinstance(e.detail, dict) else {}
+        code = str(d.get("code") or "")
+        if getattr(e, "kryex_status", None) is None and code != "own_model_not_chat":
+            return None
+        parts = model_id.split(":", 2)
+        if len(parts) != 3:
+            return None
+        kid, upstream = parts[1], parts[2]
+        provider, picked = str(provider or "").lower(), []
+        if parts[0] == "byo":                    # a key kept on the person's computer: "byo:<provider>:<model>"
+            provider, kid = provider or kid.lower(), ""
+        else:
+            with db() as con:
+                if not provider:                 # the caller knows it (Chat's own_spec); else the saved key says
+                    rows = con.run("select provider from kryex.user_api_keys where id = cast(:k as uuid) "
+                                   "and user_id = cast(:u as uuid)", k=kid, u=user["sub"])
+                    provider = rows[0][0] if rows else ""
+                picked = _ownkey._key_models(con, user["sub"], kid) if provider == "openrouter" else []
+        status, said = _failures.exc_upstream(e)
+        cat = (_openrouter_catalogue() or {}) if provider == "openrouter" else {}
+        alts = getattr(e, "kryex_alternatives", None)
+        if alts is None and provider == "openrouter":
+            alts = _failures.free_alternatives(cat, picked, exclude=(upstream,), needs_tools=True)
+        alts = [dict(a, id=f"own:{kid}:{a['model']}") for a in (alts or []) if a.get("picked")] if kid else []
+        return _failures.describe(status, said, provider, upstream, _ownkey._display_name(provider, upstream),
+                                  paid=(not _failures.is_free_model(upstream, cat.get(upstream)))
+                                  if provider == "openrouter" else None,
+                                  tried=getattr(e, "kryex_tried", None), alternatives=alts,
+                                  reason=str(d.get("message") or "") if code == "own_model_not_chat" else "")
+    except Exception as ex:
+        log.warning("own key failure card: %s", ex)
+        return None
 
 
 def _own_usage_extra(breakdown, model_key, upstream_model, base_url, usage) -> dict:
@@ -1723,6 +1773,14 @@ def _own_provider(model_key: str) -> str:
 
 
 def _own_key_error(status: int, text: str, model_key: str) -> HTTPException:
+    """The exception below, carrying the provider's own status and words (kryex_status / kryex_said) for the failure
+    card (app/chat/failures.py) and the free-model fallback (ownkey.complete). Never shown raw."""
+    e = _own_key_error_plain(status, text, model_key)
+    e.kryex_status, e.kryex_said = int(status or 0), str(text or "")[:2000]
+    return e
+
+
+def _own_key_error_plain(status: int, text: str, model_key: str) -> HTTPException:
     """The person's provider refused their own key's call: their account, their words. A prompt too big for the model
     stays the client's 400 (it compresses); a refused key -> 401 own_key_rejected; no credit / spending limit -> 402
     own_key_no_credit; anything else a 502 that names their provider and keeps its words -- never "Kryex's account"."""

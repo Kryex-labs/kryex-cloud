@@ -878,17 +878,26 @@ def _conversation_id(messages) -> str:
         return ""
 
 
-def complete(request, body: dict, user: dict, spec: dict, client: str = "chat", surface=None, code: bool = False):
+def complete(request, body: dict, user: dict, spec: dict, client: str = "chat", surface=None, code: bool = False,
+             fallback: bool = False):
     """Like gateway._chat_completions, for the person's own key: the organization's rules apply (brain prepare / gate),
     nothing is charged to Kryex limits (model key "own:...", skipped by gateway._record).
 
     Both Chat and Code: the effort asked for (the model's own levels within what the organization allows --
     gateway._resolve_own_effort; no pick = the model's own default) and readable thinking when asked.
     code=True: Kryex Code calling an account model through the gateway (gateway._own_key_call) -- its own call kind,
-    the app and surface it came from, and the list-price figure on the usage when the provider sends no cost."""
+    the app and surface it came from, and the list-price figure on the usage when the provider sends no cost.
+
+    fallback=True (Chat always; Code when the app asks with kryex_own_fallback): an OpenRouter call refused because a
+    paid model has no credit (or its key's limit is reached), or a free model that is busy / gone / can't use tools, is
+    answered by one of the person's free OpenRouter models instead (app/chat/failures.py picks it). The answer then
+    starts with one `data: {"kryex_fallback": {...}}` line (a non-streamed answer carries the same object), so the app
+    says which model answered and why. When every free stand-in fails too, the first refusal is raised, carrying
+    kryex_tried (what was tried and why each failed) for the failure card."""
     from .. import gateway as _gw
     from .. import brain as _brain
     from ..main import db
+    from . import failures as _failures
     brain_ctx = None
     session = str(body.get("kryex_session") or "")[:256]      # read before _strip_effort drops every kryex_* field
     if code and not session:
@@ -898,17 +907,107 @@ def complete(request, body: dict, user: dict, spec: dict, client: str = "chat", 
     turn_ref = str(body.get("kryex_turn") or "")[:100]
     side = call_kind == "side"
     show_thinking = str(body.get("kryex_thinking") or "") == "show"
-    effort = None
+    requested = None
     with db() as con:
         body, brain_ctx = _brain.prepare(con, body, user, spec["model_key"])
         body, requested = _gw._strip_effort(body)
         effort = _gw._resolve_own_effort(con, user["sub"], spec["model_key"], requested, spec["kind"],
                                          spec["provider"], spec["base_url"], spec["model"])
+    ctx = {"client": client, "surface": surface, "code": code, "session": session, "call_kind": call_kind,
+           "conv_ref": conv_ref, "turn_ref": turn_ref, "side": side, "show_thinking": show_thinking}
+    try:
+        resp = _send(body, user, spec, effort, ctx)
+    except HTTPException as e:
+        if not (fallback and spec.get("provider") == "openrouter"):
+            raise
+        status, said = _failures.exc_upstream(e)
+        kind = _failures.kind_of(status, said)
+        cat = _catalogue_now()
+        if not _failures.fallback_ok(kind, spec["model"], cat.get(spec["model"])):
+            raise
+        picked = []
+        if spec.get("key_id"):
+            with db() as con:
+                picked = _key_models(con, user["sub"], spec["key_id"])
+        alts = _failures.free_alternatives(cat, picked, exclude=(spec["model"],), needs_tools=bool(body.get("tools")))
+        tried = []
+        for alt in alts[:_failures.FALLBACK_TRIES]:
+            alt_spec = dict(spec, model=alt["model"], model_key=f"own:openrouter:{alt['model']}")
+            with db() as con:
+                alt_effort = _gw._resolve_own_effort(con, user["sub"], alt_spec["model_key"], requested, spec["kind"],
+                                                     spec["provider"], spec["base_url"], alt["model"])
+            try:
+                resp = _send(body, user, alt_spec, alt_effort, ctx)
+            except HTTPException as e2:
+                st2, said2 = _failures.exc_upstream(e2)
+                k2 = _failures.kind_of(st2, said2)
+                tried.append({"model": alt["model"], "label": alt["label"], "kind": k2})
+                if k2 in _failures.TRY_NEXT:
+                    continue
+                break
+            log.info("own key: %s refused (%s), answered by free %s", spec["model"], kind, alt["model"])
+            info = {"reason": kind, "from": spec["model"],
+                    "from_label": _failures.short_name(_display_name("openrouter", spec["model"]), spec["model"]),
+                    "to": alt["model"], "to_label": alt["label"], "to_id": (f"own:{spec['key_id']}:{alt['model']}" if spec.get("key_id")
+                              else f"byo:openrouter:{alt['model']}"),
+                    "picked": bool(alt.get("picked")),
+                    "credit_url": _failures.CREDIT_URLS.get("openrouter") if kind in _failures.FALLBACK_FROM_PAID else None}
+            info["message"] = _failures.fallback_note(kind, info["from_label"], info["to_label"])
+            return _gw._brain_gate(_with_fallback(resp, info), brain_ctx)
+        e.kryex_tried = tried
+        e.kryex_alternatives = alts
+        raise
+    return _gw._brain_gate(resp, brain_ctx)
+
+
+def _catalogue_now() -> dict:
+    try:
+        from .. import gateway as _gw
+        return _gw._openrouter_catalogue() or {}
+    except Exception:
+        return {}
+
+
+def _key_models(con, uid: str, kid: str) -> list:
+    """The models the person picked on this saved key (their own list, in order)."""
+    try:
+        rows = con.run("select models from kryex.user_api_keys where id = cast(:k as uuid) and user_id = cast(:u as uuid)",
+                       k=kid, u=uid)
+        if not rows:
+            return []
+        m = rows[0][0]
+        return m if isinstance(m, list) else json.loads(m or "[]")
+    except Exception:
+        return []
+
+
+def _with_fallback(resp, info: dict):
+    """The answer of a free stand-in, saying so first: a stream gets one leading `data: {"kryex_fallback": ...}` line
+    (before any of the model's own lines); a non-streamed answer carries it as a top-level field."""
+    from fastapi.responses import StreamingResponse
+    if isinstance(resp, dict):
+        return {**resp, "kryex_fallback": info}
+    if isinstance(resp, StreamingResponse):
+        inner = resp.body_iterator
+        head = ("data: " + json.dumps({"kryex_fallback": info}) + "\n\n").encode("utf-8")
+
+        async def body_iter():
+            yield head
+            async for chunk in inner:
+                yield chunk
+        resp.body_iterator = body_iter()
+    return resp
+
+
+def _send(body: dict, user: dict, spec: dict, effort, ctx: dict):
+    """One model call with the person's key (no brain gate here: complete() gates whichever answer it returns)."""
+    from .. import gateway as _gw
+    code, session, side, call_kind = ctx["code"], ctx["session"], ctx["side"], ctx["call_kind"]
     body = dict(body, model=spec["model"])
     t0 = time.time()
-    bd = {"client": client or "chat", "surface": (surface or "code") if code else "chat", "own_key": True,
+    bd = {"client": ctx["client"] or "chat", "surface": (ctx["surface"] or "code") if code else "chat", "own_key": True,
           # for own-key usage (own_key_usage.record_server_call): which conversation, key and kind of call
-          "conv_id": conv_ref or session or None, "turn_id": turn_ref or None,
+          "conv_id": ctx["conv_ref"] or session or None, "turn_id": ctx["turn_ref"] or None,
           "kind": call_kind or "reply", "key_id": spec.get("key_id"), "base_url": spec.get("base_url")}
     if code:
         bd["kryex_calc"] = True
@@ -919,7 +1018,7 @@ def complete(request, body: dict, user: dict, spec: dict, client: str = "chat", 
                 and not (code and _has_marks(body["messages"]))):
             plain = body
             try:
-                resp = _gw._proxy_openai(dict(body, messages=_mark_cache(body["messages"], tail=not side)),
+                return _gw._proxy_openai(dict(body, messages=_mark_cache(body["messages"], tail=not side)),
                                          spec["base_url"], spec["model"], spec["key"], user["sub"], spec["model_key"],
                                          t0, {}, extra_headers={}, azure=False, api_version="", breakdown=bd,
                                          effort=effort, kryex_paid=False)
@@ -929,22 +1028,19 @@ def complete(request, body: dict, user: dict, spec: dict, client: str = "chat", 
                 if e.status_code not in (400, 404, 502) or "cache" not in str(e.detail).lower():
                     raise
                 log.warning("own key: cache breakpoints refused by %s, sent without", spec["model"])
-                resp = _gw._proxy_openai(plain, spec["base_url"], spec["model"], spec["key"], user["sub"],
+                return _gw._proxy_openai(plain, spec["base_url"], spec["model"], spec["key"], user["sub"],
                                          spec["model_key"], t0, {}, extra_headers={}, azure=False, api_version="",
                                          breakdown=bd, effort=effort, kryex_paid=False)
-            return _gw._brain_gate(resp, brain_ctx)
     if spec["kind"] == "anthropic":
-        resp = _gw._proxy_anthropic(body, spec["base_url"], spec["model"], spec["key"], ANTHROPIC_VERSION,
+        return _gw._proxy_anthropic(body, spec["base_url"], spec["model"], spec["key"], ANTHROPIC_VERSION,
                                     user["sub"], spec["model_key"], t0, {}, extra_headers={}, breakdown=bd,
-                                    effort=effort, show_thinking=show_thinking,
+                                    effort=effort, show_thinking=ctx["show_thinking"],
                                     call_kind=call_kind if code else ("side" if side else ""))
-    elif spec["kind"] == "gemini":
-        resp = _gw._proxy_gemini(body, spec["base_url"], spec["model"], spec["key"], user["sub"], spec["model_key"], t0, {},
-                                 extra_headers={}, breakdown=bd, effort=effort, show_thinking=show_thinking)
-    else:
-        resp = _gw._proxy_openai(body, spec["base_url"], spec["model"], spec["key"], user["sub"], spec["model_key"], t0, {},
-                                 extra_headers={}, azure=False, api_version="", breakdown=bd, effort=effort, kryex_paid=False)
-    return _gw._brain_gate(resp, brain_ctx)
+    if spec["kind"] == "gemini":
+        return _gw._proxy_gemini(body, spec["base_url"], spec["model"], spec["key"], user["sub"], spec["model_key"], t0,
+                                 {}, extra_headers={}, breakdown=bd, effort=effort, show_thinking=ctx["show_thinking"])
+    return _gw._proxy_openai(body, spec["base_url"], spec["model"], spec["key"], user["sub"], spec["model_key"], t0, {},
+                             extra_headers={}, azure=False, api_version="", breakdown=bd, effort=effort, kryex_paid=False)
 
 
 def test_key(provider: str, key: str) -> dict:
