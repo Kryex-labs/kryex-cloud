@@ -37,6 +37,7 @@ from . import free_access as _free_access
 from . import free_guard as _free_guard
 from . import client_filter as _client_filter
 from . import brain as _brain
+from .chat import hopscotch as _hopscotch
 
 log = logging.getLogger("kryex.gateway")
 
@@ -1420,12 +1421,37 @@ def _is_openrouter(base_url) -> bool:
     return "openrouter.ai" in str(base_url or "").lower()
 
 
+def _hopscotch_usage(u, upstream_model, api_key=""):
+    """Hopscotch's usage in OpenAI's shape (its Anthropic hosts leave the cache out of prompt_tokens), with usage.cost:
+    the call at the model's Hopscotch rates -- exactly what Hopscotch charges (checked against its own /v1/usage
+    charges for 26 models, 2026-11-25). Never raises."""
+    try:
+        n = _hopscotch.normalize_usage(u)
+        if isinstance(n, dict) and n.get("cost") is None:
+            c = _hopscotch.cost(upstream_model, n)
+            if c is not None:
+                n["cost"] = c
+        return n
+    except Exception:
+        return u
+
+
 def _reported_cost(u, base_url):
     """(USD, source) when the upstream itself says what this call was charged, else (None, None).
 
-    Only OpenRouter does: usage.cost on every response (credits, 1 credit = 1 USD), already net of
-    prompt-cache discounts. Nothing is ever estimated from token counts -- no figure is better than
-    a wrong one when it is real money."""
+    OpenRouter: usage.cost on every response (credits, 1 credit = 1 USD), already net of prompt-cache discounts.
+    Hopscotch: usage.cost set by _hopscotch_usage from Hopscotch's own per-model rates (what it bills, to the
+    millionth). Nothing is ever estimated from token counts -- no figure is better than a wrong one when it is real
+    money."""
+    if _hopscotch.is_hopscotch(base_url):
+        try:
+            v = (u or {}).get("cost")
+            if v is None or isinstance(v, bool):
+                return None, None
+            v = float(v)
+            return (v, "hopscotch") if 0 <= v <= 10_000 else (None, None)
+        except (TypeError, ValueError):
+            return None, None
     if not _is_openrouter(base_url):
         return None, None
     try:
@@ -1759,7 +1785,7 @@ def _working_alternatives(user_id: str, model_key: str, base_url: str) -> list:
 _OWN_PROVIDER_NAMES = {"openrouter": "OpenRouter", "anthropic": "Anthropic", "openai": "OpenAI", "gemini": "Google",
                        "google": "Google", "xai": "xAI", "deepseek": "DeepSeek", "mistral": "Mistral", "groq": "Groq",
                        "together": "Together AI", "fireworks": "Fireworks", "moonshot": "Moonshot", "zai": "Z.ai",
-                       "qwen": "Qwen", "cerebras": "Cerebras", "perplexity": "Perplexity"}
+                       "qwen": "Qwen", "cerebras": "Cerebras", "perplexity": "Perplexity", "hopscotch": "Hopscotch"}
 _OWN_CREDIT_LINKS = {"openrouter": "openrouter.ai/settings/credits", "anthropic": "console.anthropic.com/settings/billing",
                      "openai": "platform.openai.com/settings/organization/billing"}
 _OWN_KEY_REFUSED = ("invalid api key", "invalid_api_key", "incorrect api key", "invalid x-api-key", "api key not valid",
@@ -1911,8 +1937,14 @@ def _proxy_openai(body, base_url, upstream_model, api_key, user_id, model_key, t
         url = f"{base}/chat/completions"
         headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
     headers.update(extra_headers or {})      # custom headers (APIM, corporate gateways)
+    hs = _hopscotch.is_hopscotch(base_url)
+    # Hopscotch: one kept-alive connection (a new one costs ~0.65 s before the first word); the model list (prices)
+    # read in the background when it's older than 6 h, so the reply's cost is there by the time it ends.
+    _post = _hopscotch.SESSION.post if hs else requests.post
+    if hs:
+        _hopscotch.warm(api_key)
     try:
-        r = requests.post(url, headers=headers,
+        r = _post(url, headers=headers,
                           json=up_body, stream=stream, timeout=_UPSTREAM_TIMEOUT, allow_redirects=False)
         if asked_usage and _usage_option_refused(r):
             # This provider won't take stream_options: send what the client sent (output is estimated instead).
@@ -1920,18 +1952,18 @@ def _proxy_openai(body, base_url, upstream_model, api_key, user_id, model_key, t
             up_body = {k: v for k, v in up_body.items() if k != "stream_options"}
             plain_body = {k: v for k, v in plain_body.items() if k != "stream_options"}
             r.close()
-            r = requests.post(url, headers=headers,
+            r = _post(url, headers=headers,
                               json=up_body, stream=stream, timeout=_UPSTREAM_TIMEOUT, allow_redirects=False)
         if _effort_refused(effort, r):
             _note_effort_refused(effort, r)
             r.close()
-            r = requests.post(url, headers=headers,
+            r = _post(url, headers=headers,
                               json=plain_body, stream=stream, timeout=_UPSTREAM_TIMEOUT, allow_redirects=False)
         fit = _affordable_tokens(r) if _is_own_key(model_key) else 0
         if fit:
             log.info("own key: %s can only afford %s output tokens, sent again at that", model_key, fit)
             r.close()
-            r = requests.post(url, headers=headers, json=_with_max_tokens(up_body, fit), stream=stream,
+            r = _post(url, headers=headers, json=_with_max_tokens(up_body, fit), stream=stream,
                               timeout=_UPSTREAM_TIMEOUT, allow_redirects=False)
     except requests.RequestException as e:
         _upstream_failed(user_id, model_key, t0, breakdown, 0, f"unreachable: {e.__class__.__name__}: {e}")
@@ -1942,6 +1974,8 @@ def _proxy_openai(body, base_url, upstream_model, api_key, user_id, model_key, t
 
     if not stream:
         data = r.json()
+        if hs and isinstance(data.get("usage"), dict):
+            data["usage"] = _hopscotch_usage(data["usage"], upstream_model, api_key)
         u = data.get("usage") or {}
         cost, cost_src = _reported_cost(u, base_url)
         _record(user_id, model_key,
@@ -1971,6 +2005,16 @@ def _proxy_openai(body, base_url, upstream_model, api_key, user_id, model_key, t
                 if not line:
                     yield b"\n"
                     continue
+                if hs and line.startswith(b":x-hopscotch"):
+                    continue                  # Hopscotch's own usage comment: the usage chunk below says the same
+                if hs and line.startswith(b"data: ") and b'"usage"' in line:
+                    try:
+                        _ev = json.loads(line[6:])
+                        if isinstance(_ev.get("usage"), dict):
+                            _ev["usage"] = _hopscotch_usage(_ev["usage"], upstream_model, api_key)
+                            line = b"data: " + json.dumps(_ev).encode()
+                    except Exception:
+                        pass
                 if line.startswith(b"data: ") and b'"choices"' in line:
                     try:
                         out_chars += _stream_text_chars(json.loads(line[6:]))

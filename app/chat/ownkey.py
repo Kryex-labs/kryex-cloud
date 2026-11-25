@@ -41,6 +41,7 @@ PROVIDERS = {
     "cerebras":   ("Cerebras", "openai", "https://api.cerebras.ai/v1"),
     "deepinfra":  ("DeepInfra", "openai", "https://api.deepinfra.com/v1/openai"),
     "nvidia":     ("NVIDIA NIM", "openai", "https://integrate.api.nvidia.com/v1"),
+    "hopscotch":  ("Hopscotch", "openai", "https://api.hopscotchlabs.ai/v1"),     # app/chat/hopscotch.py
 }
 ANTHROPIC_VERSION = "2023-06-01"
 log = logging.getLogger("kryex.chat")
@@ -394,7 +395,12 @@ def own_models(con, user: dict) -> list:
 
 def _display_name(provider: str, model: str) -> str:
     """OpenRouter's name for a model ("GPT-6 Luna", "Anthropic: Claude Sonnet 5.5") when its list knows it; else the id.
-    The web's list and the desktop's account models show the same name."""
+    The web's list and the desktop's account models show the same name. Hopscotch: its own name and host
+    ("Claude Sonnet 5.5 · anthropic") once its list has been read with any key."""
+    if provider == "hopscotch":
+        from . import hopscotch as _hs
+        e = _hs.model(model)
+        return f"{e['name']} · {e['host']}" if e else model
     if provider == "openrouter":
         try:
             from .. import gateway as _gw
@@ -407,6 +413,13 @@ def _display_name(provider: str, model: str) -> str:
 
 
 def _context_window(provider: str, model: str):
+    if provider == "hopscotch":
+        from . import hopscotch as _hs
+        e = _hs.model(model)
+        try:
+            return int(e["context_window"]) if e and e.get("context_window") else None
+        except (TypeError, ValueError):
+            return None
     if provider != "openrouter":
         return None
     try:
@@ -470,6 +483,9 @@ def caching(provider: str, model: str) -> str:
     if p == "anthropic":
         from .. import gateway as _gw
         return "on" if _gw.ANTHROPIC_PROMPT_CACHE else "unknown"
+    if p == "hopscotch":
+        from . import hopscotch as _hs
+        return _hs.caching_label(model, marks_on=OWNKEY_CACHE)
     if p == "openrouter":
         if _or_marks(m):
             return "on" if OWNKEY_CACHE else "unknown"
@@ -779,6 +795,9 @@ _CREDITS_REFUSED: set = set()
 def openrouter_account(con, user: dict, kid: str) -> dict:
     """The desktop's /models/openrouter-account shape for a key kept on the account (it never leaves the cloud)."""
     provider, key = _open_saved(con, user, kid)
+    if provider == "hopscotch":
+        from . import hopscotch as _hs
+        return _hs.account(key)
     if provider != "openrouter":
         return {"ok": False, "error": "That key isn't an OpenRouter key."}
     hdr = {"Authorization": f"Bearer {key}"}
@@ -878,6 +897,39 @@ def _conversation_id(messages) -> str:
         return hashlib.sha256(json.dumps(messages[:2], sort_keys=True, default=str).encode("utf-8")).hexdigest()[:32]
     except Exception:
         return ""
+
+
+def _hopscotch_call(body: dict, spec: dict, user: dict, t0: float, bd: dict, effort, session: str, side: bool):
+    """One model step on Hopscotch with the caching engine (app/chat/hopscotch.py, measured in agent tool loops):
+    Claude / atlas Qwen get the breakpoints (unless the caller placed its own), GPT / Grok / Gemini a prompt_cache_key
+    for the conversation, everything else plain content; a GPT-5.5+/6 call with tools goes with reasoning off. Refused
+    breakpoints -> the same call without them; a model that can't take tools there -> a plain reason, not a bare 400."""
+    from .. import gateway as _gw
+    from . import hopscotch as _hs
+    model = spec["model"]
+    conv = session or _conversation_id(body.get("messages"))
+
+    def send(b):
+        return _gw._proxy_openai(b, spec["base_url"], model, spec["key"], user["sub"], spec["model_key"], t0, {},
+                                 extra_headers={}, azure=False, api_version="", breakdown=bd, effort=effort, kryex_paid=False)
+
+    marked = _hs.prepare_body(body, model, conv, marks_on=OWNKEY_CACHE, tail=not side)
+    try:
+        try:
+            return send(marked)
+        except HTTPException as e:
+            if not (OWNKEY_CACHE and _hs.wants_marks(model)) or e.status_code not in (400, 404, 502) \
+                    or "cache" not in str(e.detail).lower():
+                raise
+            log.warning("own key: Hopscotch refused cache breakpoints for %s, sent without", model)
+            return send(_hs.prepare_body(body, model, conv, marks_on=False, tail=not side))
+    except HTTPException as e:
+        low = str(e.detail).lower()
+        if (body.get("tools") and _hs.tools_need_no_reasoning(model) and e.status_code in (400, 502)
+                and ("reasoning_effort" in low or "function tools" in low or "gave no reason" in low)):
+            raise HTTPException(400, detail={"code": "own_model_no_tools", "provider": "hopscotch",
+                                             "message": _hs.tools_refused_message(model)})
+        raise
 
 
 def complete(request, body: dict, user: dict, spec: dict, client: str = "chat", surface=None, code: bool = False,
@@ -1033,6 +1085,8 @@ def _send(body: dict, user: dict, spec: dict, effort, ctx: dict):
                 return _gw._proxy_openai(plain, spec["base_url"], spec["model"], spec["key"], user["sub"],
                                          spec["model_key"], t0, {}, extra_headers={}, azure=False, api_version="",
                                          breakdown=bd, effort=effort, kryex_paid=False)
+    if spec["provider"] == "hopscotch" and isinstance(body.get("messages"), list):
+        return _hopscotch_call(body, spec, user, t0, bd, effort, session, side)
     if spec["kind"] == "anthropic":
         return _gw._proxy_anthropic(body, spec["base_url"], spec["model"], spec["key"], ANTHROPIC_VERSION,
                                     user["sub"], spec["model_key"], t0, {}, extra_headers={}, breakdown=bd,
@@ -1057,6 +1111,9 @@ def test_key(provider: str, key: str) -> dict:
         except requests.RequestException:
             return {"ok": False, "error": "OpenRouter didn't answer. Try again in a moment."}
         return {"ok": True} if r.status_code == 200 else {"ok": False, "error": "OpenRouter didn't accept that key."}
+    if provider == "hopscotch":
+        from . import hopscotch as _hs
+        return _hs.check_key(key)
     ids = list_provider_models(provider, key)
     return {"ok": True} if ids else {"ok": False, "error": f"{PROVIDERS[provider][0]} didn't accept that key (or listed no models)."}
 
@@ -1071,6 +1128,8 @@ def list_provider_models(provider: str, key: str) -> list:
     """The provider's own model list, to help the person pick (best effort; never stored)."""
     if provider not in PROVIDERS:
         return []
+    if provider == "hopscotch":
+        return [e["id"] for e in provider_model_entries(provider, key)]
     name, kind, base = PROVIDERS[provider]
     try:
         if kind == "anthropic":
@@ -1086,3 +1145,20 @@ def list_provider_models(provider: str, key: str) -> list:
         return _clean_models(ids)[:50]
     except Exception:
         return []
+
+
+def provider_model_entries(provider: str, key: str) -> list:
+    """The model picker's rich list for a provider whose list needs the key (Hopscotch): name and host, prices,
+    context, tools, vision, prompt caching. [] for every other provider (their picker shows plain ids)."""
+    if str(provider or "").lower() != "hopscotch" or not str(key or "").strip():
+        return []
+    from . import hopscotch as _hs
+    if not _hs.refresh(key):
+        return []
+    return _hs.picker_entries(key)
+
+
+def saved_model_entries(con, user: dict, kid: str) -> list:
+    """provider_model_entries for a key saved to the account (opened here; the browser never has it)."""
+    provider, key = _open_saved(con, user, kid)
+    return provider_model_entries(provider, key)

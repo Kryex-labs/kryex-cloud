@@ -354,11 +354,24 @@ def test_key(body: dict, user: dict = Depends(chat_user)):
 
 @router.post("/v1/chat/keys/models")
 def provider_models(body: dict, user: dict = Depends(chat_user)):
-    """The provider's model list for a key being added (helps picking; the key isn't stored by this call)."""
+    """The provider's model list for a key being added {provider, key}, or for one saved to the account {key_id}
+    (helps picking; nothing is stored by this call). Hopscotch also answers `entries`: the picker's rich list (name
+    and host, prices, context, tools, vision, prompt caching)."""
     if not _ownkey.personal_keys_allowed(user):
         raise HTTPException(403, "Your organization has turned off personal API keys.")
-    return {"models": _ownkey.list_provider_models(str((body or {}).get("provider") or "").lower(),
-                                                   str((body or {}).get("key") or ""))}
+    b = body or {}
+    kid = str(b.get("key_id") or "")
+    if kid:
+        if not _uuid_ok(kid):
+            raise HTTPException(404, "Key not found")
+        with _db() as con:
+            entries = _ownkey.saved_model_entries(con, user, kid)
+        return {"models": [e["id"] for e in entries], "entries": entries}
+    provider, key = str(b.get("provider") or "").lower(), str(b.get("key") or "")
+    entries = _ownkey.provider_model_entries(provider, key)
+    if entries:
+        return {"models": [e["id"] for e in entries], "entries": entries}
+    return {"models": _ownkey.list_provider_models(provider, key)}
 
 
 def _uuid_ok(v: str) -> bool:
@@ -419,8 +432,9 @@ def key_secret(kid: str, request: Request, user: dict = Depends(chat_user)):
 
 @router.get("/v1/chat/keys/{kid}/account")
 def key_account(kid: str, user: dict = Depends(chat_user)):
-    """What OpenRouter says about a key kept on the account -- spend today / this month / in all, its limit, the
-    account's credit -- in the desktop's /models/openrouter-account shape. The key never leaves the cloud."""
+    """What OpenRouter (or Hopscotch) says about a key kept on the account -- spend today / this month / in all, its
+    limit, the account's credit (Hopscotch: also its balance and the exact charges per model for the last 7 days) --
+    in the desktop's /models/openrouter-account shape. The key never leaves the cloud."""
     _ownkey._refuse_if_off(user)
     if not _uuid_ok(kid):
         raise HTTPException(404, "Key not found")

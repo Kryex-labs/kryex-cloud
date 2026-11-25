@@ -1,0 +1,504 @@
+"""Hopscotch (api.hopscotchlabs.ai, Kryex's model partner): one key, ~700 chat models from many hosts behind one
+OpenAI-compatible endpoint. Model ids are "<host>/<model>" (anthropic/claude-sonnet-5-5, openai-main/gpt-4o-mini,
+atlas-cloud/qwen3.6-plus); an id without a host Hopscotch has pinned is refused (400 model_id_not_pinned).
+
+Everything here was measured against the live API on 2026-11-25 (38 models, every family people use):
+
+Prompt caching -- the engine (one strategy per family, each measured in a 4-step agent tool loop, 2026-11-25)
+  * Claude (anthropic/, atlas-cloud/) caches ONLY with Anthropic `cache_control` breakpoints: one on the system prompt
+    (a content block) and one on the newest message -- at MESSAGE level when it's a tool result (atlas-cloud ignores a
+    block-level one there and stopped caching the conversation), block level otherwise. anthropic/ then read all but
+    ~2 tokens of every step's prompt; atlas-cloud read everything up to the previous step. A top-level cache_control
+    is not supported; a one-hour cache (ttl "1h") is refused ("does not meter yet").
+  * Qwen on atlas-cloud (3.5 Plus, 3.6 Plus -- Alibaba's explicit cache) caches only with breakpoints too: none sent ->
+    0 read on every step; marked -> everything before the newest message read.
+  * GPT (any host), Grok, Gemini: automatic, steadier with `prompt_cache_key` = the conversation (Grok without it read
+    the system prompt on one step and 1,152 tokens on the next; with it the whole conversation; Gemini 3 Flash went
+    from nothing to its first ~2k).
+  * DeepSeek V4, Mistral / Codestral / Devstral, Kimi K3, GLM 5.x, Llama 4, MiniMax M3, Nemotron 3: automatic, plain
+    string content. Content arrays made Fireworks refuse the call (400 "Input should be a valid string") and kept
+    Mistral Large from caching; sent plain, both cached.
+  * Never cached, either way: DeepInfra's Claude and Gemini, atlas-cloud's Gemini 3.1 Pro preview.
+  * Every earlier message keeps the same bytes between steps (the same conversion every time), so a step's prefix is
+    the previous step's request.
+Tools
+  * GPT-5.5+ / GPT-6 reasoning models take function tools on the chat endpoint only with reasoning_effort "none"
+    (OpenAI: "use /v1/responses or set reasoning_effort to 'none'"): sent so when a call has tools (GPT-5.6 Terra /
+    Luna, atlas GPT-6 Luna then ran the loop with every step cached). GPT-6 Astra / 6.2 Astra refuse "none" (their
+    tools work only on Hopscotch's /v1/responses), atlas-cloud's GPT-6 Sol / Astra / 6.1 Terra refuse tools outright:
+    a clear message instead of the provider's bare 400.
+Usage
+  * Anthropic hosts answer in Anthropic's shape: prompt_tokens EXCLUDES the cache (25 fresh + cache_read_input_tokens
+    + cache_creation_input_tokens); other hosts send OpenAI's (prompt_tokens includes prompt_tokens_details.cached_tokens,
+    writes in prompt_tokens_details.cache_write_tokens). normalize_usage() makes both OpenAI's, which Kryex reads.
+Cost
+  * GET /v1/models carries each model's rates in thousandths of a dollar per million tokens (input, output, cache read,
+    cache write; "not priced separately" = billed at the input rate). fresh*in + read*cache_read + write*cache_write +
+    out*out reproduced Hopscotch's own charge (/v1/usage) for all 26 models checked, to the millionth of a dollar --
+    so a reply's cost is exact, not an estimate.
+Speed
+  * Through Cloudflare's nearest edge; Hopscotch's gateway adds ~0.6-0.9 s before the model's first byte, and a new
+    connection ~0.65 s more -- calls reuse one kept-alive connection (SESSION).
+"""
+from __future__ import annotations
+
+import hashlib
+import logging
+import re
+import threading
+import time
+
+import requests
+from requests.adapters import HTTPAdapter
+
+BASE = "https://api.hopscotchlabs.ai/v1"
+HOST = "api.hopscotchlabs.ai"
+NAME = "Hopscotch"
+log = logging.getLogger("kryex.chat")
+
+# One kept-alive connection pool for every call to Hopscotch (a new TLS + gateway connection costs ~0.65 s a call).
+SESSION = requests.Session()
+SESSION.mount("https://", HTTPAdapter(pool_connections=4, pool_maxsize=64))
+
+
+def is_hopscotch(base_url) -> bool:
+    return HOST in str(base_url or "").lower()
+
+
+# ── the model list (GET /v1/models needs a key; prices are Hopscotch's list prices, the same for every key) ─────────
+CAT_TTL_S = 6 * 3600
+_CAT = {"at": 0.0, "data": {}}
+_CAT_LOCK = threading.Lock()
+
+
+def _rate(u: dict, key: str):
+    """Dollars per token, or None ('not priced separately', missing)."""
+    v = u.get(key)
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0:
+        return None
+    return float(v) / 1e9                       # thousandths of a dollar per million tokens
+
+
+def _entry(m: dict) -> dict | None:
+    """One chat model as Kryex keeps it, or None (not a chat model, deprecated, shut down)."""
+    if not isinstance(m, dict) or not m.get("id"):
+        return None
+    u = m.get("uniblock") if isinstance(m.get("uniblock"), dict) else {}
+    fams = u.get("endpoint_families") or []
+    if "chat_completions" not in fams or u.get("deprecated_at") or m.get("shutdown_date") or u.get("shutdown_date"):
+        return None
+    caps = u.get("capabilities") if isinstance(u.get("capabilities"), dict) else {}
+    tools = caps.get("tools")
+    mods = u.get("modalities_in") or (m.get("architecture") or {}).get("input_modalities") or []
+    vision = caps.get("vision")
+    if vision not in (True, False):
+        vision = any("image" in str(x).lower() for x in mods) if mods else None
+    speed = u.get("speed_24h") if isinstance(u.get("speed_24h"), list) and len(u.get("speed_24h")) >= 2 else None
+    return {"id": str(m["id"]), "name": str(u.get("display_name") or m.get("name") or m["id"]),
+            "host": str(m["id"]).split("/", 1)[0],
+            "context_window": u.get("context_window_tokens") or m.get("context_length"),
+            "max_output_tokens": u.get("max_output_tokens"),
+            "in": _rate(u, "input_rate_thousandths"), "out": _rate(u, "output_rate_thousandths"),
+            "cache_read": _rate(u, "cache_read_rate_thousandths"), "cache_write": _rate(u, "cache_write_rate_thousandths"),
+            "tools": True if tools in (True, "yes") else (False if tools in (False, "no") else None),
+            "vision": vision,
+            "first_token_ms": speed[0] if speed else None, "tokens_per_s": speed[1] if speed else None}
+
+
+def refresh(key: str, timeout: float = 20) -> dict:
+    """Read the model list with this key and keep it (6 h). {} when Hopscotch can't be reached or refuses the key."""
+    try:
+        r = SESSION.get(f"{BASE}/models", headers={"Authorization": f"Bearer {key}"}, timeout=timeout)
+        if r.status_code != 200:
+            return {}
+        data = {}
+        for m in (r.json() or {}).get("data") or []:
+            e = _entry(m)
+            if e:
+                data[e["id"]] = e
+    except (requests.RequestException, ValueError) as e:
+        log.info("hopscotch: model list not read: %s", type(e).__name__)
+        return {}
+    if data:
+        with _CAT_LOCK:
+            _CAT["data"], _CAT["at"] = data, time.time()
+    return data
+
+
+def catalogue(key: str = "") -> dict:
+    """{model id: entry}. Read again with `key` when older than 6 h (or never read); without a key, what's kept."""
+    if key and (not _CAT["data"] or time.time() - _CAT["at"] > CAT_TTL_S):
+        refresh(key)
+    return _CAT["data"]
+
+
+def model(model_id: str, key: str = "") -> dict | None:
+    return catalogue(key).get(str(model_id or ""))
+
+
+# ── prompt caching ────────────────────────────────────────────────────────────────────────────────────────────────
+# Hosts measured not to cache at all (with or without breakpoints).
+NO_CACHE = ("deepinfra/claude-", "deepinfra/gemini-", "atlas-cloud/gemini-3.1-pro-preview")
+# Families measured caching by themselves on a repeated prefix (any host but the ones above).
+_AUTO = re.compile(r"(gpt-[4-9]|gpt-oss|(^|/)o[1-9]|deepseek|qwen|mistral|codestral|devstral|magistral|kimi|glm|grok|"
+                   r"llama-4|minimax|nemotron|gemini-[3-9][.0-9]*-flash)", re.I)
+# Qwen on Alibaba's own cache (atlas-cloud): breakpoints, like Claude.
+_QWEN_MARKS = re.compile(r"^atlas-cloud/qwen", re.I)
+# Families whose automatic cache follows `prompt_cache_key` (the conversation) to the same server.
+_CACHE_KEY = re.compile(r"(gpt-|(^|/)o[1-9]|grok|gemini)", re.I)
+_MARK = {"type": "ephemeral"}
+
+
+def marks_style(model_id: str) -> str:
+    """'claude' (breakpoints, a tool result marked at message level), 'block' (breakpoints on content blocks: Qwen on
+    atlas-cloud) or '' (no breakpoints: the host caches by itself, or not at all)."""
+    m = str(model_id or "").lower()
+    if m.startswith(NO_CACHE):
+        return ""
+    if "claude" in m:
+        return "claude"
+    if _QWEN_MARKS.search(m):
+        return "block"
+    return ""
+
+
+def wants_marks(model_id: str) -> bool:
+    return bool(marks_style(model_id))
+
+
+def wants_cache_key(model_id: str) -> bool:
+    m = str(model_id or "").lower()
+    return not m.startswith(NO_CACHE) and bool(_CACHE_KEY.search(m))
+
+
+def caching_label(model_id: str, marks_on: bool = True) -> str:
+    """'on' (Kryex adds the breakpoints), 'auto' (the host caches by itself) or 'unknown' (not seen to cache)."""
+    m = str(model_id or "").lower()
+    if m.startswith(NO_CACHE):
+        return "unknown"
+    if wants_marks(m):
+        return "on" if marks_on else "unknown"
+    return "auto" if _AUTO.search(m) else "unknown"
+
+
+def _no_ttl(cc):
+    return {k: v for k, v in cc.items() if k != "ttl"} if isinstance(cc, dict) else cc
+
+
+def _strip_ttl(msg):
+    """A message with any one-hour ttl dropped from its breakpoints (Hopscotch refuses those)."""
+    if not isinstance(msg, dict):
+        return msg
+    if isinstance(msg.get("cache_control"), dict) and "ttl" in msg["cache_control"]:
+        msg = dict(msg, cache_control=_no_ttl(msg["cache_control"]))
+    c = msg.get("content")
+    if isinstance(c, list) and any(isinstance(b, dict) and isinstance(b.get("cache_control"), dict) and "ttl" in b["cache_control"] for b in c):
+        msg = dict(msg, content=[dict(b, cache_control=_no_ttl(b["cache_control"])) if isinstance(b, dict) and "cache_control" in b else b
+                                 for b in c])
+    return msg
+
+
+def _plain(content):
+    """Content without breakpoints: text-only blocks become one string (what every non-Claude host takes); blocks with
+    an image stay blocks, without cache_control."""
+    if not isinstance(content, list):
+        return content
+    if all(isinstance(b, dict) and b.get("type") == "text" for b in content):
+        return "".join(str(b.get("text") or "") for b in content)
+    return [{k: v for k, v in b.items() if k != "cache_control"} if isinstance(b, dict) else b for b in content]
+
+
+def _block_mark(msg: dict):
+    """A copy of the message with a breakpoint on its last text block, or None (nothing to carry one)."""
+    c = msg.get("content")
+    if isinstance(c, str):
+        return dict(msg, content=[{"type": "text", "text": c, "cache_control": dict(_MARK)}]) if c.strip() else None
+    if isinstance(c, list):
+        blocks = list(c)
+        for i in range(len(blocks) - 1, -1, -1):
+            b = blocks[i]
+            if isinstance(b, dict) and b.get("type") == "text" and str(b.get("text") or "").strip():
+                blocks[i] = dict(b, cache_control=dict(_MARK))
+                return dict(msg, content=blocks)
+    return None
+
+
+def add_marks(messages: list, style: str, tail: bool = True) -> list:
+    """Two breakpoints (Anthropic allows four): the system prompt (tools + instructions) and the newest message that
+    can carry one (so the next step reads the whole conversation so far). style 'claude': a tool result is marked at
+    message level. tail=False for one-off calls (a title) whose conversation is never sent again."""
+    out = list(messages or [])
+    if out and isinstance(out[0], dict) and out[0].get("role") == "system":
+        m0 = _block_mark(out[0])
+        if m0:
+            out[0] = m0
+    if tail:
+        for i in range(len(out) - 1, max(0, len(out) - 4), -1):
+            m = out[i]
+            if not isinstance(m, dict) or m.get("role") == "system":
+                continue
+            if style == "claude" and m.get("role") == "tool" and m.get("content"):
+                out[i] = dict(m, cache_control=dict(_MARK))
+                break
+            mm = _block_mark(m)
+            if mm:
+                out[i] = mm
+                break
+    return out
+
+
+def prepare_messages(messages: list, model_id: str, mark=True, tail: bool = True) -> list:
+    """The messages as this model's host caches them best. Breakpoint models (marks_style): Kryex's breakpoints when
+    `mark` is truthy and the caller placed none of its own; a one-hour ttl is always dropped. Everyone else: plain
+    content, no breakpoints. Deterministic (the same conversation gives the same bytes on every step); the input is
+    never modified."""
+    if not isinstance(messages, list):
+        return messages
+    style = marks_style(model_id)
+    if style:
+        out = [_strip_ttl(m) for m in messages]
+        if mark and not _has_marks(out):
+            out = add_marks(out, style, tail=tail)
+        return out
+    out = []
+    for msg in messages:
+        if isinstance(msg, dict):
+            msg = {k: v for k, v in msg.items() if k != "cache_control"}
+            if isinstance(msg.get("content"), list):
+                msg["content"] = _plain(msg["content"])
+        out.append(msg)
+    return out
+
+
+def _has_marks(messages) -> bool:
+    for m in messages or []:
+        if isinstance(m, dict):
+            if "cache_control" in m:
+                return True
+            c = m.get("content")
+            if isinstance(c, list) and any(isinstance(b, dict) and "cache_control" in b for b in c):
+                return True
+    return False
+
+
+def cache_key(conversation: str) -> str:
+    """prompt_cache_key for a conversation: stable, says nothing about it."""
+    return "kx-" + hashlib.sha256(str(conversation).encode("utf-8")).hexdigest()[:32] if conversation else ""
+
+
+# GPT-5.5+ / GPT-6: function tools on the chat endpoint only with reasoning off.
+_TOOLS_NO_REASONING = re.compile(r"(^|/)gpt-(5\.[5-9]|6)", re.I)
+
+
+# Measured refusing function tools on the chat endpoint whatever is sent (2026-11-25): GPT-6 Astra on OpenAI's own host
+# and novita (tools only on /v1/responses), and atlas-cloud's GPT-6 except Luna.
+_TOOLS_REFUSED = re.compile(r"^(openai-main/gpt-6(\.[0-9]+)?-astra|novita/gpt-6(\.[0-9]+)?-astra|atlas-cloud/gpt-6(?!-luna)[.0-9a-z-]*)$", re.I)
+
+
+def tools_refused(model_id: str) -> bool:
+    return bool(_TOOLS_REFUSED.match(str(model_id or "")))
+
+
+def tools_need_no_reasoning(model_id: str) -> bool:
+    return bool(_TOOLS_NO_REASONING.search(str(model_id or "")))
+
+
+def tools_refused_message(model_id: str) -> str:
+    e = model(model_id)
+    name = f"{e['name']} ({e['host']})" if e else model_id
+    return (f"{name} can't use tools through Hopscotch's chat endpoint (OpenAI allows tools there only with reasoning "
+            f"off, and this model or host doesn't take that). Pick another model for this chat: GPT-5.6 Terra, "
+            f"Claude or Qwen work with tools on Hopscotch.")
+
+
+def prepare_body(body: dict, model_id: str, conversation: str = "", marks_on: bool = True, tail: bool = True) -> dict:
+    """The whole request as Hopscotch serves this model best: messages (prepare_messages), prompt_cache_key for the
+    families that follow it, reasoning off for a GPT-5.5+/6 call that brings tools (unless the caller set an effort).
+    A new dict; the input is never modified."""
+    out = dict(body)
+    if isinstance(out.get("messages"), list):
+        out["messages"] = prepare_messages(out["messages"], model_id, mark=marks_on, tail=tail)
+    if conversation and wants_cache_key(model_id) and not out.get("prompt_cache_key"):
+        out["prompt_cache_key"] = cache_key(conversation)
+    if out.get("tools") and tools_need_no_reasoning(model_id) and "reasoning_effort" not in out and "reasoning" not in out:
+        out["reasoning_effort"] = "none"
+    return out
+
+
+# ── usage and cost ────────────────────────────────────────────────────────────────────────────────────────────────
+_ANTHROPIC_USAGE_KEYS = ("cache_read_input_tokens", "cache_creation_input_tokens", "cache_write_1h_input_tokens",
+                         "claude_cache_creation_5_m_tokens", "claude_cache_creation_1_h_tokens")
+
+
+def _int(v) -> int:
+    try:
+        return max(0, int(v or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def normalize_usage(u):
+    """Hopscotch's usage in OpenAI's shape: prompt_tokens = the whole prompt, prompt_tokens_details.cached_tokens =
+    read from the cache, .cache_write_tokens = written. Anthropic-shaped usage (prompt_tokens without the cache) is
+    folded in; the Anthropic-only keys are dropped so nothing downstream counts the cache twice. Non-dicts unchanged."""
+    if not isinstance(u, dict):
+        return u
+    d = dict(u.get("prompt_tokens_details") or {}) if isinstance(u.get("prompt_tokens_details"), dict) else {}
+    anthropic = "cache_read_input_tokens" in u or "cache_creation_input_tokens" in u
+    prompt, out = _int(u.get("prompt_tokens")), _int(u.get("completion_tokens"))
+    if anthropic:
+        read = _int(u.get("cache_read_input_tokens"))
+        write = _int(u.get("cache_creation_input_tokens"))
+        total_in = prompt + read + write
+    else:
+        read = _int(d.get("cached_tokens"))
+        write = _int(d.get("cache_write_tokens")) or _int(u.get("claude_cache_creation_5_m_tokens"))
+        total_in = prompt
+        tot = u.get("total_tokens")
+        # a host that reports the cache outside prompt_tokens without Anthropic's key names: total_tokens tells
+        if isinstance(tot, int) and (read or write) and tot == prompt + out + read + write and prompt < read + write:
+            total_in = prompt + read + write
+    res = {k: v for k, v in u.items() if k not in _ANTHROPIC_USAGE_KEYS}
+    res["prompt_tokens"] = total_in
+    d["cached_tokens"] = min(read, total_in)
+    if write:
+        d["cache_write_tokens"] = min(write, total_in)
+    res["prompt_tokens_details"] = d
+    return res
+
+
+def cost(model_id: str, usage: dict, key: str = "") -> float | None:
+    """Dollars for one call from OpenAI-shaped usage (normalize_usage), at the model's Hopscotch rates -- what Hopscotch
+    charges for it. None when the model or a rate isn't known."""
+    e = model(model_id, key)
+    if not e or e.get("in") is None or e.get("out") is None or not isinstance(usage, dict):
+        return None
+    d = usage.get("prompt_tokens_details") if isinstance(usage.get("prompt_tokens_details"), dict) else {}
+    total_in, out = _int(usage.get("prompt_tokens")), _int(usage.get("completion_tokens"))
+    read, write = min(_int(d.get("cached_tokens")), total_in), _int(d.get("cache_write_tokens"))
+    fresh = max(0, total_in - read - write)
+    cr = e["in"] if e.get("cache_read") is None else e["cache_read"]
+    cw = e["in"] if e.get("cache_write") is None else e["cache_write"]
+    return round(fresh * e["in"] + read * cr + write * cw + out * e["out"], 10)
+
+
+# ── the model picker ──────────────────────────────────────────────────────────────────────────────────────────────
+_FIRST_PARTY = ("anthropic", "openai-main", "google", "google-ai-studio", "deepseek", "mistral", "xai", "moonshot")
+
+
+def _per_m(v) -> str:
+    if v is None:
+        return ""
+    x = v * 1e6                                   # dollars per million tokens: $4, $0.20, $2.50, $0.006
+    if x >= 0.01:
+        s = f"{x:.2f}"
+        return "$" + (s[:-3] if s.endswith(".00") else s)
+    return "$" + (f"{x:.4f}".rstrip("0").rstrip(".") or "0")
+
+
+def picker_entries(key: str = "") -> list:
+    """Chat models for the app's model picker (the desktop's /models/discover shape): {id, label, context_window,
+    max_output_tokens, free, vision, tools, caching, extra: "in $2/M · out $10/M · cached $0.10/M"}, the model's own
+    host first among its namesakes (Claude on anthropic/ before resellers)."""
+    out = []
+    for e in catalogue(key).values():
+        extra = []
+        if e.get("in") is not None:
+            extra.append(f"in {_per_m(e['in'])}/M")
+        if e.get("out") is not None:
+            extra.append(f"out {_per_m(e['out'])}/M")
+        if e.get("cache_read") is not None:
+            extra.append(f"cached {_per_m(e['cache_read'])}/M")
+        cache = caching_label(e["id"])
+        if cache == "unknown" and e["id"].lower().startswith(NO_CACHE):
+            extra.append("no prompt caching")
+        tools = False if tools_refused(e["id"]) else e.get("tools")
+        if tools is False:
+            extra.append("no tools on Hopscotch" if tools_refused(e["id"]) else "no tools")
+        free = (e.get("in") == 0 and e.get("out") == 0) if e.get("in") is not None and e.get("out") is not None else None
+        out.append({"id": e["id"], "label": f"{e['name']} · {e['host']}", "context_window": e.get("context_window"),
+                    "max_output_tokens": e.get("max_output_tokens"), "free": free, "vision": e.get("vision"),
+                    "tools": tools, "caching": cache, "extra": " · ".join(extra),
+                    "_sort": (str(e["name"]).lower(), 0 if e["host"] in _FIRST_PARTY else 1,
+                              0 if cache != "unknown" else 1, e.get("in") if e.get("in") is not None else 1e9)})
+    out.sort(key=lambda x: x["_sort"])
+    for x in out:
+        x.pop("_sort", None)
+    return out
+
+
+# ── the account: what's left, what was spent ──────────────────────────────────────────────────────────────────────
+def check_key(key: str) -> dict:
+    """{ok, error?}: GET /v1/key answers only a working key."""
+    try:
+        r = SESSION.get(f"{BASE}/key", headers={"Authorization": f"Bearer {key}"}, timeout=12)
+    except requests.RequestException:
+        return {"ok": False, "error": "Hopscotch didn't answer. Try again in a moment."}
+    return {"ok": True} if r.status_code == 200 else {"ok": False, "error": "Hopscotch didn't accept that key."}
+
+
+def _num(v):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def account(key: str, days: int = 7) -> dict:
+    """The desktop's /models/openrouter-account shape, from Hopscotch's live figures: the key (spend today / this
+    week / this month / in all, its limit and what's left), the account's balance, and the charges per model for the
+    last `days` days (exact, as Hopscotch bills them). Never includes the key."""
+    hdr = {"Authorization": f"Bearer {key}"}
+    try:
+        r = SESSION.get(f"{BASE}/key", headers=hdr, timeout=12)
+    except requests.RequestException:
+        return {"ok": False, "error": "Hopscotch didn't answer. Try again in a moment."}
+    if r.status_code != 200:
+        return {"ok": False, "error": "Hopscotch didn't accept this key (revoked, or the account is closed). Add it again."}
+    d = (r.json() or {}).get("data") or {}
+    info = {k: d.get(k) for k in ("label", "usage", "usage_daily", "usage_weekly", "usage_monthly", "limit",
+                                   "limit_remaining", "limit_reset", "is_free_tier")}
+    info["label"] = "Hopscotch key"               # Hopscotch's own label is an internal id
+    balance = credits = None
+    try:
+        b = SESSION.get(f"{BASE}/balance", headers=hdr, timeout=12)
+        if b.status_code == 200:
+            bj = b.json() or {}
+            balance = {"available": _num(bj.get("available_balance")), "settled": _num(bj.get("settled_balance")),
+                       "reserved": _num(bj.get("outstanding_reservations")), "currency": bj.get("currency") or "USD"}
+            if balance["available"] is not None:
+                credits = {"total_credits": balance["available"], "total_usage": 0, "balance_only": True}
+    except (requests.RequestException, ValueError):
+        pass
+    by_model = []
+    try:
+        u = SESSION.get(f"{BASE}/usage", headers=hdr, timeout=15)
+        if u.status_code == 200:
+            since = time.strftime("%Y-%m-%d", time.gmtime(time.time() - (days - 1) * 86400))
+            for row in (u.json() or {}).get("data") or []:
+                if str(row.get("day") or "") >= since:
+                    by_model.append({"day": row.get("day"), "model": row.get("model"), "requests": row.get("requests"),
+                                     "tokens": row.get("total_tokens"), "charge": _num(row.get("charge"))})
+            by_model.sort(key=lambda x: (str(x["day"]), x["charge"] or 0), reverse=True)
+    except (requests.RequestException, ValueError):
+        pass
+    return {"ok": True, "provider": "hopscotch", "key": info, "credits": credits, "balance": balance,
+            "usage_by_model": by_model[:200], "checked_at": int(time.time()), "account_saved": True}
+
+
+def warm(key: str) -> None:
+    """Read the model list in the background when it's older than 6 h (or never read): prices for the reply's cost,
+    names and context windows for the lists. Returns at once."""
+    if not key or (_CAT["data"] and time.time() - _CAT["at"] <= CAT_TTL_S) or _WARMING.is_set():
+        return
+    _WARMING.set()
+
+    def run():
+        try:
+            refresh(key)
+        finally:
+            _WARMING.clear()
+    threading.Thread(target=run, name="hopscotch-models", daemon=True).start()
+
+
+_WARMING = threading.Event()

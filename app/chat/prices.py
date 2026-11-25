@@ -75,6 +75,10 @@ def calculated(provider: str, model_id: str, usage: dict, catalogue: dict | None
     writes), or None. Anthropic's 1-hour cache writes cost twice the input price."""
     if not isinstance(usage, dict):
         return None
+    if str(provider or "").strip().lower() == "hopscotch":
+        # Hopscotch sets each model's price itself (its own list, per host): its rates, exactly as it bills them.
+        from . import hopscotch as _hs
+        return _hs.cost(model_id, usage)
     table = _table(catalogue)
     pid = resolve(provider, model_id, table, base_url)
     if not pid:
