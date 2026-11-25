@@ -304,6 +304,39 @@ def connect_openrouter(body: dict, user: dict = Depends(chat_user)):
     return {"ok": True, "key": saved, "models": [f"own:{saved['id']}:{m}" for m in saved["models"]]}
 
 
+@router.post("/v1/chat/keys/openrouter/start")
+def openrouter_start(body: dict, user: dict = Depends(chat_user)):
+    """Begin Connect OpenRouter from the web {origin, back}: {auth_url} for a new tab (or this one). The sign-in waits
+    with the account -- finished from any tab, after signing in again, or offered again on any device if it didn't."""
+    with _db() as con:
+        out = _ownkey.openrouter_start(con, user, (body or {}).get("origin") or "", (body or {}).get("back") or "/chat")
+    return {"ok": True, **out}
+
+
+@router.post("/v1/chat/keys/openrouter/complete")
+def openrouter_complete(body: dict, user: dict = Depends(chat_user)):
+    """Finish it {code, state}: the key is made on the person's OpenRouter account and kept sealed on theirs."""
+    from . import engine as _engine
+    with _db() as con:
+        saved = _ownkey.openrouter_complete(con, user, (body or {}).get("code"), (body or {}).get("state"))
+    _engine.trace("INFO", "openrouter connected", uid=user["sub"], key_id=saved["id"], models=len(saved["models"]), via="pending")
+    return {"ok": True, "key": saved, "models": [f"own:{saved['id']}:{m}" for m in saved["models"]]}
+
+
+@router.post("/v1/chat/keys/openrouter/pending")
+def openrouter_pending(body: dict | None = None, user: dict = Depends(chat_user)):
+    """Is a Connect OpenRouter waiting to finish, and is OpenRouter connected?"""
+    with _db() as con:
+        return {"ok": True, **_ownkey.openrouter_pending(con, user)}
+
+
+@router.post("/v1/chat/keys/openrouter/dismiss")
+def openrouter_dismiss(body: dict | None = None, user: dict = Depends(chat_user)):
+    """'Not now' on an unfinished connection: it isn't offered again (a new Connect starts fresh)."""
+    with _db() as con:
+        return _ownkey.openrouter_dismiss(con, user)
+
+
 @router.post("/v1/chat/keys/test")
 def test_key(body: dict, user: dict = Depends(chat_user)):
     """Does a key work? {key_id} for one saved to the account (opened here), or {provider, key} for one being added.

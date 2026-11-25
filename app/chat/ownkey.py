@@ -640,6 +640,98 @@ def connect_openrouter(con, user: dict, code: str, verifier: str) -> dict:
     return next(k for k in list_keys(con, user["sub"]) if k["id"] == kid)
 
 
+# ── Connect OpenRouter started on the web: the sign-in waiting to finish lives with the account ─────────────────────
+# A new OpenRouter user creates an account and answers OpenRouter's questions first, and often never sees the
+# Authorize page that tab was waiting for (2026-11-25). So the PKCE verifier and state are kept HERE (profiles.settings
+# .openrouter_connect, one at a time): the code that comes back can be finished from any tab, after signing in to Kryex
+# again, or hours later, and every device knows a connection didn't finish and offers it again. The verifier never
+# leaves the server; the state is compared in constant time; finishing clears it.
+OR_AUTH_URL = "https://openrouter.ai/auth"
+OR_PENDING_TTL_S = 24 * 3600
+_WEB_ORIGINS_DEFAULT = "https://app.kryexlabs.com"
+
+
+def _allowed_origin(origin: str) -> str:
+    """The page the person will come back to: Kryex's own web app (KRYEX_WEB_ORIGINS), or a local test page."""
+    o = str(origin or "").strip().rstrip("/")
+    allowed = [x.strip().rstrip("/") for x in os.environ.get("KRYEX_WEB_ORIGINS", _WEB_ORIGINS_DEFAULT).split(",") if x.strip()]
+    if o in allowed or re.fullmatch(r"http://(127\.0\.0\.1|localhost)(:\d{1,5})?", o):
+        return o
+    return allowed[0] if allowed else _WEB_ORIGINS_DEFAULT
+
+
+def _or_pending_get(con, uid: str) -> dict:
+    r = con.run("select coalesce(settings->'openrouter_connect', '{}'::jsonb) from kryex.profiles where user_id = cast(:u as uuid)",
+                u=uid)
+    raw = r[0][0] if r else {}
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw or "{}")
+        except Exception:
+            raw = {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def _or_pending_set(con, uid: str, value: dict) -> None:
+    con.run("""update kryex.profiles
+                  set settings = jsonb_set(coalesce(settings, '{}'::jsonb), '{openrouter_connect}', cast(:v as jsonb))
+                where user_id = cast(:u as uuid)""", v=json.dumps(value), u=uid)
+
+
+def openrouter_start(con, user: dict, origin: str = "", back: str = "/chat") -> dict:
+    """A new sign-in: {auth_url, started_at, expires_at}. Replaces one that didn't finish."""
+    import base64, secrets
+    _refuse_if_off(user)
+    verifier = base64.urlsafe_b64encode(secrets.token_bytes(32)).decode().rstrip("=")
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
+    state = secrets.token_urlsafe(24)
+    back = back if back in ("/chat", "/code") else "/chat"
+    now = int(time.time())
+    _or_pending_set(con, user["sub"], {"state": state, "verifier": verifier, "started": now, "exp": now + OR_PENDING_TTL_S,
+                                       "back": back, "done": 0, "dismissed": 0})
+    from urllib.parse import urlencode
+    url = OR_AUTH_URL + "?" + urlencode({"callback_url": _allowed_origin(origin) + back, "code_challenge": challenge,
+                                         "code_challenge_method": "S256", "state": state, "key_label": "Kryex"})
+    return {"auth_url": url, "started_at": now, "expires_at": now + OR_PENDING_TTL_S}
+
+
+def openrouter_complete(con, user: dict, code: str, state: str) -> dict:
+    """Finish the waiting sign-in with the code OpenRouter sent back (any tab, any time before it expires)."""
+    import hmac
+    p = _or_pending_get(con, user["sub"])
+    state = str(state or "")
+    if (not p.get("state") or not p.get("verifier") or p.get("done")
+            or not hmac.compare_digest(str(p["state"]), state)):
+        raise HTTPException(400, detail={"code": "openrouter_not_pending",
+                                         "message": "That OpenRouter sign-in isn't one Kryex is waiting for. Connect again."})
+    if int(time.time()) > int(p.get("exp") or 0):
+        raise HTTPException(400, detail={"code": "openrouter_code_invalid",
+                                         "message": "That OpenRouter sign-in expired. Connect again."})
+    saved = connect_openrouter(con, user, code, p["verifier"])
+    _or_pending_set(con, user["sub"], {"done": int(time.time()), "key_id": saved["id"], "started": p.get("started") or 0})
+    return saved
+
+
+def openrouter_pending(con, user: dict) -> dict:
+    """{pending: {started_at, expires_at} | None, connected, key_id, connected_at} -- what the app shows on return."""
+    p = _or_pending_get(con, user["sub"])
+    now = int(time.time())
+    rows = con.run("select id from kryex.user_api_keys where user_id = cast(:u as uuid) and provider = 'openrouter' "
+                   "order by created_at desc limit 1", u=user["sub"])
+    waiting = bool(p.get("state") and not p.get("done") and not p.get("dismissed") and now <= int(p.get("exp") or 0))
+    return {"pending": {"started_at": p.get("started") or 0, "expires_at": p.get("exp") or 0} if waiting else None,
+            "connected": bool(rows), "key_id": str(rows[0][0]) if rows else "", "connected_at": p.get("done") or 0}
+
+
+def openrouter_dismiss(con, user: dict) -> dict:
+    p = _or_pending_get(con, user["sub"])
+    if p.get("state") and not p.get("done"):
+        p["dismissed"] = int(time.time())
+        p.pop("verifier", None)
+        _or_pending_set(con, user["sub"], p)
+    return {"ok": True}
+
+
 def openrouter_catalogue_entries() -> list:
     """OpenRouter's public model list as the app's model picker shows it (the desktop's /models/discover entries):
     {id, label, context_window, free, vision, extra: "in $x/tok · out $y/tok"}. No key: the list is public."""
