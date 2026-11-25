@@ -81,16 +81,21 @@ def _rate(u: dict, key: str):
     return float(v) / 1e9                       # thousandths of a dollar per million tokens
 
 
-_WORDS = {"gpt": "GPT", "glm": "GLM", "ai": "AI", "oss": "OSS", "vl": "VL", "moe": "MoE", "it": "IT"}
+_WORDS = {"gpt": "GPT", "glm": "GLM", "ai": "AI", "oss": "OSS", "vl": "VL", "moe": "MoE", "it": "IT",
+          "deepseek": "DeepSeek", "minimax": "MiniMax", "fp8": "FP8", "nvidia": "NVIDIA", "aws": "AWS"}
 
 
 def _pretty(name: str, model_id: str) -> str:
-    """Hopscotch names some models only by their id ("claude-opus-5-5"): make that readable ("Claude Opus 5.5").
-    A real display name is kept as it is."""
-    tail = str(model_id).split("/", 1)[-1]
-    if str(name).lower() != tail.lower() or " " in str(name):
-        return str(name)
-    s = re.sub(r"(?<=\d)-(?=\d)", ".", tail)
+    """Hopscotch names some models only by an id ("claude-opus-5-5", or atlas-cloud's "openai/gpt-6-luna"): make that
+    readable ("Claude Opus 5.5", "GPT-6 Luna") so the same model reads the same on every host. A real display name
+    (with spaces) is kept as it is."""
+    n = str(name or model_id)
+    if ": " in n:                                     # "DeepSeek: DeepSeek V4 Flash" -> "DeepSeek V4 Flash"
+        n = n.split(": ", 1)[1]
+    if " " in n:
+        return n
+    n = n.rsplit("/", 1)[-1]
+    s = re.sub(r"(?<=\d)-(?=\d)", ".", n)
     words = [_WORDS.get(w.lower(), w[:1].upper() + w[1:]) for w in s.split("-") if w]
     if len(words) > 1 and words[0] == "GPT":
         words[:2] = [f"GPT-{words[1]}"]               # GPT-4o Mini, GPT-6 Luna
@@ -415,6 +420,47 @@ def _per_m(v) -> str:
     return "$" + (f"{x:.4f}".rstrip("0").rstrip(".") or "0")
 
 
+# Every model id names the HOST serving it. The same model is often offered by its maker's own servers AND by other
+# companies that resell it (atlas-cloud, deepinfra, eachlabs, novita, baseten, arcee, ...): same model, usually the
+# same price, but different speed and reliability (Hopscotch's own 24 h figures: GPT-6 Luna first word 0.86 s on
+# OpenAI's servers vs 1.85 s on Atlas Cloud's, 378 vs 166 tokens a second). The picker says which is which.
+_HOST_NAMES = {"openai-main": "OpenAI", "anthropic": "Anthropic", "google": "Google", "google-ai-studio": "Google AI Studio",
+               "atlas-cloud": "Atlas Cloud", "deepinfra": "DeepInfra", "eachlabs": "Eachlabs", "baseten": "Baseten",
+               "novita": "Novita", "arcee": "Arcee", "fireworks-ai": "Fireworks", "together": "Together AI",
+               "groq": "Groq", "deepseek": "DeepSeek", "mistral": "Mistral", "xai": "xAI", "moonshot": "Moonshot",
+               "cerebras": "Cerebras", "novita-ai": "Novita AI", "byteplus": "BytePlus", "wandb": "W&B",
+               "relace": "Relace", "wafer": "Wafer"}
+# A host that IS the model's maker, and the maker's model names.
+_MAKER_HOSTS = {"openai-main": re.compile(r"^(gpt-|o[1-9]|chatgpt)", re.I), "anthropic": re.compile(r"claude", re.I),
+                "google": re.compile(r"gemini|gemma", re.I), "google-ai-studio": re.compile(r"gemini|gemma", re.I),
+                "deepseek": re.compile(r"deepseek", re.I), "xai": re.compile(r"grok", re.I),
+                "mistral": re.compile(r"mistral|codestral|devstral|magistral|ministral|pixtral", re.I),
+                "moonshot": re.compile(r"kimi", re.I)}
+
+
+def host_name(host: str) -> str:
+    return _HOST_NAMES.get(host) or str(host).replace("-", " ").title()
+
+
+def official(model_id: str) -> bool:
+    """The model runs on its maker's own servers (openai-main/gpt-6-luna, anthropic/claude-...)."""
+    host, _, name = str(model_id or "").partition("/")
+    pat = _MAKER_HOSTS.get(host)
+    return bool(pat and pat.search(name))
+
+
+def tools_ok(e: dict):
+    """True / False / None: can Kryex use tools with this model here. Kryex turns reasoning off for a GPT-5.5+/6 call
+    with tools (the only way that endpoint takes them -- measured working on GPT-5.6 Luna even where Hopscotch's list
+    says "no"); the ones measured refusing tools anyway are False; otherwise the list's own word."""
+    mid = e.get("id") or ""
+    if tools_refused(mid):
+        return False
+    if tools_need_no_reasoning(mid):
+        return True
+    return e.get("tools")
+
+
 def picker_entries(key: str = "") -> list:
     """Chat models for the app's model picker (the desktop's /models/discover shape): {id, label, context_window,
     max_output_tokens, free, vision, tools, caching, extra: "in $2/M · out $10/M · cached $0.10/M"}, the model's own
@@ -431,15 +477,27 @@ def picker_entries(key: str = "") -> list:
         cache = caching_label(e["id"])
         if cache == "unknown" and e["id"].lower().startswith(NO_CACHE):
             extra.append("no prompt caching")
-        tools = False if tools_refused(e["id"]) else e.get("tools")
+        tools = tools_ok(e)
         if tools is False:
             extra.append("no tools on Hopscotch" if tools_refused(e["id"]) else "no tools")
+        first, tps = e.get("first_token_ms"), e.get("tokens_per_s")
+        speed = []
+        if isinstance(first, (int, float)) and first > 0:
+            speed.append(f"{first / 1000:.1f}s to first word")
+        if isinstance(tps, (int, float)) and tps > 0:
+            speed.append(f"{tps:.0f} tok/s")
+        mine = official(e["id"])
         free = (e.get("in") == 0 and e.get("out") == 0) if e.get("in") is not None and e.get("out") is not None else None
-        out.append({"id": e["id"], "label": f"{e['name']} · {e['host']}", "context_window": e.get("context_window"),
-                    "max_output_tokens": e.get("max_output_tokens"), "free": free, "vision": e.get("vision"),
-                    "tools": tools, "caching": cache, "extra": " · ".join(extra),
-                    "_sort": (str(e["name"]).lower(), 0 if e["host"] in _FIRST_PARTY else 1,
-                              0 if cache != "unknown" else 1, e.get("in") if e.get("in") is not None else 1e9)})
+        out.append({"id": e["id"], "label": f"{e['name']} · {'by' if mine else 'via'} {host_name(e['host'])}",
+                    "context_window": e.get("context_window"), "max_output_tokens": e.get("max_output_tokens"),
+                    "free": free, "vision": e.get("vision"), "tools": tools, "caching": cache, "official": mine,
+                    "host": e["host"], "host_name": host_name(e["host"]),
+                    # the line under the name: Hopscotch's measured speed for this host (the name already says
+                    # "by <maker>" for the maker's own servers or "via <host>" for a reseller); prices on the right
+                    "note": " · ".join(speed), "extra": " · ".join(extra),
+                    "_sort": (str(e["name"]).lower(), 0 if mine else 1, 0 if cache != "unknown" else 1,
+                              first if isinstance(first, (int, float)) and first > 0 else 1e9,
+                              e.get("in") if e.get("in") is not None else 1e9)})
     out.sort(key=lambda x: x["_sort"])
     for x in out:
         x.pop("_sort", None)
