@@ -59,6 +59,8 @@ log = logging.getLogger("kryex.chat")
 # One kept-alive connection pool for every call to Hopscotch (a new TLS + gateway connection costs ~0.65 s a call).
 SESSION = requests.Session()
 SESSION.mount("https://", HTTPAdapter(pool_connections=4, pool_maxsize=64))
+# Hopscotch is behind Cloudflare, which refuses some default client agents (urllib's got a 403, 2026-11-25): name Kryex.
+SESSION.headers["User-Agent"] = "Kryex-Cloud"
 
 
 def is_hopscotch(base_url) -> bool:
@@ -79,6 +81,22 @@ def _rate(u: dict, key: str):
     return float(v) / 1e9                       # thousandths of a dollar per million tokens
 
 
+_WORDS = {"gpt": "GPT", "glm": "GLM", "ai": "AI", "oss": "OSS", "vl": "VL", "moe": "MoE", "it": "IT"}
+
+
+def _pretty(name: str, model_id: str) -> str:
+    """Hopscotch names some models only by their id ("claude-opus-5-5"): make that readable ("Claude Opus 5.5").
+    A real display name is kept as it is."""
+    tail = str(model_id).split("/", 1)[-1]
+    if str(name).lower() != tail.lower() or " " in str(name):
+        return str(name)
+    s = re.sub(r"(?<=\d)-(?=\d)", ".", tail)
+    words = [_WORDS.get(w.lower(), w[:1].upper() + w[1:]) for w in s.split("-") if w]
+    if len(words) > 1 and words[0] == "GPT":
+        words[:2] = [f"GPT-{words[1]}"]               # GPT-4o Mini, GPT-6 Luna
+    return " ".join(words)
+
+
 def _entry(m: dict) -> dict | None:
     """One chat model as Kryex keeps it, or None (not a chat model, deprecated, shut down)."""
     if not isinstance(m, dict) or not m.get("id"):
@@ -94,7 +112,7 @@ def _entry(m: dict) -> dict | None:
     if vision not in (True, False):
         vision = any("image" in str(x).lower() for x in mods) if mods else None
     speed = u.get("speed_24h") if isinstance(u.get("speed_24h"), list) and len(u.get("speed_24h")) >= 2 else None
-    return {"id": str(m["id"]), "name": str(u.get("display_name") or m.get("name") or m["id"]),
+    return {"id": str(m["id"]), "name": _pretty(u.get("display_name") or m.get("name") or m["id"], m["id"]),
             "host": str(m["id"]).split("/", 1)[0],
             "context_window": u.get("context_window_tokens") or m.get("context_length"),
             "max_output_tokens": u.get("max_output_tokens"),
