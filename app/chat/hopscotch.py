@@ -442,7 +442,10 @@ def prepare_body(body: dict, model_id: str, conversation: str = "", marks_on: bo
         out["messages"] = prepare_messages(out["messages"], model_id, mark=marks_on, tail=tail)
     if wants_cache_key(model_id) and not out.get("prompt_cache_key") and isinstance(out.get("messages"), list):
         out["prompt_cache_key"] = group_cache_key(model_id, out["messages"], conversation)
-    if out.get("tools") and tools_need_no_reasoning(model_id) and "reasoning_effort" not in out and "reasoning" not in out:
+    # GPT-5.5+ / 6: reasoning off unless the caller set an effort. With tools it is the only way the chat endpoint takes
+    # them; without, the model thinks unseen (Kryex offers no effort for it and shows no thinking) -- a chat title cost
+    # 4x and took 1.8 s longer for the same words (GPT-6 Luna, 2026-11-25).
+    if tools_need_no_reasoning(model_id) and "reasoning_effort" not in out and "reasoning" not in out:
         out["reasoning_effort"] = "none"
     return out
 
