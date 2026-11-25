@@ -389,6 +389,11 @@ def own_models(con, user: dict) -> list:
             cw = _context_window(k["provider"], m)
             if cw:
                 e["context_window"] = cw
+            if k["provider"] == "hopscotch":
+                from . import hopscotch as _hs
+                _b = _hs.better_for(m)          # the same model on a host that caches / takes tools (the app says so)
+                if _b:
+                    e["better_host"] = _b
             out.append(e)
     return out
 

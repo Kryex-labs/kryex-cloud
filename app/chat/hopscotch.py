@@ -43,7 +43,9 @@ Speed
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
+import os
 import re
 import threading
 import time
@@ -366,8 +368,38 @@ def _has_marks(messages) -> bool:
 
 
 def cache_key(conversation: str) -> str:
-    """prompt_cache_key for a conversation: stable, says nothing about it."""
+    """A key for one conversation (kept for callers that want one); stable, says nothing about it."""
     return "kx-" + hashlib.sha256(str(conversation).encode("utf-8")).hexdigest()[:32] if conversation else ""
+
+
+# prompt_cache_key for MANY people on one key (Kryex Pass) and for one person's many chats. Measured 2026-11-25 on GPT-6
+# Luna, 6 people x 3-step tool conversations on one Hopscotch key, the same ~34k-token system prompt:
+#   a key per conversation      -> a new conversation's first step read 0% from the cache, later steps 99.6%   $0.0211
+#   one key per shared prompt   -> first steps 83% (100% for everyone after the first), later steps 99.6%     $0.0074
+#   no key at all               -> the same as one shared key
+# So the key names the shared prompt (model + the start of the system prompt), not the conversation: everyone's chats
+# reuse the cached instructions and each conversation still reads its own history. OpenAI spreads one key + prefix over
+# more machines above ~15 requests a minute, which lowers hits -- KRYEX_HOPSCOTCH_CACHE_GROUPS > 1 then splits the
+# conversations into that many groups (each conversation always in the same group).
+CACHE_GROUPS = max(1, int(os.environ.get("KRYEX_HOPSCOTCH_CACHE_GROUPS", "1") or 1))
+
+
+def _system_text(messages) -> str:
+    if not isinstance(messages, list) or not messages or not isinstance(messages[0], dict) or messages[0].get("role") != "system":
+        return ""
+    c = messages[0].get("content")
+    if isinstance(c, list):
+        return "".join(str(b.get("text") or "") for b in c if isinstance(b, dict))
+    return str(c or "")
+
+
+def group_cache_key(model_id: str, messages, conversation: str = "") -> str:
+    """prompt_cache_key shared by every conversation that starts with the same instructions on the same model."""
+    shared = hashlib.sha256(f"{model_id}\n{_system_text(messages)[:4000]}".encode("utf-8")).hexdigest()[:24]
+    if CACHE_GROUPS == 1:
+        return f"kx-{shared}"
+    conv = conversation or json.dumps((messages or [])[:2], sort_keys=True, default=str)
+    return f"kx-{shared}-{int(hashlib.sha256(conv.encode('utf-8')).hexdigest(), 16) % CACHE_GROUPS}"
 
 
 # GPT-5.5+ / GPT-6: function tools on the chat endpoint only with reasoning off.
@@ -376,7 +408,7 @@ _TOOLS_NO_REASONING = re.compile(r"(^|/)gpt-(5\.[5-9]|6)", re.I)
 
 # Measured refusing function tools on the chat endpoint whatever is sent (2026-11-25): GPT-6 Astra on OpenAI's own host
 # and novita (tools only on /v1/responses), and atlas-cloud's GPT-6 except Luna.
-_TOOLS_REFUSED = re.compile(r"^(openai-main/gpt-6(\.[0-9]+)?-astra|novita/gpt-6(\.[0-9]+)?-astra|atlas-cloud/gpt-6(?!-luna)[.0-9a-z-]*)$", re.I)
+_TOOLS_REFUSED = re.compile(r"^(openai-main/gpt-6(\.[0-9]+)?-astra|novita/gpt-6(\.[0-9]+)?-astra|atlas-cloud/gpt-6[.0-9a-z-]*)$", re.I)
 
 
 def tools_refused(model_id: str) -> bool:
@@ -403,8 +435,8 @@ def prepare_body(body: dict, model_id: str, conversation: str = "", marks_on: bo
     out = dict(body)
     if isinstance(out.get("messages"), list):
         out["messages"] = prepare_messages(out["messages"], model_id, mark=marks_on, tail=tail)
-    if conversation and wants_cache_key(model_id) and not out.get("prompt_cache_key"):
-        out["prompt_cache_key"] = cache_key(conversation)
+    if wants_cache_key(model_id) and not out.get("prompt_cache_key") and isinstance(out.get("messages"), list):
+        out["prompt_cache_key"] = group_cache_key(model_id, out["messages"], conversation)
     if out.get("tools") and tools_need_no_reasoning(model_id) and "reasoning_effort" not in out and "reasoning" not in out:
         out["reasoning_effort"] = "none"
     return out
@@ -559,12 +591,21 @@ def _recommend(rows: list) -> None:
         if len(g) < 2:
             continue
         priced = [r for r in g if r["_eff"] is not None]
-        if not priced:
+        # Kryex sends tools on every Chat and Code step: a host that refuses them is never the one to pick.
+        usable = [r for r in priced if r.get("tools") is not False] or priced
+        if not usable:
             continue
-        low = min(r["_eff"] for r in priced)
-        near = [r for r in priced if r["_eff"] <= low * 1.05]
+        low = min(r["_eff"] for r in usable)
+        near = [r for r in usable if r["_eff"] <= low * 1.05]
         best = min(near, key=lambda r: (0 if r["official"] else 1, r["_first"] or 1e9, r["_eff"]))
         best["recommended"] = True
+        for r in g:
+            if r is best:
+                continue
+            why = ("no_tools" if r.get("tools") is False else "no_caching" if r["caching"] == "unknown"
+                   else "cost" if r["_eff"] is not None and r["_eff"] >= 1.5 * best["_eff"] else "")
+            if why:
+                r["better"] = {"id": best["id"], "label": best.get("label") or best["id"], "why": why}
         for r in g:
             if r is best:
                 head = "Recommended"
@@ -625,6 +666,20 @@ def picker_entries(key: str = "") -> list:
             x.pop(k, None)
     return out
 
+
+
+_BETTER = {"at": -1.0, "map": {}}
+
+
+def better_for(model_id: str) -> dict | None:
+    """The same model on a host that caches / takes tools / costs far less ({id, label, why}), from the picker's own
+    recommendation; None when this host is the one to use or nothing is known yet. Never reads the model list."""
+    if not _CAT["data"]:
+        return None
+    if _BETTER["at"] != _CAT["at"]:
+        _BETTER["map"] = {e["id"]: e["better"] for e in picker_entries() if e.get("better")}
+        _BETTER["at"] = _CAT["at"]
+    return _BETTER["map"].get(str(model_id or ""))
 
 # ── the account: what's left, what was spent ──────────────────────────────────────────────────────────────────────
 def check_key(key: str) -> dict:

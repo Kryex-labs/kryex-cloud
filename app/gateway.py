@@ -1911,6 +1911,13 @@ def _proxy_openai(body, base_url, upstream_model, api_key, user_id, model_key, t
                   effort=None, kryex_paid=False):
     up_body = _paid_body(body) if kryex_paid else dict(body)
     up_body["model"] = upstream_model
+    if kryex_paid and _hopscotch.is_hopscotch(base_url):
+        # A Kryex model served through Hopscotch (Kryex Pass: everyone on Kryex's one key): the same request shaping
+        # an own Hopscotch key gets in ownkey._hopscotch_call -- the model family's cache breakpoints or shared
+        # prompt_cache_key (every person's chats reuse the cached instructions), plain content for hosts that need it,
+        # reasoning off for a GPT-5.5+/6 step with tools (the only way that endpoint takes tools).
+        up_body = _hopscotch.prepare_body(up_body, upstream_model, conversation=str(body.get("kryex_session") or ""),
+                                          tail=str(body.get("kryex_call") or "") != "side")
     stream = bool(up_body.get("stream"))
     # Every stream asks the provider for its token count: without it the call was booked as prompt-only (a client
     # that leaves include_usage out paid nothing for the answer). The usage chunk goes to a client that didn't ask
