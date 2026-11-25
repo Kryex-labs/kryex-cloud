@@ -598,6 +598,7 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
         last_sig, repeats = None, 0
         fallback_said = False                                  # the "answered by a free model" line, once per turn
         turn_fallback = None                                   # the free stand-in that answered (shown under the reply)
+        turn_credit = None                                     # Kryex's free credit after this turn (app/free_credit.py)
         while True:
             if await run_in_threadpool(_with_db, lambda con: _index.stop_requested(con, uid, cid)):
                 stopped = True
@@ -678,6 +679,10 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
                     try:
                         j = json.loads(data)
                     except Exception:
+                        continue
+                    if isinstance(j.get("kryex_quota"), dict):
+                        if isinstance(j["kryex_quota"].get("credit"), dict):
+                            turn_credit = j["kryex_quota"]["credit"]       # the latest step's: after its cost
                         continue
                     if isinstance(j.get("kryex_fallback"), dict):
                         fb = j["kryex_fallback"]
@@ -935,7 +940,8 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
                 pass
         yield _ev({"type": "done", "aborted": stopped, "conv_id": cid, "model_id": app_model, "msg_id": last_answer,
                    "output_tokens": out_tokens, "steer_applied": steer_applied, "retries": [],
-                   **_cost_fields(money, own_spec), **_answered(turn_fallback)})
+                   **_cost_fields(money, own_spec), **_answered(turn_fallback),
+                   **({"credit": turn_credit} if turn_credit else {})})
         if stopped and rec["outcome"] == "ok":
             rec["outcome"] = "stopped"
     except Exception as e:

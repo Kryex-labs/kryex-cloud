@@ -37,6 +37,7 @@ from . import free_access as _free_access
 from . import free_guard as _free_guard
 from . import client_filter as _client_filter
 from . import brain as _brain
+from . import free_credit as _free_credit
 from .chat import hopscotch as _hopscotch
 
 log = logging.getLogger("kryex.gateway")
@@ -261,6 +262,11 @@ def list_models(user: dict = Depends(license_user)):
                     md = _effort.normalize_level(pm.get("default") or "")
                     allowed, default, reason = _effort_scope(spec, r[10], ml, md, policy_levels, free_levels)
                     effort_pub[r[0]] = _effort.public_spec(spec, allowed, default, reason)
+        try:
+            _cr = _free_credit.settings(con)
+            credit_keys = set(_cr["models"]) if _cr["daily_usd"] > 0 else set()
+        except Exception:
+            credit_keys = set()
     limits = _model_limits([r[0] for r in rows])
     if FREE_CONTEXT_CAP:
         own_cap = 0
@@ -289,6 +295,8 @@ def list_models(user: dict = Depends(license_user)):
                       "display_name": r[1], **limits.get(r[0], {}),
                       **({"inputs": r[8]} if r[8] else {}),
                       **({"effort": effort_pub[r[0]]} if effort_pub.get(r[0]) else {}),
+                      # Draws from Kryex's free credit (dollars a day) instead of a token limit.
+                      **({"free_credit": True} if r[0] in credit_keys and _is_free_model(r[10]) else {}),
                       # Whether Kryex Code can show this model's thinking as it works (the picker says so).
                       "thinking": {"visible": _shows_thinking(r[2], r[9], r[3], r[4])}} for r in rows]}
 
@@ -407,6 +415,11 @@ def usage_limits(user: dict = Depends(license_user)):
     more. Read live on every call (the desktop's Usage page polls it), in two queries."""
     with db() as con:
         snap = _quota.limits_snapshot(con, user["sub"])
+        credit = None
+        try:
+            credit = _free_credit.snapshot(con, user["sub"]) if snap is not None else None
+        except Exception as e:
+            log.info("free credit snapshot skipped: %s", e)
         # Kryex's free plan only (app/free_access.py, app/free_guard.py): why the free models are off, and which are
         # paused today. The state rides on the snapshot's one query; the circuit level is cached per instance.
         free_plan = snap is not None and snap.get("org_id") == _policy.FREE_ORG
@@ -449,8 +462,12 @@ def usage_limits(user: dict = Depends(license_user)):
                  "source": pool["source"], "reset_at": iso(pool["reset_at"])},
         "models": [{"key": m["key"], "display_name": m["display_name"], "scope": m["scope"], "limit": m["limit"],
                     "used": m["used"], "hours": m["hours"], "mode": m["mode"], "reset_at": iso(m["reset_at"]),
-                    "started": m["used"] > 0, **({"topups": topups[m["key"]]} if m["key"] in topups else {})}
+                    "started": m["used"] > 0, **({"topups": topups[m["key"]]} if m["key"] in topups else {}),
+                    # In the free credit: dollars, shown once for all of them in `credit` (no token bar).
+                    **({"scope": "credit", "limit": 0, "used": 0, "started": False}
+                       if credit and m["key"] in credit["models"] else {})}
                    for m in snap["models"]],
+        **({"credit": credit} if credit else {}),
         "pending": snap["pending"],
         # The account doesn't include Kryex's free models: why, and how to keep working (the Usage page shows it).
         **({"free_models_off": no_free} if no_free else {}),
@@ -626,6 +643,14 @@ def _chat_completions(request: Request, body: dict, user: dict):
         quota_info = {"used": st["used"], "limit": st["limit"],
                       "source": {"override": "override", "model": "model", "pool": "tier"}[st["scope"]],
                       "reset_at": st["reset_at"].isoformat()}
+        # Kryex's free credit (app/free_credit.py): a model in it is governed by dollars, not tokens -- its token limit
+        # doesn't apply, and the app gets the credit left with every answer (kryex_quota.credit, after this call's cost).
+        credit = None
+        credit_rule = _free_credit.rule_for(con, model_key) if _is_free_model(model_org) else None
+        if credit_rule:
+            credit = _free_credit.state(con, user_id, credit_rule)
+            st = dict(st, limit=0)
+            quota_info = dict(quota_info, limit=0, credit=credit)
         blocked = None
         if st["limit"] and st["used"] >= st["limit"]:
             # A design partner's plan tops up on its own the moment the limit is reached (app/auto_usage.py), and the
@@ -643,6 +668,8 @@ def _chat_completions(request: Request, body: dict, user: dict):
             names = {r[0]: r[1] for r in _allowed_models(con, user_id)}
             blocked = _quota.blocked_response(con, user_id, model_key, names, list(names), st)
             _limit_reached_extras(con, user, model_key, model_org, st, blocked, names)
+        if credit and _free_credit.spent(credit):
+            blocked = _free_credit.blocked_body(credit, model_key, rows[0][1])
         _free_budget_watch(con)
 
         # Effort level (effort_caps.py). Reasoning fields from the client never reach the upstream
@@ -1510,6 +1537,22 @@ def _upstream_failed(user_id, model_key, t0, breakdown, status, text):
     _model_health.note_failure(db, model_key, user_id, status, text)
 
 
+def _quota_out(quota_info, cost=None, model_key="", tin=0, tout=0, cached=None, cache_write=None):
+    """The kryex_quota block a client gets when an answer ends: the token snapshot as before, and for a model in the
+    free credit the credit left once this call is paid for -- the same figure _record charges (the provider's billed
+    cost, else the model's list price)."""
+    if not quota_info or not isinstance(quota_info.get("credit"), dict):
+        return quota_info
+    c = cost
+    if c is None:
+        try:
+            with db() as con:
+                c = _free_credit.estimate(con, model_key, tin, tout, cached, cache_write)
+        except Exception:
+            c = 0.0
+    return dict(quota_info, credit=_free_credit.after(quota_info["credit"], c))
+
+
 def _record(user_id, model_key, tin, tout, t0, status="ok", bd=None, cached=None, cache_write=None,
             cost=None, cost_source=None, cache_write_1h=None):
     # A call with the person's OWN key (Kryex Chat, app/chat/ownkey.py): their provider bills them; nothing is charged
@@ -1598,7 +1641,15 @@ def _record(user_id, model_key, tin, tout, t0, status="ok", bd=None, cached=None
                     u=user_id, d=date.today(), t=tin+tout)
             # Charge whichever layer governs this model: the user's override, the model's org
             # default, or the overall pool -- never two of them (app/quota.py).
-            _quota.charge(con, user_id, model_key, tin + tout)
+            rule = _free_credit.rule_for(con, model_key)
+            if rule:
+                # A model in the free credit costs the person its dollars (the provider's billed figure, else the list
+                # price) and never tokens from a limit (app/free_credit.py). A call that produced nothing costs nothing.
+                if tin or tout or cost:
+                    _free_credit.charge(con, user_id, cost if cost is not None
+                                        else _free_credit.estimate(con, model_key, tin, tout, cached, cache_write), rule)
+            else:
+                _quota.charge(con, user_id, model_key, tin + tout)
     except Exception as e:
         # Accounting must never break a completion -- but a call that wasn't booked is free usage nobody sees: say so.
         log.warning("usage NOT recorded user=%s model=%s in=%s out=%s status=%s: %s: %s",
@@ -1995,7 +2046,8 @@ def _proxy_openai(body, base_url, upstream_model, api_key, user_id, model_key, t
             data["usage"].update(_own_usage_extra(breakdown, model_key, upstream_model, base_url, data["usage"]))
         data["model"] = model_key         # clients see the Kryex id, not upstream
         if quota_info:
-            data["kryex_quota"] = quota_info
+            data["kryex_quota"] = _quota_out(quota_info, cost, model_key, int(u.get("prompt_tokens") or 0),
+                                             int(u.get("completion_tokens") or 0), _cached_tokens(u))
         if effort:
             data["kryex_effort"] = effort["report"]
         return data
@@ -2068,7 +2120,8 @@ def _proxy_openai(body, base_url, upstream_model, api_key, user_id, model_key, t
                 if line.strip() == b"data: [DONE]":
                     done_seen = True
                     if quota_info:
-                        yield ("data: " + json.dumps({"kryex_quota": quota_info}) + "\n\n").encode()
+                        yield ("data: " + json.dumps({"kryex_quota": _quota_out(quota_info, cost, model_key, tin, tout, cached,
+                                                                               cache_write)}) + "\n\n").encode()
                     if effort:
                         yield _effort_event(effort)
                 yield line + b"\n"
@@ -2077,7 +2130,8 @@ def _proxy_openai(body, base_url, upstream_model, api_key, user_id, model_key, t
                 # and never send the `data: [DONE]` terminator. A spec-compliant client waits for it, so the gateway
                 # supplies it: quota snapshot first, then the terminator.
                 if quota_info:
-                    yield ("data: " + json.dumps({"kryex_quota": quota_info}) + "\n\n").encode()
+                    yield ("data: " + json.dumps({"kryex_quota": _quota_out(quota_info, cost, model_key, tin, tout, cached,
+                                                                           cache_write)}) + "\n\n").encode()
                 if effort:
                     yield _effort_event(effort)
                 yield b"data: [DONE]\n\n"
@@ -2529,7 +2583,7 @@ def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
                                                           "cache_write_1h_tokens": int(_w1 or 0)})
             out["usage"].update(_own_usage_extra(breakdown, model_key, upstream_model, base_url, out["usage"]))
         if quota_info:
-            out["kryex_quota"] = quota_info
+            out["kryex_quota"] = _quota_out(quota_info, None, model_key, tin, tout, cached, wrote)
         if effort:
             out["kryex_effort"] = effort["report"]
         return out
@@ -2637,7 +2691,8 @@ def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
                 yield _usage_chunk(rid, created, model_key, tin, tout, cached,
                                    **({"cache_write": wrote, "cache_write_1h": wrote_1h} if _own else {}), extra=_x)
             if quota_info:
-                yield ("data: " + json.dumps({"kryex_quota": quota_info}) + "\n\n").encode()
+                yield ("data: " + json.dumps({"kryex_quota": _quota_out(quota_info, None, model_key, tin, tout, cached,
+                                                                       wrote)}) + "\n\n").encode()
             if effort:
                 yield _effort_event(effort)
             yield b"data: [DONE]\n\n"
@@ -2892,7 +2947,7 @@ def _proxy_gemini(body, base_url, upstream_model, api_key, user_id, model_key, t
                "usage": {"prompt_tokens": tin, "completion_tokens": tout, "total_tokens": tin + tout}}
         out["usage"].update(_own_usage_extra(breakdown, model_key, upstream_model, base_url, out["usage"]))
         if quota_info:
-            out["kryex_quota"] = quota_info
+            out["kryex_quota"] = _quota_out(quota_info, None, model_key, tin, tout)
         if effort:
             out["kryex_effort"] = effort["report"]
         return out
@@ -2972,7 +3027,7 @@ def _proxy_gemini(body, base_url, upstream_model, api_key, user_id, model_key, t
                                    extra=_own_usage_extra(breakdown, model_key, upstream_model, base_url,
                                                           {"prompt_tokens": tin, "completion_tokens": tout}))
             if quota_info:
-                yield ("data: " + json.dumps({"kryex_quota": quota_info}) + "\n\n").encode()
+                yield ("data: " + json.dumps({"kryex_quota": _quota_out(quota_info, None, model_key, tin, tout)}) + "\n\n").encode()
             if effort:
                 yield _effort_event(effort)
             yield b"data: [DONE]\n\n"

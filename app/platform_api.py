@@ -192,6 +192,34 @@ class EveryoneLimitsBody(BaseModel):
     keep_extras: bool = False          # leave extra tokens staff already gave running until they end
 
 
+class FreeCreditBody(BaseModel):
+    daily_usd: float                   # dollars per person per window; 0 turns the free credit off
+    hours: int = 24                    # the window restores this long after a person's first call in it
+    models: list[str] = []             # Kryex's own model keys that draw from the credit (dollars, not tokens)
+
+
+@router.get("/limits/free-credit", dependencies=[Depends(platform_admin_auth)])
+def free_credit_get():
+    """Kryex's free credit (app/free_credit.py): the amount, the window, which models draw from it, and the models
+    staff can choose from."""
+    from . import free_credit as _fc
+    with db() as con:
+        return {**_fc.settings(con), "available": _fc.kryex_models(con)}
+
+
+@router.post("/limits/free-credit")
+def free_credit_set(body: FreeCreditBody, admin: dict = Depends(platform_admin_auth)):
+    """Set the free credit. Takes effect on the next call (each instance re-reads it within seconds); audited."""
+    from . import free_credit as _fc
+    with db() as con:
+        try:
+            v = _fc.save(con, {"daily_usd": body.daily_usd, "hours": body.hours, "models": body.models},
+                         (admin or {}).get("email", ""))
+        except ValueError as e:
+            raise HTTPException(422, str(e))
+        return {**v, "available": _fc.kryex_models(con)}
+
+
 @router.get("/limits/everyone", dependencies=[Depends(platform_admin_auth)])
 def everyone_limits_get():
     """Kryex's own models: what everyone gets, and every exception to it (app/everyone_limits.py)."""
