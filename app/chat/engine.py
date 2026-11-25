@@ -445,6 +445,13 @@ def error_event(e=None, resp=None, model_id: str = "") -> dict:
     return {"type": "error", "message": str(d)[:800] or "Something went wrong.", "detail": f"HTTP {status}"}
 
 
+def _answered(fb) -> dict:
+    """The model that really answered when a free stand-in did (the app shows it under the reply, not the one picked)."""
+    if not isinstance(fb, dict) or not fb.get("to"):
+        return {}
+    return {"answered_by": str(fb.get("to_id") or fb.get("to"))[:300], "answered_label": str(fb.get("to_label") or fb["to"])[:120]}
+
+
 def failure_event(failure: dict) -> dict:
     """An own-key model that couldn't answer: a `soft_message` carrying the failure card (app/chat/failures.py). The app
     draws the card; an older app shows the same words as a plain reply, never "I hit an error"."""
@@ -590,6 +597,7 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
                        "approved": bool(answer and answer["approved"])})
         last_sig, repeats = None, 0
         fallback_said = False                                  # the "answered by a free model" line, once per turn
+        turn_fallback = None                                   # the free stand-in that answered (shown under the reply)
         while True:
             if await run_in_threadpool(_with_db, lambda con: _index.stop_requested(con, uid, cid)):
                 stopped = True
@@ -673,7 +681,7 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
                         continue
                     if isinstance(j.get("kryex_fallback"), dict):
                         fb = j["kryex_fallback"]
-                        step_fallback = fb
+                        step_fallback = turn_fallback = fb
                         if own_spec and fb.get("to"):
                             # The rest of this turn goes straight to the stand-in (no second refusal per step).
                             own_spec = dict(own_spec, model=str(fb["to"]), model_key=f"own:openrouter:{fb['to']}")
@@ -901,7 +909,7 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
         conv.setdefault("turn_meta", []).append({"msg_id": last_answer or umsg["_id"], "ts": time.time(),
                                                  "duration_ms": int((time.time() - started) * 1000), "model_id": app_model,
                                                  "output_tokens": out_tokens, "input_tokens": in_tokens,
-                                                 **_cost_fields(money, own_spec),
+                                                 **_cost_fields(money, own_spec), **_answered(turn_fallback),
                                                  **({"aborted": True} if stopped else {})})
         await run_in_threadpool(_store.save_conv, uid, cid, conv)
         live["saved"] = True
@@ -927,7 +935,7 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
                 pass
         yield _ev({"type": "done", "aborted": stopped, "conv_id": cid, "model_id": app_model, "msg_id": last_answer,
                    "output_tokens": out_tokens, "steer_applied": steer_applied, "retries": [],
-                   **_cost_fields(money, own_spec)})
+                   **_cost_fields(money, own_spec), **_answered(turn_fallback)})
         if stopped and rec["outcome"] == "ok":
             rec["outcome"] = "stopped"
     except Exception as e:

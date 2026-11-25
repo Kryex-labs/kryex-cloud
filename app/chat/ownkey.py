@@ -379,6 +379,8 @@ def own_models(con, user: dict) -> list:
         if k["provider"] == CUSTOM:
             continue                     # kept for the person's own computers: Kryex's servers never call it
         for m in k["models"]:
+            if k["provider"] == "openrouter" and not openrouter_chat_capable(m, _openrouter_entry(m)):
+                continue                 # a batch-only model saved before they were refused (2026-11-24): never offered
             e = {"id": f"own:{k['id']}:{m}", "name": m, "label": _display_name(k["provider"], m), "provider": k["provider"],
                  "provider_name": k["provider_name"], "own_key": True, "saved": True, "key_hint": k["hint"],
                  "prompt_caching": caching(k["provider"], m), "key_id": k["id"], "account_key_id": k["id"],
