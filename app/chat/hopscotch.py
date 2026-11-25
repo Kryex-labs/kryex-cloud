@@ -324,9 +324,10 @@ def tools_need_no_reasoning(model_id: str) -> bool:
 def tools_refused_message(model_id: str) -> str:
     e = model(model_id)
     name = f"{e['name']} ({e['host']})" if e else model_id
-    return (f"{name} can't use tools through Hopscotch's chat endpoint (OpenAI allows tools there only with reasoning "
-            f"off, and this model or host doesn't take that). Pick another model for this chat: GPT-5.6 Terra, "
-            f"Claude or Qwen work with tools on Hopscotch.")
+    # "doesn't support tools": the words Kryex's failure card (app/chat/failures.py) reads as tools_unsupported.
+    return (f"{name} doesn't support tools through Hopscotch's chat endpoint (OpenAI allows tools there only with "
+            f"reasoning off, and this model or host doesn't take that). Pick another model for this chat: GPT-5.6 "
+            f"Terra, Claude or Qwen work with tools on Hopscotch.")
 
 
 def prepare_body(body: dict, model_id: str, conversation: str = "", marks_on: bool = True, tail: bool = True) -> dict:

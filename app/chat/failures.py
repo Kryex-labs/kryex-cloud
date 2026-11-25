@@ -25,7 +25,7 @@ CREDIT_URLS = {"openrouter": OR_CREDITS_URL, "anthropic": "https://console.anthr
 PROVIDER_NAMES = {"openrouter": "OpenRouter", "anthropic": "Anthropic", "openai": "OpenAI", "gemini": "Google",
                   "google": "Google", "xai": "xAI", "deepseek": "DeepSeek", "mistral": "Mistral", "groq": "Groq",
                   "together": "Together AI", "fireworks": "Fireworks", "cohere": "Cohere", "perplexity": "Perplexity",
-                  "cerebras": "Cerebras", "deepinfra": "DeepInfra", "nvidia": "NVIDIA"}
+                  "cerebras": "Cerebras", "deepinfra": "DeepInfra", "nvidia": "NVIDIA", "hopscotch": "Hopscotch"}
 
 # OpenRouter's own wording (2026-11): "Prompt tokens limit exceeded: 16149 > 7933. To increase, visit
 # https://openrouter.ai/settings/credits and upgrade to a paid account" / "This request requires more credits, or
