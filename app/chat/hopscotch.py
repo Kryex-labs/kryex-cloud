@@ -224,7 +224,12 @@ def price_native(model_id: str, usage: dict, key: str = "") -> float | None:
 
 # ── prompt caching ────────────────────────────────────────────────────────────────────────────────────────────────
 # Hosts measured not to cache at all (with or without breakpoints).
-NO_CACHE = ("deepinfra/claude-", "deepinfra/gemini-", "atlas-cloud/gemini-3.1-pro-preview")
+NO_CACHE = ("deepinfra/claude-", "deepinfra/gemini-", "atlas-cloud/gemini-3.1-pro-preview",
+            # 2026-11-25, the same ~8k-token prefix sent again and again (and a 4-step tool loop): 0% read every
+            # time on these GLM 5.3 Flash hosts (DeepInfra, Fireworks, W&B, Relace and Arcee read 96-99%) and on
+            # Baseten's "-Fast" DeepSeek V4.1 Flash (the plain Baseten one reads 99%).
+            "z-ai/glm-5.3-flash", "baseten/glm-5.3-flash", "atlas-cloud/glm-5.3-flash", "novita/glm-5.3-flash",
+            "novita-ai/glm-5.3-flash", "baseten/deepseek-v4.1-flash-fast", "baseten/deepseek-v4.1-flash-1017-fast")
 # Families measured caching by themselves on a repeated prefix (any host but the ones above).
 _AUTO = re.compile(r"(gpt-[4-9]|gpt-oss|(^|/)o[1-9]|deepseek|qwen|mistral|codestral|devstral|magistral|kimi|glm|grok|"
                    r"llama-4|minimax|nemotron|gemini-[3-9][.0-9]*-flash)", re.I)

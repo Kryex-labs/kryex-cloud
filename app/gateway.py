@@ -2560,7 +2560,8 @@ def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
         last_keepalive = time.time()
         try:
             yield chunk({"role": "assistant"})
-            for line in r.iter_lines(decode_unicode=True):
+            r.encoding = "utf-8"            # SSE is UTF-8 by definition; some hosts leave the charset off and
+            for line in r.iter_lines(decode_unicode=True):   # requests would read them as Latin-1 (garbled Hindi, –)
                 if not line or not line.startswith("data:"):
                     continue
                 try:
@@ -2912,7 +2913,8 @@ def _proxy_gemini(body, base_url, upstream_model, api_key, user_id, model_key, t
         last_keepalive = time.time()
         try:
             yield chunk({"role": "assistant"})
-            for line in r.iter_lines(decode_unicode=True):
+            r.encoding = "utf-8"            # SSE is UTF-8 by definition; some hosts leave the charset off and
+            for line in r.iter_lines(decode_unicode=True):   # requests would read them as Latin-1 (garbled Hindi, –)
                 if not line or not line.startswith("data:"):
                     continue
                 raw = line[5:].strip()
