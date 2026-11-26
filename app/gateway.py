@@ -451,6 +451,16 @@ def usage_limits(user: dict = Depends(license_user)):
                         {m["key"]: m for m in snap["models"] if m["limit"] and m["scope"] != "pool"}, rules=rules)
             except Exception:
                 topups = {}
+        # A personal account (the individual edition, e.g. Kryex's free-users org) has no admin to ask: the Usage page
+        # offers their own key instead of "Ask for more", and shows no reset times (Deepak, 2026-11-26).
+        # A boolean here on purpose: the 429's own_key is a dict (title / text / where) -- different shapes, don't unify.
+        own_key = False
+        if snap is not None:
+            try:
+                from . import editions as _editions
+                own_key = _editions.for_org(con, snap.get("org_id") or "") == _editions.INDIVIDUAL
+            except Exception:
+                own_key = False
     if snap is None:
         raise HTTPException(404, "profile not found")
 
@@ -459,7 +469,7 @@ def usage_limits(user: dict = Depends(license_user)):
 
     pool = snap["pool"]
     return {
-        "ok": True, "tier": snap["tier"], "tokens_today": snap["tokens_today"],
+        "ok": True, "tier": snap["tier"], "tokens_today": snap["tokens_today"], "own_key": own_key,
         "server_time": iso(datetime.now(timezone.utc)),
         "pool": {"limit": pool["limit"], "used": pool["used"], "mode": pool["mode"], "hours": pool["hours"],
                  "source": pool["source"], "reset_at": iso(pool["reset_at"])},
@@ -1194,7 +1204,11 @@ def _limit_reached_extras(con, user: dict, model_key: str, model_org, st: dict, 
         own_key = _editions.for_org(con, org_id) == _editions.INDIVIDUAL
         if own_key:
             blocked["own_key"] = {k: v for k, v in _quota.OWN_KEY.items() if k != "detail"}
-            blocked["detail"] = f'{(blocked.get("detail") or "").rstrip()} {_quota.OWN_KEY["detail"]}'.strip()
+            # No reset time in a personal account's words: their own key is the way on, not waiting (Deepak,
+            # 2026-11-26). "quota exhausted" stays, so every app still reads it as a Kryex limit, not one to retry.
+            import re
+            words = re.sub(r"\s*Resets at [^.]*\.", "", blocked.get("detail") or "")
+            blocked["detail"] = f'{words.rstrip()} {_quota.OWN_KEY["detail"]}'.strip()
         guide = []
         for k, s2 in _quota.states(con, uid, list(names)).items():
             lim = int(s2.get("limit") or 0)
