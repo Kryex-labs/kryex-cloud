@@ -1436,7 +1436,8 @@ def oauth_init(body: OAuthInitBody, request: Request = None):
 
 
 @router.post("/auth/session/init")
-def session_init(request: Request = None, client: str = Query(default=""), bind: str = Query(default="")):
+def session_init(request: Request = None, client: str = Query(default=""), bind: str = Query(default=""),
+                 src: str = Query(default="")):
     """Mints a fresh pending-session `state` with no provider attached yet —
     the desktop calls this ONCE before opening /auth/login, then polls
     /auth/oauth/poll (already fully provider-agnostic: it just waits for
@@ -1449,13 +1450,17 @@ def session_init(request: Request = None, client: str = Query(default=""), bind:
     # they get back, needed to collect the session.
     poll_key = secrets.token_urlsafe(32) if bind == "1" else ""
     # Which app is signing in (migration 087, app/signin_apps.py): a label for staff views, never a permission.
-    from . import signin_apps as _sa, client_filter as _cf
+    from . import signin_apps as _sa, client_filter as _cf, signup_sources as _ss
     app = _sa.label(client, request.headers.get("origin") if request is not None else "")
+    # How someone who came straight to the web app found it (signin.js's first-visit note; migration 088): staff views
+    # only, /auth/login decides with the website's cookie. Never fails the sign-in.
+    note = _ss.app_note(src[:2048]) if src else ""
     with db() as con:
         if _cf.has_column(con, "pending_auth_sessions", "app"):
-            con.run("""insert into kryex.pending_auth_sessions(state, creator_net, poll_key_hash, app)
-                       values (:s, :n, :h, :a)""", s=state, n=_net(_request_ip(request)),
-                    h=hashlib.sha256(poll_key.encode()).hexdigest() if poll_key else "", a=app)
+            with_src = bool(note) and _cf.has_column(con, "pending_auth_sessions", "source")
+            con.run(f"""insert into kryex.pending_auth_sessions(state, creator_net, poll_key_hash, app{', source' if with_src else ''})
+                       values (:s, :n, :h, :a{', cast(:j as jsonb)' if with_src else ''})""", s=state, n=_net(_request_ip(request)),
+                    h=hashlib.sha256(poll_key.encode()).hexdigest() if poll_key else "", a=app, **({"j": note} if with_src else {}))
         else:
             con.run("""insert into kryex.pending_auth_sessions(state, creator_net, poll_key_hash)
                        values (:s, :n, :h)""", s=state, n=_net(_request_ip(request)),

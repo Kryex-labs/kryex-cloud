@@ -1,12 +1,18 @@
 """Where new people come from (migration 088), for Kryex Labs staff: the Sign-ups page and the new sign-up email.
 
-  The Kryex website (kryexlabs.com) and Kryex on the web (app.kryexlabs.com) leave a small first-visit note in a cookie
-  on .kryexlabs.com: kx_src = "r=<referring host>&s=<utm_source>&m=<utm_medium>&c=<utm_campaign>&l=<landing path>&t=<unix>"
+  The Kryex website (kryexlabs.com) leaves a small first-visit note in a cookie on .kryexlabs.com:
+  kx_src = "r=<referring host>&s=<utm_source>&m=<utm_medium>&c=<utm_campaign>&l=<landing path>&t=<unix>"
   -- no IDs, nothing personal. Because auth.kryexlabs.com is on the same parent domain, the person's browser sends it
   when it reaches the sign-in page.
+  Kryex on the web (app.kryexlabs.com) sets no cookie: its sign-in page (kryex-web broker/static/signin.js) sends the
+  same note, for the page the person is on, with the sign-in's start (/auth/session/init?src=...). Before, someone
+  who came straight to the app -- e.g. from a ChatGPT answer -- was "Not recorded".
 
+  app_note(raw)                  /auth/session/init: the web app's note, for the pending sign-in ("" when none).
   capture(con, state, request)   GET /auth/login: the note + the approximate place (the load balancer's geo header,
-                                 same as desktop pairing) onto the pending sign-in. Never raises.
+                                 same as desktop pairing) onto the pending sign-in. The website's cookie wins (it is
+                                 the person's first visit, maybe days ago) unless it only says "direct" and the app
+                                 knows better; "no" to analytics on the website (kx_consent=0) -> nothing. Never raises.
   note(source, app, token)       when the sign-in completes: in the background, after Supabase Auth vouches for the
                                  token, ONE row for a NEW account (created in the last day). Never raises, never blocks.
   classify(referrer, utm_source) "google" | "chatgpt" | "claude" | ... | "direct" | "other" | "unknown"
@@ -26,7 +32,10 @@ from urllib.parse import parse_qs, unquote
 
 log = logging.getLogger("kryex.signup_sources")
 COOKIE = "kx_src"
+CONSENT = "kx_consent"                       # the website's analytics choice: "1" yes, "0" no (.kryexlabs.com)
 NEW_ACCOUNT_S = 24 * 3600
+_NOTE_KEYS = ("referrer", "utm_source", "utm_medium", "utm_campaign", "landing", "first_visit")
+_REAL = ("referrer", "utm_source", "utm_campaign")     # a note that says more than "direct"
 
 LABELS = {
     "google": "Google", "bing": "Bing", "duckduckgo": "DuckDuckGo", "yahoo": "Yahoo", "brave": "Brave Search",
@@ -125,20 +134,59 @@ def _place(request) -> str:
         return ""
 
 
+def _as_dict(v) -> dict:
+    if isinstance(v, dict):
+        return v
+    try:
+        d = json.loads(v) if v else {}
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def app_note(raw: str) -> str:
+    """/auth/session/init?src=...: the web app's note (same shape as the cookie, sanitized the same way) as JSON for
+    the pending sign-in, or "" when there is nothing usable. Never raises."""
+    try:
+        n = parse_cookie(raw)
+        if not n:
+            return ""
+        return json.dumps({**{k: n[k] for k in _NOTE_KEYS if k in n}, "via": "app"})
+    except Exception:
+        return ""
+
+
 def capture(con, state: str, request) -> None:
     """GET /auth/login, from the person's own browser: keep where they came from on the pending sign-in."""
     if not state or request is None:
         return
     try:
-        src = parse_cookie(request.cookies.get(COOKIE, "") if hasattr(request, "cookies") else "")
+        cookies = request.cookies if hasattr(request, "cookies") else {}
+        r = con.run("select source from kryex.pending_auth_sessions where state = :s", s=state)
+        prev = _as_dict(r[0][0]) if r else {}
+        if prev.get("login") or (prev and prev.get("via") != "app"):
+            return                                   # captured already (this page was reloaded): the first one stays
+        app = {k: prev[k] for k in _NOTE_KEYS if k in prev} if prev.get("via") == "app" else {}
+        raw = cookies.get(COOKIE, "")
+        site = parse_cookie(raw)
+        if cookies.get(CONSENT) == "0":
+            src, seen = {}, False                    # said no to analytics on the website: nothing about how they came
+        elif raw and (any(site.get(k) for k in _REAL) or not any(app.get(k) for k in _REAL)):
+            src, seen = site, True                   # the website's first visit ("direct" only when the app has no better)
+        elif app:
+            src, seen = {**app, "via": "app"}, True  # came straight to app.kryexlabs.com
+        else:
+            src, seen = {}, False
         place = _place(request)
         if place:
             src["place"] = place
-        vid = str(request.cookies.get("kx_vid", "") if hasattr(request, "cookies") else "")[:64]
+        vid = str(cookies.get("kx_vid", ""))[:64]
         if re.match(r"^[A-Za-z0-9_-]{16,64}$", vid):
             src["visitor"] = vid                     # the website's analytics cookie (migration 089): visits -> sign-up
-        src["seen"] = bool(request.cookies.get(COOKIE)) if hasattr(request, "cookies") else False
-        con.run("update kryex.pending_auth_sessions set source = cast(:j as jsonb) where state = :s and source is null",
+        src["seen"] = seen
+        src["login"] = True
+        con.run("""update kryex.pending_auth_sessions set source = cast(:j as jsonb)
+                    where state = :s and (source is null or (source->>'via' = 'app' and source->>'login' is null))""",
                 j=json.dumps(src), s=state)
     except Exception as e:
         log.info("sign-up source not captured: %s", e.__class__.__name__)
