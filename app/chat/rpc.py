@@ -1029,8 +1029,25 @@ async def chat_memory_instruct(request, user, p):
     return out
 
 
+async def voice_transcribe(request, user, p):
+    """The mic in the web app (Chat and Code, a computer or a phone): one dictation chunk -> {text}, the desktop's own
+    /code/voice/transcribe_groq answer shape ({text} / {ok: false, error, code}), so the app's words for each failure
+    (quota, not configured, ...) are the same. The same Groq call, pacing and free-plan rules as the desktop app's
+    (app/voice_gateway.transcribe); no machine is involved."""
+    from .. import voice_gateway as _voice
+    try:
+        out = await run_in_threadpool(_voice.transcribe, request, user, p)
+    except HTTPException as e:
+        d = e.detail if isinstance(e.detail, dict) else {}
+        msg = str(d.get("message") or (e.detail if isinstance(e.detail, str) else "") or "Transcription failed")
+        code = str(d.get("code") or ("quota_exceeded" if e.status_code == 429 else "upstream_error"))
+        return _err(e.status_code, msg, code=code)
+    return {"ok": True, "text": str((out or {}).get("text") or "")}
+
+
 ASYNC = {"code/chat": chat, "code/sessions/autotitle": sessions_autotitle, "code/next_prompt": next_prompt,
-         "account/rating": account_rating, "code/chat_memory/instruct": chat_memory_instruct}
+         "account/rating": account_rating, "code/chat_memory/instruct": chat_memory_instruct,
+         "code/voice/transcribe_groq": voice_transcribe}
 # Settings on the web (Account, My requests / reports, Usage, global instructions, the organization's content): the
 # cloud's own answers in the desktop's shapes, so opening Settings in Chat never starts the person's machine.
 from . import account_rpc as _account_rpc  # noqa: E402

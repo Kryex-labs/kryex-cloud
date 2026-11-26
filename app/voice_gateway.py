@@ -163,6 +163,24 @@ def _groq_error_code(status: int, body: dict) -> str:
 @router.post("/v1/voice/transcribe")
 def voice_transcribe(request: Request, body: dict = Body(...), user: dict = Depends(license_user)):
     # A plain (sync) route: FastAPI runs it on a worker thread, so the call to Groq never stalls the server.
+    return transcribe(request, user, body)
+
+
+def _audio_ext(mime: str) -> str:
+    """The file name Groq reads the format from. Safari (iPhone, iPad, Mac) records audio/mp4 (AAC): before 2026-11-26
+    anything not webm/wav was named .ogg, which would have misread it."""
+    m = (mime or "").lower()
+    for key, ext in (("webm", "webm"), ("wav", "wav"), ("mp4", "mp4"), ("m4a", "m4a"), ("aac", "m4a"), ("mpeg", "mp3"),
+                     ("mp3", "mp3"), ("flac", "flac")):
+        if key in m:
+            return ext
+    return "ogg"
+
+
+def transcribe(request: Request, user: dict, body: dict) -> dict:
+    """One dictation chunk -> {text}. The desktop app's /v1/voice/transcribe (its licence) and the web app's Chat / Code
+    (app/chat/rpc.py code/voice/transcribe_groq, signed by the broker: no machine) both come here, so both get the same
+    pacing, free-plan rules (the person's own browser address on the web) and hallucination filter."""
     api_key = os.environ.get("POOL_GROQ_KEY", "")
     if not api_key:
         # Config gap on OUR side — tell the truth rather than a generic 500,
@@ -191,7 +209,7 @@ def voice_transcribe(request: Request, body: dict = Body(...), user: dict = Depe
     except Exception:
         raise HTTPException(400, "audio_b64 is not valid base64")
 
-    ext = "webm" if "webm" in mime else ("wav" if "wav" in mime else "ogg")
+    ext = _audio_ext(mime)
     try:
         resp = _groq_session.post(
             _GROQ_URL,
