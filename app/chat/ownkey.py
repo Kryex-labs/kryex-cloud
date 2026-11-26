@@ -828,9 +828,14 @@ def openrouter_account(con, user: dict, kid: str) -> dict:
     try:
         r = requests.get("https://openrouter.ai/api/v1/key", headers=hdr, timeout=12)
     except requests.RequestException:
-        return {"ok": False, "error": "OpenRouter didn't answer. Try again in a moment."}
+        return {"ok": False, "code": "unreachable", "error": "OpenRouter didn't answer. Try again in a moment."}
+    # code: the app's "Your OpenRouter connection stopped working" note shows only for a refused key, never for
+    # OpenRouter being busy or down (openrouter-note.js checkHealth).
+    if r.status_code in (401, 403):
+        return {"ok": False, "code": "key_refused",
+                "error": "OpenRouter didn't accept this key (revoked, or the account is closed). Connect again."}
     if r.status_code != 200:
-        return {"ok": False, "error": "OpenRouter didn't accept this key (revoked, or the account is closed). Connect again."}
+        return {"ok": False, "code": "unreachable", "error": f"OpenRouter didn't answer properly (HTTP {r.status_code}). Try again in a moment."}
     d = (r.json() or {}).get("data") or {}
     keep = ("label", "usage", "usage_daily", "usage_weekly", "usage_monthly", "limit", "limit_remaining", "limit_reset",
             "is_free_tier")
