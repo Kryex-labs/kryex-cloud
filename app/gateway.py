@@ -1733,10 +1733,19 @@ _TOKEN_LIMIT_PHRASES = (
 # "unavailable right now, pick another model") and the gateway can name models that still work.
 _CAPACITY_MARK = "provider capacity"
 
-# When one of Kryex's own Claude models can't take a call at all (Kryex's provider account refused it, the provider is
-# overloaded or unreachable: a 502 raised before anything was streamed), the call is answered by this model instead --
-# same request, the person's own allowance for it, recorded under it. Off when empty.
-FREE_FALLBACK = os.environ.get("KRYEX_FREE_FALLBACK", "kryex/qwen-qwen3-coder-480b-a35b-instruct").strip()
+# When one of Kryex's own free models can't take a call at all (Kryex's provider account refused it, the provider is
+# overloaded or unreachable: a 502 raised before anything was streamed), the call is answered by the first of these
+# stand-ins the person can use instead -- same request, the person's own allowance for it (its token limit, or their
+# free usage for a model in it), recorded under it. A stand-in on the SAME provider is skipped when that provider refused
+# Kryex's account itself (out of credit, key refused): it would fail the same way. Until 2026-11-26 only Claude had a
+# stand-in (Qwen3 Coder); the free models since (Hopscotch, Bedrock) had none. Off when empty.
+#   KRYEX_FREE_FALLBACKS  comma-separated keys, in order (the older KRYEX_FREE_FALLBACK, when set, goes first)
+_FALLBACKS_DEFAULT = ("kryex/qwen-qwen3-coder-480b-a35b-instruct,kryex/gpt-6-luna,default-organization/gpt-6-luna,"
+                      "kryex/deepseek-v4-1-flash,default-organization/deepseek-v4-1-flash")
+FREE_FALLBACKS = [k for k in dict.fromkeys(
+    x.strip() for x in ([os.environ.get("KRYEX_FREE_FALLBACK", "")]
+                        + os.environ.get("KRYEX_FREE_FALLBACKS", _FALLBACKS_DEFAULT).split(","))) if k]
+FREE_FALLBACK = FREE_FALLBACKS[0] if FREE_FALLBACKS else ""
 FALLBACK_HEADER = "X-Kryex-Fallback"
 # Upstream answers that are the REQUEST's own problem (bad input, too big, unknown model): never re-sent elsewhere.
 _FALLBACK_NEVER = (400, 404, 413, 422)
@@ -1753,68 +1762,118 @@ def _provider_side(err: HTTPException) -> bool:
     return bool(m) and int(m.group(1)) not in _FALLBACK_NEVER
 
 
+def _host_of(base_url: str) -> str:
+    from urllib.parse import urlparse
+    return (urlparse(base_url or "").hostname or "").lower()
+
+
+def _account_refused(err: HTTPException) -> bool:
+    """The provider refused KRYEX's account itself (out of credit / spend cap, or Kryex's key refused): every model on
+    that provider fails the same way, so a stand-in must come from another one."""
+    import re
+    d = str(err.detail or "")
+    return _CAPACITY_MARK in d or bool(re.match(r"Upstream error (401|403)\b", d))
+
+
+def _fallback_ready(con, request, body: dict, user: dict, user_id: str, fk: str, allowed: list):
+    """(prepared stand-in, "") when this person can use `fk` right now, else (None, why not). Never raises."""
+    row = next((r for r in allowed if r[0] == fk), None)
+    if not row or not _is_free_model(row[10]):
+        return None, "not theirs"
+    (_, _, fkind, fbase, fup, fkey, fver, fextra, finputs, fprov, forg) = row
+    if _body_has_images(body) and not _reads_images(finputs):
+        return None, "can't read images"
+    st = _quota.states(con, user_id, [fk])[fk]
+    quota_info = {"used": st["used"], "limit": st["limit"],
+                  "source": {"override": "override", "model": "model", "pool": "tier"}[st["scope"]],
+                  "reset_at": st["reset_at"].isoformat()}
+    rule = _free_credit.rule_for(con, fk)
+    if rule:                                        # in the free usage: dollars govern it, not its token limit
+        credit = _free_credit.state(con, user_id, rule)
+        if _free_credit.spent(credit):
+            return None, "free usage used"
+        quota_info = dict(quota_info, limit=0, credit=credit)
+    elif st["limit"] and st["used"] >= st["limit"]:
+        return None, "limit spent"
+    try:
+        _free_guard.check_call(con, user_id, fk, _free_caller_ip(request, user), FREE_SIDE_MODEL,
+                               {r[0]: r[1] for r in allowed if _is_free_model(r[10])})
+    except HTTPException:
+        return None, "free plan guard"
+    fkey, fextra = _open_model_secrets(con, fk, fkey, fextra)
+    return {"key": fk, "kind": fkind, "base": fbase, "up": fup, "api_key": fkey, "ver": fver, "extra": fextra,
+            "quota": quota_info, "prov": fprov, "org": forg}, ""
+
+
 def _free_fallback(request, body: dict, user: dict, user_id: str, model_key: str, model_org, kind: str,
                    err: HTTPException, requested, bd: dict, show_thinking: bool, brain_ctx=None):
-    """The call answered by FREE_FALLBACK, or None (then the original error goes back exactly as before).
+    """The call answered by the first usable stand-in in FREE_FALLBACKS, or None (then the original error goes back
+    exactly as before).
 
-    Only for Kryex's own Claude models (never an org's or the person's own models: those are theirs to run), only for
-    a 502 (the provider side; a 400 is the request's own problem, a 429 the person's own limit), and only when the
-    fallback is granted to this person, its limit isn't spent, the free plan's guard lets the call through, and it can
-    read the call's images. If the fallback fails too, the original error is what the app sees. Never raises."""
+    Only for Kryex's own free models (never an org's or the person's own models: those are theirs to run), only for a
+    502 (the provider side; a 400 is the request's own problem, a 429 the person's own limit), and only with a stand-in
+    the person can use right now: theirs, its limit / their free usage not spent, the free plan's guard lets it through,
+    it can read the call's images, and -- when the provider refused Kryex's account itself -- on another provider. A
+    stand-in that fails too hands over to the next; if none answers, the original error is what the app sees. Each
+    stand-in is checked only when the one before it couldn't answer. Never raises."""
     try:
-        if err.status_code != 502 or not FREE_FALLBACK or model_key == FREE_FALLBACK or kind != "anthropic":
+        if err.status_code != 502 or not FREE_FALLBACKS or not _provider_side(err) or not _is_free_model(model_org):
             return None
-        if not _provider_side(err):
-            return None
-        if not _is_free_model(model_org):
-            return None
+        account = _account_refused(err)
+        notes = []
         with db() as con:
             allowed = _allowed_models(con, user_id)
-            row = next((r for r in allowed if r[0] == FREE_FALLBACK), None)
-            if not row or not _is_free_model(row[10]):
-                return None
-            (_, _, fkind, fbase, fup, fkey, fver, fextra, finputs, fprov, forg) = row
-            if _body_has_images(body) and not _reads_images(finputs):
-                return None
-            st = _quota.states(con, user_id, [FREE_FALLBACK])[FREE_FALLBACK]
-            if st["limit"] and st["used"] >= st["limit"]:
-                return None
+        failing = next((r for r in allowed if r[0] == model_key), None)
+        failing_host = _host_of(failing[3]) if failing else ""
+        cands = [k for k in FREE_FALLBACKS if k != model_key]
+        # another provider first; the same provider only when it is up but this one model failed (5xx, unreachable)
+        hosts = {r[0]: _host_of(r[3]) for r in allowed}
+        other = [k for k in cands if not failing_host or hosts.get(k) != failing_host]
+        same = [k for k in cands if k not in other]
+        for k in same if account else ():
+            notes.append(f"{k}: same provider, it refused Kryex's account")
+        for fk in other + ([] if account else same):
+            with db() as con:
+                fb, why = _fallback_ready(con, request, body, user, user_id, fk, allowed)
+                if fb:
+                    feffort = _resolve_effort(con, user_id, fk, requested, fb["kind"], fb["prov"], fb["base"], fb["up"], fb["org"])
+            if not fb:
+                notes.append(f"{fk}: {why}")
+                continue
+            log.warning(json.dumps({"severity": "WARNING", "kx_event": "free_model_fallback",
+                                    "message": f"{model_key} couldn't take the call ({str(err.detail)[:160]}); "
+                                               f"answered with {fk}"}))
+            fbody = dict(body, model=fk)
+            t0 = time.time()
+            fbd = {**(bd or {}), "fallback_from": model_key}
             try:
-                _free_guard.check_call(con, user_id, FREE_FALLBACK, _free_caller_ip(request, user), FREE_SIDE_MODEL,
-                                       {r[0]: r[1] for r in allowed if _is_free_model(r[10])})
-            except HTTPException:
-                return None
-            fkey, fextra = _open_model_secrets(con, FREE_FALLBACK, fkey, fextra)
-            feffort = _resolve_effort(con, user_id, FREE_FALLBACK, requested, fkind, fprov, fbase, fup, forg)
-        quota_info = {"used": st["used"], "limit": st["limit"],
-                      "source": {"override": "override", "model": "model", "pool": "tier"}[st["scope"]],
-                      "reset_at": st["reset_at"].isoformat()}
-        fbody = dict(body, model=FREE_FALLBACK)
-        log.warning(json.dumps({"severity": "WARNING", "kx_event": "free_model_fallback",
-                                "message": f"{model_key} couldn't take the call ({str(err.detail)[:160]}); "
-                                           f"answered with {FREE_FALLBACK}"}))
-        t0 = time.time()
-        fbd = {**(bd or {}), "fallback_from": model_key}
-        if fkind == "anthropic":
-            resp = _proxy_anthropic(fbody, fbase, fup, fkey, fver, user_id, FREE_FALLBACK, t0, quota_info,
-                                    extra_headers=fextra, breakdown=fbd, effort=feffort, show_thinking=show_thinking)
-        elif fkind == "gemini":
-            resp = _proxy_gemini(fbody, fbase, fup, fkey, user_id, FREE_FALLBACK, t0, quota_info, extra_headers=fextra,
-                                 breakdown=fbd, effort=feffort, show_thinking=show_thinking)
-        else:
-            resp = _proxy_openai(fbody, fbase, fup, fkey, user_id, FREE_FALLBACK, t0, quota_info, extra_headers=fextra,
-                                 azure=(fkind == "azure-openai"), api_version=fver, breakdown=fbd, effort=feffort,
-                                 kryex_paid=True)
-        # The brain check BEFORE wrapping: a smaller model is exactly where a stripped or made-up tool name shows up.
-        resp = _brain_gate(resp, brain_ctx)
-        mark = {FALLBACK_HEADER: f"{model_key} -> {FREE_FALLBACK}"}
-        if isinstance(resp, (dict, list)):                # a non-streamed answer is returned as data: give it a header
-            return JSONResponse(content=resp, headers=mark)
-        try:
-            resp.headers[FALLBACK_HEADER] = mark[FALLBACK_HEADER]
-        except Exception:
-            pass
-        return resp
+                if fb["kind"] == "anthropic":
+                    resp = _proxy_anthropic(fbody, fb["base"], fb["up"], fb["api_key"], fb["ver"], user_id, fk, t0, fb["quota"],
+                                            extra_headers=fb["extra"], breakdown=fbd, effort=feffort, show_thinking=show_thinking)
+                elif fb["kind"] == "gemini":
+                    resp = _proxy_gemini(fbody, fb["base"], fb["up"], fb["api_key"], user_id, fk, t0, fb["quota"],
+                                         extra_headers=fb["extra"], breakdown=fbd, effort=feffort, show_thinking=show_thinking)
+                else:
+                    resp = _proxy_openai(fbody, fb["base"], fb["up"], fb["api_key"], user_id, fk, t0, fb["quota"],
+                                         extra_headers=fb["extra"], azure=(fb["kind"] == "azure-openai"), api_version=fb["ver"],
+                                         breakdown=fbd, effort=feffort, kryex_paid=True)
+            except HTTPException as e2:
+                notes.append(f"{fk}: failed too ({e2.status_code})")
+                continue
+            # The brain check BEFORE wrapping: a smaller model is exactly where a stripped or made-up tool name shows up.
+            resp = _brain_gate(resp, brain_ctx)
+            mark = {FALLBACK_HEADER: f"{model_key} -> {fk}"}
+            if isinstance(resp, (dict, list)):            # a non-streamed answer is returned as data: give it a header
+                return JSONResponse(content=resp, headers=mark)
+            try:
+                resp.headers[FALLBACK_HEADER] = mark[FALLBACK_HEADER]
+            except Exception:
+                pass
+            return resp
+        # Nobody could stand in: say why in the log, so the next outage is diagnosed from one line.
+        log.warning(json.dumps({"severity": "WARNING", "kx_event": "free_model_fallback_none",
+                                "message": f"{model_key} couldn't take the call and no stand-in could: " + "; ".join(notes)[:600]}))
+        return None
     except Exception as e:
         log.warning("free fallback for %s not used: %s", model_key, str(e)[:200])
         return None

@@ -63,7 +63,7 @@ SYSTEM = (
 STEER_NOTE = ("[The person sent the message below while you were working on their request. Read it now: if it changes "
               "what they want, adjust; if it is a question, answer it; otherwise carry on. Mention briefly that you saw it.]")
 EMPTY_NOTE = ("The model didn't answer this one (it may have declined). Try rephrasing it, or pick another model.")
-FALLBACK_NOTE = "Claude couldn't answer just now, so another Kryex model answered."
+FALLBACK_NOTE = "The model you picked couldn't answer just now, so another Kryex model answered."
 # Retry (the error card's button): the desktop's own note, added only after a finished reply (see turn()).
 RETRY_NOTE = ("[[KRYEX_RETRY]] The previous attempt stopped with an error before it finished. Continue from exactly "
               "where you stopped: don't repeat steps that are already done, and check the current state first if unsure.")
