@@ -2452,14 +2452,16 @@ def _person_models(con, user_id: str, oid: str) -> dict:
     """For the person panel: the models this person can really use now (enabled, and open to their org or granted to
     them), the enabled ones staff could still grant, their free usage in dollars (app/free_credit.py), and their own
     keys with what they spend on them. Never raises: a missing piece is left out."""
-    out = {"usable": [], "grantable": [], "credit": None, "own": {"keys": [], "by_model": [], "spend": {}}}
+    out = {"usable": [], "grantable": [], "model_names": {}, "credit": None, "own": {"keys": [], "by_model": [], "spend": {}}}
     try:
         from . import gateway as _gw
-        out["usable"] = [r[0] for r in _gw._allowed_models(con, user_id)]
-        out["grantable"] = [r[0] for r in con.run(
-            """select key from kryex.gateway_models
-                where enabled and not open_to_all and (org_id = cast(:o as uuid) or org_id is null) order by key""", o=oid)
-            if r[0] not in out["usable"]]
+        for r in _gw._allowed_models(con, user_id):
+            out["usable"].append(r[0]); out["model_names"][r[0]] = r[1] or r[0]
+        for k, name in con.run(
+                """select key, display_name from kryex.gateway_models
+                    where enabled and not open_to_all and (org_id = cast(:o as uuid) or org_id is null) order by key""", o=oid):
+            if k not in out["usable"]:
+                out["grantable"].append(k); out["model_names"][k] = name or k
     except Exception:
         pass
     try:

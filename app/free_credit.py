@@ -153,8 +153,10 @@ def state(con, user_id: str, rule: dict, now=None) -> dict:
         ws, used_raw, extra_raw, daily = (r[0][0], r[0][1], 0, None) if r else (None, None, 0, None)
     used, reset_at = _window((ws, used_raw) if ws is not None else None, rule["hours"], now)
     running = ws is not None and now - ws < timedelta(hours=int(rule["hours"]))
-    return info(used, rule, reset_at, extra=float(extra_raw or 0) if running else 0.0,
-                base=float(daily) if daily is not None else None)
+    out = info(used, rule, reset_at, extra=float(extra_raw or 0) if running else 0.0,
+               base=float(daily) if daily is not None else None)
+    out["own_amount"] = daily is not None          # staff set this person's own daily amount
+    return out
 
 
 def spent(st: dict) -> bool:
@@ -335,4 +337,4 @@ def snapshot(con, user_id: str, now=None) -> dict | None:
             by_model = [{"key": k, "usd": round(float(c or 0), 6), "calls": int(n)} for k, c, n in rows]
     except Exception as e:
         log.info("free credit snapshot by model skipped: %s", e)
-    return {**st, "models": list(s["models"]), "by_model": by_model}
+    return {**st, "models": list(s["models"]), "by_model": by_model, "everyone_usd": float(s["daily_usd"])}
