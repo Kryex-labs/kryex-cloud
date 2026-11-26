@@ -2428,7 +2428,9 @@ def user_quota(user_id: str, admin: dict = Depends(admin_auth)):
             plan = _pg.member_plan(con, user_id)
         except Exception:
             pass
+        person = _person_models(con, user_id, oid)
     return {
+        **person,
         "tier": tier,
         "tier_quota": pool["limit"],
         "tokens_today": global_used[0][0] if global_used else 0,
@@ -2444,6 +2446,87 @@ def user_quota(user_id: str, admin: dict = Depends(admin_auth)):
         "plan": ({"slug": plan["slug"], "name": plan["name"], "models": plan["models"],
                   "free_plan_exempt": plan["free_plan_exempt"]} if plan else None),
     }
+
+
+def _person_models(con, user_id: str, oid: str) -> dict:
+    """For the person panel: the models this person can really use now (enabled, and open to their org or granted to
+    them), the enabled ones staff could still grant, their free usage in dollars (app/free_credit.py), and their own
+    keys with what they spend on them. Never raises: a missing piece is left out."""
+    out = {"usable": [], "grantable": [], "credit": None, "own": {"keys": [], "by_model": [], "spend": {}}}
+    try:
+        from . import gateway as _gw
+        out["usable"] = [r[0] for r in _gw._allowed_models(con, user_id)]
+        out["grantable"] = [r[0] for r in con.run(
+            """select key from kryex.gateway_models
+                where enabled and not open_to_all and (org_id = cast(:o as uuid) or org_id is null) order by key""", o=oid)
+            if r[0] not in out["usable"]]
+    except Exception:
+        pass
+    try:
+        from . import free_credit as _fc
+        c = _fc.snapshot(con, user_id)
+        if c and any(k in c["models"] for k in out["usable"]):
+            out["credit"] = c
+    except Exception:
+        pass
+    try:
+        for prov, label, hint, models, last_used, via, kind in con.run(
+                """select provider, label, hint, models, last_used_at, via, kind from kryex.user_api_keys
+                    where user_id = cast(:u as uuid) order by created_at""", u=user_id):
+            ms = models if isinstance(models, list) else (json.loads(models) if isinstance(models, str) and models.strip()[:1] == "[" else [])
+            out["own"]["keys"].append({"provider": prov or "", "label": label or "", "hint": hint or "", "via": via or "", "kind": kind or "",
+                                       "models": [str((m.get("id") or m.get("model") or "") if isinstance(m, dict) else m) for m in ms][:60],
+                                       "last_used_at": last_used.isoformat() if hasattr(last_used, "isoformat") else last_used})
+    except Exception:
+        pass
+    try:
+        for model, prov, n, usd, last in con.run(
+                """select model, provider, count(*), coalesce(sum(coalesce(cost_usd, calc_cost_usd, 0)), 0), max(ts)
+                     from kryex.own_key_usage where user_id = cast(:u as uuid) and ts > now() - interval '30 days'
+                    group by 1, 2 order by 4 desc, 3 desc limit 50""", u=user_id):
+            out["own"]["by_model"].append({"model": model or "", "provider": prov or "", "calls": int(n), "usd": round(float(usd or 0), 6),
+                                           "last": last.isoformat() if hasattr(last, "isoformat") else last})
+        r = con.run("""select coalesce(sum(case when ts > now() - interval '1 day' then coalesce(cost_usd, calc_cost_usd, 0) end), 0),
+                              coalesce(sum(case when ts > now() - interval '7 days' then coalesce(cost_usd, calc_cost_usd, 0) end), 0),
+                              coalesce(sum(coalesce(cost_usd, calc_cost_usd, 0)), 0)
+                         from kryex.own_key_usage where user_id = cast(:u as uuid) and ts > now() - interval '30 days'""", u=user_id)
+        out["own"]["spend"] = {"day": round(float(r[0][0]), 6), "week": round(float(r[0][1]), 6), "month": round(float(r[0][2]), 6)}
+    except Exception:
+        pass
+    return out
+
+
+class PersonFreeCreditBody(BaseModel):
+    action: str                        # "extra": add `usd` to the running window | "daily": own amount (usd None = everyone's) | "reset"
+    usd: float | None = None
+
+
+@router.post("/users/{user_id}/free-credit")
+def user_free_credit(user_id: str, body: PersonFreeCreditBody, admin: dict = Depends(admin_auth)):
+    """One person's free usage (Kryex's own organizations only): give more for today, set their own daily amount, or
+    start them over. Audited; their next request sees it."""
+    from . import free_credit as _fc
+    with db() as con:
+        oid = _caller_org(con, admin)
+        _assert_user_in_org(con, user_id, oid)
+        if oid not in (_model_policy.FREE_ORG, _model_policy.DEFAULT_ORG):
+            raise HTTPException(403, "Free usage belongs to Kryex's own organizations.")
+        rule = _fc.settings(con)
+        actor = (admin or {}).get("email", "") or (admin or {}).get("sub", "")
+        try:
+            if body.action == "extra":
+                _fc.add_extra(con, user_id, body.usd, rule)
+            elif body.action == "daily":
+                _fc.set_daily(con, user_id, body.usd, actor)
+            elif body.action == "reset":
+                _fc.reset(con, user_id)
+            else:
+                raise HTTPException(422, "action must be extra, daily or reset")
+        except ValueError as e:
+            raise HTTPException(422, f"Amount must be {e}.")
+        _model_policy.audit_event(con, "admin", actor, "free_credit.person_updated",
+                                  {"user_id": user_id, "action": body.action, "usd": body.usd}, org_id=oid)
+        return {"ok": True, "credit": _fc.snapshot(con, user_id)}
 
 
 class QuotaOverrideBody(BaseModel):
