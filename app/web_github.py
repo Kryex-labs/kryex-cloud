@@ -38,7 +38,7 @@ import time
 import anyio
 import requests
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel
 
 log = logging.getLogger("kryex.web_github")
@@ -316,8 +316,11 @@ def _grant_for(who: dict, repo: str) -> dict | None:
     return None
 
 
-def _refuse(status: int, msg: str) -> JSONResponse:
-    return JSONResponse(status_code=status, content={"detail": msg})
+def _refuse(status: int, msg: str) -> PlainTextResponse:
+    """A refusal git SHOWS: git prints a text/plain error body as "remote: <message>" (http.c show_http_message) but
+    drops a JSON one, so until 2026-11-28 the agent saw only "The requested URL returned error: 403" -- asked to move a
+    project into a repo it had just created, it reported failing without knowing it only needed the person's OK."""
+    return PlainTextResponse(msg.rstrip() + "\n", status_code=status)
 
 
 def _bytes_today(uid: str) -> int:
