@@ -50,13 +50,21 @@ def _cid(p: dict) -> str:
     return cid if _index.valid_id(cid) else ""
 
 
+def _fork_parent_id(ff) -> str:
+    """The original's id, as the sidebar's tree reads forked_from (the desktop's rows give the id): the index keeps
+    {conv_id, msg_id, title}; sending that whole object left a fork in Chat flat instead of under its original."""
+    if isinstance(ff, dict):
+        return str(ff.get("conv_id") or "")
+    return str(ff or "")
+
+
 def row_view(r: dict) -> dict:
     """A chat as the sidebar's row (the desktop's _list_convs fields)."""
     return {"id": r["id"], "title": r.get("title") or "New chat", "timestamp": r.get("timestamp") or 0,
             "repo_path": "", "group_repo_path": "", "message_count": r.get("message_count") or 0,
             "pinned": bool(r.get("pinned")), "archived": bool(r.get("archived")), "sandbox_keep": False,
             "imported_from": "", "work_path": "", "parent_id": "", "family_status": "", "family_kind": "",
-            "family_count": 0, "nest_parent": r.get("nest_parent") or "", "forked_from": r.get("forked_from") or "",
+            "family_count": 0, "nest_parent": r.get("nest_parent") or "", "forked_from": _fork_parent_id(r.get("forked_from")),
             "running": bool(r.get("running")), "cloud_chat": True, "origin": r.get("origin") or "chat"}
 
 
@@ -155,8 +163,17 @@ def sessions_peek(user, p):
     last = next((m for m in reversed(conv.get("messages") or []) if m.get("role") == "assistant"
                  and not m.get("_display_only") and _engine._text_of(m.get("content")).strip()), None)
     text = _engine._text_of(last.get("content")) if last else ""
+    # Where it was forked from (the hover card's "Forked from <original>" link) and the question its reply ended on
+    # ("Kryex asked · ..."), as the desktop's own peek gives them.
+    ff = row.get("forked_from") if isinstance(row.get("forked_from"), dict) else {}
+    fork = None
+    if ff.get("conv_id"):
+        orig = _row_or_none(uid, str(ff["conv_id"]))
+        fork = {"id": str(ff["conv_id"]), "title": (orig or {}).get("title") or ff.get("title") or "", "exists": bool(orig)}
+    tail = text.strip().splitlines()[-1].strip() if text.strip() else ""
+    ask = tail if tail.endswith("?") and len(tail) <= 300 else ""
     return {"ok": True, "conv_id": cid, "title": row.get("title") or "", "status": "working" if row.get("running") else "idle",
-            "last_reply": text[-600:], "asks": False}
+            "last_reply": text[-600:], "last_ask": ask, "asks": bool(ask), "parent": None, "forked_from": fork}
 
 
 _THINK = re.compile(r"<think(?:ing)?>.*?(?:</think(?:ing)?>|$)", re.S | re.I)
