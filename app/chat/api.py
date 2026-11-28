@@ -501,9 +501,14 @@ def _clean_import_message(m: dict) -> dict | None:
 
 @router.get("/v1/chat/status")
 def chat_status(user: dict = Depends(chat_user)):
-    """Whether the desktop app's Chat tab uses this service (the same chats as the web). A switch here
-    (KRYEX_CHAT_DESKTOP=on), off by default: a desktop release changes nothing until it is turned on."""
-    return {"desktop": str(os.environ.get("KRYEX_CHAT_DESKTOP") or "").strip().lower() in ("1", "on", "true", "yes")}
+    """Whether the desktop app's Chat tab uses this service (the same chats as the web).
+    desktop       0.2.45 and earlier wait for this (KRYEX_CHAT_DESKTOP=on, off by default; turning it on would make
+                  those builds copy their local chats up, which is no longer wanted -- leave it off)
+    desktop_chat  later builds keep Chat on this service whenever the person is signed in (Deepak, 2026-11-28); only
+                  an explicit false turns that off -- the emergency switch KRYEX_CHAT_DESKTOP_CHAT=off"""
+    on = lambda v: str(v or "").strip().lower() in ("1", "on", "true", "yes")
+    off = str(os.environ.get("KRYEX_CHAT_DESKTOP_CHAT") or "").strip().lower() in ("0", "off", "false", "no")
+    return {"desktop": on(os.environ.get("KRYEX_CHAT_DESKTOP")), "desktop_chat": not off}
 
 
 @router.get("/v1/chat/imported")
