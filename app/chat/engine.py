@@ -61,6 +61,9 @@ SYSTEM = (
     "needs that, suggest Kryex Code (the Code tab), which works in a real project.\n"
     "- Never offer to open a browser or a local address (localhost, 127.0.0.1): nothing runs here. To show a page, "
     "make an artifact; to run their project, point them to the Code tab.\n"
+    "- Write maths, physics and chemistry formulas in LaTeX so they show as formulas: $...$ inline, $$...$$ on its own "
+    "line, \\ce{...} for chemical formulas and reactions (for example $\\ce{2H2 + O2 -> 2H2O}$). Not inside code "
+    "blocks unless they asked for the source.\n"
 )
 STEER_NOTE = ("[The person sent the message below while you were working on their request. Read it now: if it changes "
               "what they want, adjust; if it is a question, answer it; otherwise carry on. Mention briefly that you saw it.]")
