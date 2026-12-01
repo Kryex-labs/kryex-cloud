@@ -1595,6 +1595,17 @@ def _record(user_id, model_key, tin, tout, t0, status="ok", bd=None, cached=None
         with db() as con:
             ms = int((time.time()-t0)*1000)
             done = False
+            # A model in the free credit: what this call costs the person (the provider's billed figure, else the
+            # list price) -- the SAME figure goes on the call's row and comes off their free usage. Before 2026-12-01
+            # a call with no billed cost (Anthropic's Claude) was charged but its row kept no cost, so the Usage page
+            # showed "Claude Haiku 5.5 $0.00" while the free usage went down.
+            rule = _free_credit.rule_for(con, model_key)
+            charge_cost = None
+            if rule and (tin or tout or cost):
+                charge_cost = cost if cost is not None else _free_credit.estimate(con, model_key, tin, tout, cached, cache_write)
+            row_cost, row_source = cost, cost_source
+            if row_cost is None and charge_cost is not None:
+                row_cost, row_source = round(float(charge_cost), 10), "list_price"
             # Which app made the call (and, when it said, Chat or Code): migration 086, app/client_filter.py. The chat
             # handler puts them in the breakdown it already passes to every _record call.
             via_client, via_surface = (bd or {}).get("client"), (bd or {}).get("surface")
@@ -1608,12 +1619,12 @@ def _record(user_id, model_key, tin, tout, t0, status="ok", bd=None, cached=None
                                values (:u,:m,:i,:o,:ms,:s,:sp,:st,:mt,:tc,:tw,:w1,:cu,:cs,:cl,:sf)""",
                             u=user_id, m=model_key, i=tin, o=tout, ms=ms, s=status,
                             sp=(bd or {}).get("sys"), st=(bd or {}).get("tools"), mt=(bd or {}).get("mcp"),
-                            tc=tc, tw=cache_write, w1=cache_write_1h, cu=cost, cs=cost_source,
+                            tc=tc, tw=cache_write, w1=cache_write_1h, cu=row_cost, cs=row_source,
                             cl=via_client, sf=via_surface)
                     done = True
                 except Exception:
                     pass   # migration 086 not applied yet: record the call exactly as before below
-            if not done and (cost is not None or cache_write_1h is not None):
+            if not done and (row_cost is not None or cache_write_1h is not None):
                 try:
                     con.run("""insert into kryex.gateway_usage
                                  (user_id, model, tokens_in, tokens_out, duration_ms, status,
@@ -1622,7 +1633,7 @@ def _record(user_id, model_key, tin, tout, t0, status="ok", bd=None, cached=None
                                values (:u,:m,:i,:o,:ms,:s,:sp,:st,:mt,:tc,:tw,:w1,:cu,:cs)""",
                             u=user_id, m=model_key, i=tin, o=tout, ms=ms, s=status,
                             sp=(bd or {}).get("sys"), st=(bd or {}).get("tools"), mt=(bd or {}).get("mcp"),
-                            tc=cached, tw=cache_write, w1=cache_write_1h, cu=cost, cs=cost_source)
+                            tc=cached, tw=cache_write, w1=cache_write_1h, cu=row_cost, cs=row_source)
                     done = True
                 except Exception:
                     pass   # migrations 055/056 not applied yet: record the call in an older shape below
@@ -1670,13 +1681,11 @@ def _record(user_id, model_key, tin, tout, t0, status="ok", bd=None, cached=None
                     u=user_id, d=date.today(), t=tin+tout)
             # Charge whichever layer governs this model: the user's override, the model's org
             # default, or the overall pool -- never two of them (app/quota.py).
-            rule = _free_credit.rule_for(con, model_key)
             if rule:
                 # A model in the free credit costs the person its dollars (the provider's billed figure, else the list
                 # price) and never tokens from a limit (app/free_credit.py). A call that produced nothing costs nothing.
-                if tin or tout or cost:
-                    _free_credit.charge(con, user_id, cost if cost is not None
-                                        else _free_credit.estimate(con, model_key, tin, tout, cached, cache_write), rule)
+                if charge_cost is not None:
+                    _free_credit.charge(con, user_id, charge_cost, rule)
             else:
                 _quota.charge(con, user_id, model_key, tin + tout)
     except Exception as e:
@@ -1817,6 +1826,65 @@ def _fallback_ready(con, request, body: dict, user: dict, user_id: str, fk: str,
             "quota": quota_info, "prov": fprov, "org": forg}, ""
 
 
+def _answer_with(fb: dict, fk: str, fbody: dict, user_id: str, t0: float, fbd: dict, feffort, show_thinking: bool):
+    """One call to a ready stand-in (_fallback_ready's dict): recorded and charged as that model."""
+    if fb["kind"] == "anthropic":
+        return _proxy_anthropic(fbody, fb["base"], fb["up"], fb["api_key"], fb["ver"], user_id, fk, t0, fb["quota"],
+                                extra_headers=fb["extra"], breakdown=fbd, effort=feffort, show_thinking=show_thinking)
+    if fb["kind"] == "gemini":
+        return _proxy_gemini(fbody, fb["base"], fb["up"], fb["api_key"], user_id, fk, t0, fb["quota"],
+                             extra_headers=fb["extra"], breakdown=fbd, effort=feffort, show_thinking=show_thinking)
+    return _proxy_openai(fbody, fb["base"], fb["up"], fb["api_key"], user_id, fk, t0, fb["quota"],
+                         extra_headers=fb["extra"], azure=(fb["kind"] == "azure-openai"), api_version=fb["ver"],
+                         breakdown=fbd, effort=feffort, kryex_paid=True)
+
+
+# The standard chat-completions fields a Kryex model is sent when it answers for the person's own-key call (that body may
+# carry provider-specific extras, e.g. OpenRouter's, that Kryex's providers refuse).
+_STAND_IN_FIELDS = ("messages", "tools", "tool_choice", "stream", "stream_options", "max_tokens", "max_completion_tokens",
+                    "temperature", "top_p", "stop", "response_format", "parallel_tool_calls", "seed")
+
+
+def own_key_kryex_stand_in(request, body: dict, user: dict, requested, bd: dict, show_thinking: bool):
+    """An own-key OpenRouter call nothing on OpenRouter could answer (today's free OpenRouter requests used up, or every
+    free stand-in failed too): one of Kryex's own free models answers instead, when the person can use one right now --
+    the same checks as any Kryex stand-in (_fallback_ready: theirs, their free usage / its limit not spent, the free
+    plan's guard, it reads the call's images), in FREE_FALLBACKS order, recorded and charged as that model (the person's
+    daily free usage). Deepak, 2026-12-01: "switch to Kryex's own free models if they have usage left, instead of failing
+    again and again". (answer, model key, display name) or None. Never raises."""
+    user_id = user["sub"]
+    try:
+        if not FREE_FALLBACKS:
+            return None
+        with db() as con:
+            allowed = _allowed_models(con, user_id)
+        names = {r[0]: r[1] for r in allowed}
+        fbody0 = {k: body[k] for k in _STAND_IN_FIELDS if k in body}
+        notes = []
+        for fk in FREE_FALLBACKS:
+            with db() as con:
+                fb, why = _fallback_ready(con, request, fbody0, user, user_id, fk, allowed)
+                if fb:
+                    feffort = _resolve_effort(con, user_id, fk, requested, fb["kind"], fb["prov"], fb["base"], fb["up"], fb["org"])
+            if not fb:
+                notes.append(f"{fk}: {why}")
+                continue
+            try:
+                resp = _answer_with(fb, fk, dict(fbody0, model=fk), user_id, time.time(),
+                                    {**(bd or {}), "fallback_from": "own_key"}, feffort, show_thinking)
+            except HTTPException as e2:
+                notes.append(f"{fk}: failed too ({e2.status_code})")
+                continue
+            log.warning(json.dumps({"severity": "WARNING", "kx_event": "own_key_kryex_stand_in",
+                                    "message": f"own-key call nothing on OpenRouter could answer: answered with {fk}"}))
+            return resp, fk, names.get(fk) or fk
+        log.info("own-key Kryex stand-in: none usable (%s)", "; ".join(notes)[:400])
+        return None
+    except Exception as e:
+        log.warning("own-key Kryex stand-in not used: %s", str(e)[:200])
+        return None
+
+
 def _free_fallback(request, body: dict, user: dict, user_id: str, model_key: str, model_org, kind: str,
                    err: HTTPException, requested, bd: dict, show_thinking: bool, brain_ctx=None):
     """The call answered by the first usable stand-in in FREE_FALLBACKS, or None (then the original error goes back
@@ -1859,16 +1927,7 @@ def _free_fallback(request, body: dict, user: dict, user_id: str, model_key: str
             t0 = time.time()
             fbd = {**(bd or {}), "fallback_from": model_key}
             try:
-                if fb["kind"] == "anthropic":
-                    resp = _proxy_anthropic(fbody, fb["base"], fb["up"], fb["api_key"], fb["ver"], user_id, fk, t0, fb["quota"],
-                                            extra_headers=fb["extra"], breakdown=fbd, effort=feffort, show_thinking=show_thinking)
-                elif fb["kind"] == "gemini":
-                    resp = _proxy_gemini(fbody, fb["base"], fb["up"], fb["api_key"], user_id, fk, t0, fb["quota"],
-                                         extra_headers=fb["extra"], breakdown=fbd, effort=feffort, show_thinking=show_thinking)
-                else:
-                    resp = _proxy_openai(fbody, fb["base"], fb["up"], fb["api_key"], user_id, fk, t0, fb["quota"],
-                                         extra_headers=fb["extra"], azure=(fb["kind"] == "azure-openai"), api_version=fb["ver"],
-                                         breakdown=fbd, effort=feffort, kryex_paid=True)
+                resp = _answer_with(fb, fk, fbody, user_id, t0, fbd, feffort, show_thinking)
             except HTTPException as e2:
                 notes.append(f"{fk}: failed too ({e2.status_code})")
                 continue

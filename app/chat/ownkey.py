@@ -1016,36 +1016,68 @@ def complete(request, body: dict, user: dict, spec: dict, client: str = "chat", 
         status, said = _failures.exc_upstream(e)
         kind = _failures.kind_of(status, said)
         cat = _catalogue_now()
-        if not _failures.fallback_ok(kind, spec["model"], cat.get(spec["model"])):
+        if kind == "busy" and _failures.is_free_model(spec["model"], cat.get(spec["model"])):
+            _failures.note_busy(spec["model"])                # rests a while before it stands in for anything
+        # Today's free OpenRouter requests used up: every OpenRouter free model shares that limit, so none of them can
+        # stand in -- but one of Kryex's own free models can (below).
+        free_day = kind == "free_daily_limit"
+        if not free_day and not _failures.fallback_ok(kind, spec["model"], cat.get(spec["model"])):
             raise
-        picked = []
-        if spec.get("key_id"):
-            with db() as con:
-                picked = _key_models(con, user["sub"], spec["key_id"])
-        alts = _failures.free_alternatives(cat, picked, exclude=(spec["model"],), needs_tools=bool(body.get("tools")))
-        tried = []
-        for alt in alts[:_failures.FALLBACK_TRIES]:
-            alt_spec = dict(spec, model=alt["model"], model_key=f"own:openrouter:{alt['model']}")
-            with db() as con:
-                alt_effort = _gw._resolve_own_effort(con, user["sub"], alt_spec["model_key"], requested, spec["kind"],
-                                                     spec["provider"], spec["base_url"], alt["model"])
-            try:
-                resp = _send(body, user, alt_spec, alt_effort, ctx)
-            except HTTPException as e2:
-                st2, said2 = _failures.exc_upstream(e2)
-                k2 = _failures.kind_of(st2, said2)
-                tried.append({"model": alt["model"], "label": alt["label"], "kind": k2})
-                if k2 in _failures.TRY_NEXT:
-                    continue
-                break
-            log.info("own key: %s refused (%s), answered by free %s", spec["model"], kind, alt["model"])
-            info = {"reason": kind, "from": spec["model"],
-                    "from_label": _failures.short_name(_display_name("openrouter", spec["model"]), spec["model"]),
-                    "to": alt["model"], "to_label": alt["label"], "to_id": (f"own:{spec['key_id']}:{alt['model']}" if spec.get("key_id")
-                              else f"byo:openrouter:{alt['model']}"),
-                    "picked": bool(alt.get("picked")),
-                    "credit_url": _failures.CREDIT_URLS.get("openrouter") if kind in _failures.FALLBACK_FROM_PAID else None}
-            info["message"] = _failures.fallback_note(kind, info["from_label"], info["to_label"])
+        uid = user["sub"]
+        from_label = _failures.short_name(_display_name("openrouter", spec["model"]), spec["model"])
+        tried, alts = [], []
+        if not free_day:
+            picked = []
+            if spec.get("key_id"):
+                with db() as con:
+                    picked = _key_models(con, uid, spec["key_id"])
+            # Images only to a model that reads them; the stand-in that last answered for this person first; a model
+            # that just said it was busy last (failures.py, 2026-12-01).
+            alts = _failures.free_alternatives(cat, picked, exclude=(spec["model"],), needs_tools=bool(body.get("tools")),
+                                               needs_images=_gw._body_has_images(body), prefer=_failures.last_good(uid),
+                                               resting_models=_failures.resting())
+            for alt in alts[:_failures.FALLBACK_TRIES]:
+                alt_spec = dict(spec, model=alt["model"], model_key=f"own:openrouter:{alt['model']}")
+                with db() as con:
+                    alt_effort = _gw._resolve_own_effort(con, uid, alt_spec["model_key"], requested, spec["kind"],
+                                                         spec["provider"], spec["base_url"], alt["model"])
+                try:
+                    resp = _send(body, user, alt_spec, alt_effort, ctx)
+                except HTTPException as e2:
+                    st2, said2 = _failures.exc_upstream(e2)
+                    k2 = _failures.kind_of(st2, said2)
+                    tried.append({"model": alt["model"], "label": alt["label"], "kind": k2})
+                    if k2 == "busy":
+                        _failures.note_busy(alt["model"])
+                    if k2 == "free_daily_limit":
+                        free_day = True                       # the rest share it: stop asking OpenRouter
+                        break
+                    if k2 in _failures.TRY_NEXT:
+                        continue
+                    break
+                _failures.note_good(uid, alt["model"])
+                log.info("own key: %s refused (%s), answered by free %s", spec["model"], kind, alt["model"])
+                info = {"reason": kind, "from": spec["model"], "from_label": from_label,
+                        "to": alt["model"], "to_label": alt["label"], "to_id": (f"own:{spec['key_id']}:{alt['model']}" if spec.get("key_id")
+                                  else f"byo:openrouter:{alt['model']}"),
+                        "picked": bool(alt.get("picked")),
+                        "credit_url": _failures.CREDIT_URLS.get("openrouter") if kind in _failures.FALLBACK_FROM_PAID else None}
+                info["message"] = _failures.fallback_note(kind, info["from_label"], info["to_label"])
+                return _gw._brain_gate(_with_fallback(resp, info), brain_ctx)
+        # Nothing on OpenRouter answered: one of Kryex's own free models, from the person's daily free usage, when they
+        # have some left (gateway.own_key_kryex_stand_in) -- instead of the same failure again and again.
+        kx = _gw.own_key_kryex_stand_in(request, body, user, requested,
+                                        {"client": client or "chat", "surface": (surface or "code") if code else "chat"},
+                                        show_thinking)
+        if kx:
+            resp, fk, fname = kx
+            reason = "free_daily_limit" if free_day else kind
+            log.info("own key: %s refused (%s), answered by Kryex free %s", spec["model"], reason, fk)
+            info = {"reason": reason, "from": spec["model"], "from_label": from_label, "to": fk, "to_label": fname,
+                    "to_id": fk, "picked": False, "kryex": True,
+                    "credit_url": (_failures.CREDIT_URLS.get("openrouter")
+                                   if reason in _failures.FALLBACK_FROM_PAID + ("free_daily_limit",) else None)}
+            info["message"] = _failures.fallback_note(reason, from_label, fname, kryex=True)
             return _gw._brain_gate(_with_fallback(resp, info), brain_ctx)
         e.kryex_tried = tried
         e.kryex_alternatives = alts

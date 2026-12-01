@@ -19,6 +19,9 @@ import json
 import re
 
 OR_CREDITS_URL = "https://openrouter.ai/settings/credits"
+# What to do when OpenRouter needs money (Deepak, 2026-12-01: no amounts -- OpenRouter takes small top-ups too).
+TOP_UP = ("Top up your OpenRouter account to keep going, or get a key from any provider and add it in Settings › Models "
+          "(choose your provider, then Connect).")
 OR_KEYS_URL = "https://openrouter.ai/settings/keys"
 CREDIT_URLS = {"openrouter": OR_CREDITS_URL, "anthropic": "https://console.anthropic.com/settings/billing",
                "openai": "https://platform.openai.com/settings/organization/billing"}
@@ -55,10 +58,49 @@ _SECRET = re.compile(r"(?:sk|pk|rk)-[A-Za-z0-9_\-]{8,}|Bearer\s+[A-Za-z0-9._\-]{
 # Kinds Kryex answers anyway with a free model (ownkey.complete). no_credit / key_limit: from a paid model. The rest:
 # only when the model that failed is itself free (a paid model that is busy stays the person's choice: retry it).
 FALLBACK_FROM_PAID = ("no_credit", "key_limit")
-FALLBACK_FROM_FREE = ("busy", "model_gone", "tools_unsupported")
+FALLBACK_FROM_FREE = ("busy", "model_gone", "tools_unsupported", "images_unsupported")
 # A free model tried as the stand-in failed like this: try the next one (anything else stops the fallback).
 TRY_NEXT = ("busy", "model_gone", "tools_unsupported", "images_unsupported", "other")
 FALLBACK_TRIES = 3
+
+# What recent calls taught (this server instance; best effort): a free model that just said it is busy rests a while
+# before it is tried again as a stand-in, and the stand-in that last answered for a person is tried first next time.
+# 2026-12-01: a Code session sent every step to Claude Haiku (no credit) -> Nemotron 3 Ultra (can't read the chat's
+# images) -> Gemma (busy) before the one that worked: two failures per answer, for hours.
+BUSY_REST_S = 600
+GOOD_FOR_S = 1800
+_BUSY_UNTIL: dict = {}
+_LAST_GOOD: dict = {}
+
+
+def note_busy(model: str, now: float | None = None) -> None:
+    import time as _t
+    t = now or _t.time()
+    if model:
+        _BUSY_UNTIL[str(model)] = t + BUSY_REST_S
+        if len(_BUSY_UNTIL) > 500:
+            for k in [k for k, v in list(_BUSY_UNTIL.items()) if v < t]:
+                _BUSY_UNTIL.pop(k, None)
+
+
+def resting(now: float | None = None) -> set:
+    import time as _t
+    t = now or _t.time()
+    return {m for m, until in list(_BUSY_UNTIL.items()) if until > t}
+
+
+def note_good(uid: str, model: str, now: float | None = None) -> None:
+    import time as _t
+    if uid and model:
+        _LAST_GOOD[str(uid)] = (str(model), (now or _t.time()) + GOOD_FOR_S)
+        if len(_LAST_GOOD) > 5000:
+            _LAST_GOOD.pop(next(iter(_LAST_GOOD)), None)
+
+
+def last_good(uid: str, now: float | None = None) -> str:
+    import time as _t
+    m, until = _LAST_GOOD.get(str(uid or ""), ("", 0))
+    return m if until > (now or _t.time()) else ""
 
 
 def kind_of(status, text: str) -> str:
@@ -158,6 +200,14 @@ def _text_model(entry: dict | None) -> bool:
     return True
 
 
+def _takes_images(entry: dict | None) -> bool:
+    """Reads images, as OpenRouter's list says (input_modalities has "image"). Unknown = no: a chat with an image only
+    goes to a model known to read it (a text-only one answers 404 "No endpoints found that support image input")."""
+    arch = (entry or {}).get("architecture") if isinstance(entry, dict) else None
+    ins = arch.get("input_modalities") if isinstance(arch, dict) else None
+    return isinstance(ins, list) and "image" in [str(x).lower() for x in ins]
+
+
 def _takes_tools(entry: dict | None) -> bool:
     sp = (entry or {}).get("supported_parameters") if isinstance(entry, dict) else None
     return not isinstance(sp, list) or "tools" in sp          # unknown: assume yes (the call will say otherwise)
@@ -174,10 +224,13 @@ def _rank(model: str, entry: dict | None, picked: bool) -> tuple:
     return (m == ROUTER, bool(_TINY.search(m)), not picked, pref, created, m)
 
 
-def free_alternatives(catalogue: dict, picked, exclude=(), needs_tools: bool = True, limit: int = 6) -> list:
+def free_alternatives(catalogue: dict, picked, exclude=(), needs_tools: bool = True, limit: int = 6,
+                      needs_images: bool = False, prefer: str = "", resting_models=()) -> list:
     """[{model, label, picked}], best first: chat-capable text models that are free on OpenRouter (and take tools when
-    the request has tools) -- the person's own picks (on their key) before OpenRouter's other free models, tiny models
-    after every real one, OpenRouter's free router last."""
+    the request has tools, and read images when it has images) -- the one that last answered for this person first
+    (`prefer`), then the person's own picks (on their key) before OpenRouter's other free models, tiny models after every
+    real one, OpenRouter's free router last; a model resting after it said it was busy (`resting_models`) after all of
+    them."""
     from .ownkey import openrouter_chat_capable
     cat = catalogue or {}
     skip = {str(x) for x in exclude or ()}
@@ -190,9 +243,12 @@ def free_alternatives(catalogue: dict, picked, exclude=(), needs_tools: bool = T
             continue
         if not openrouter_chat_capable(m, e) or not _text_model(e) or (needs_tools and not _takes_tools(e)):
             continue
+        if needs_images and (m == ROUTER or not _takes_images(e)):
+            continue
         seen.add(m)
         cands.append((m, e, m in mine))
-    cands.sort(key=lambda x: _rank(x[0], x[1], x[2]))
+    rest = {str(x) for x in resting_models or ()}
+    cands.sort(key=lambda x: (x[0] in rest, x[0] != prefer, *_rank(x[0], x[1], x[2])))
     out = []
     for m, e, own in cands[:limit]:
         label = str((e or {}).get("name") or ("OpenRouter free models" if m == ROUTER else m))
@@ -237,7 +293,7 @@ def describe(status, text: str, provider: str, model: str, label: str = "", *, p
         if is_or:
             out["title"] = f"{name} needs OpenRouter credit"
             out["message"] = (f"{name} is a paid model, and your OpenRouter account doesn't have enough credit for this "
-                              f"reply. Add credit on OpenRouter to use it. Free models keep working without credit.")
+                              f"reply. {TOP_UP} Free models keep working without credit.")
         else:
             out["title"] = f"Your {pname} account is out of credit"
             out["message"] = (f"{pname} needs more credit on your account for this reply (or its spending limit is "
@@ -250,9 +306,8 @@ def describe(status, text: str, provider: str, model: str, label: str = "", *, p
         out["credit_url"] = OR_KEYS_URL if is_or else CREDIT_URLS.get(prov)
     elif kind == "free_daily_limit":
         out["title"] = "Today's free OpenRouter requests are used up"
-        out["message"] = ("OpenRouter allows a set number of free-model requests a day (50 on an account that hasn't "
-                          "bought credit). They come back after midnight UTC, or add $10 of credit once to raise it to "
-                          "1,000 a day.")
+        out["message"] = ("OpenRouter allows only a limited number of free-model requests a day on an account without "
+                          f"credit; they come back after midnight UTC. {TOP_UP}")
         out["credit_url"] = OR_CREDITS_URL
     elif kind == "busy":
         free = is_free_model(model)
@@ -293,18 +348,27 @@ def describe(status, text: str, provider: str, model: str, label: str = "", *, p
     return out
 
 
-def fallback_note(reason: str, from_label: str, to_label: str) -> str:
-    """The line shown above a reply a free model gave instead of the one picked."""
+def fallback_note(reason: str, from_label: str, to_label: str, kryex: bool = False) -> str:
+    """The line shown above a reply a free model gave instead of the one picked. kryex=True: one of Kryex's own free
+    models answered (it comes out of the person's daily free usage), not an OpenRouter free model."""
     f, t = short_name(from_label), short_name(to_label)
-    t = t if "free" in t.lower() else f"{t} (free)"
+    if kryex:
+        t = f"{t} (Kryex free usage)"
+    else:
+        t = t if "free" in t.lower() else f"{t} (free)"
+    if reason == "free_daily_limit":
+        return (f"Today's free OpenRouter requests are used up, so {t} answered instead. Top up your OpenRouter account, "
+                f"or add a key from any provider in Settings › Models.")
     if reason == "no_credit":
-        return f"{f} needs OpenRouter credit, so {t} answered instead. Add credit to keep using {f}."
+        return f"{f} needs OpenRouter credit, so {t} answered instead. Top up your OpenRouter account to keep using {f}."
     if reason == "key_limit":
         return f"Your OpenRouter key reached its spending limit, so {t} answered instead."
     if reason == "busy":
         return f"{f} was busy, so {t} answered instead."
     if reason == "tools_unsupported":
         return f"{f} can't use tools, so {t} answered instead."
+    if reason == "images_unsupported":
+        return f"{f} can't read images, so {t} answered instead."
     if reason == "model_gone":
         return f"{f} isn't available right now, so {t} answered instead."
     return f"{f} couldn't answer, so {t} answered instead."
