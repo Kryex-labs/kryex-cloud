@@ -10,11 +10,19 @@ A machine runs untrusted code (the agent under prompt injection, install scripts
 Routes
   Browser (broker-signed: header X-Kryex-Broker, see broker_user):
     GET  /web/github/b/repos                    the person's repos (their GitHub App authorization) + this machine's grants
-    GET  /web/github/b/grants                   this machine's grants, including repos it asked for ('requested')
-    POST /web/github/b/grants                   {repo, allowed, can_push, allow_delete}: allow / change / remove
+    GET  /web/github/b/grants                   this machine's grants, including repos it asked for ('requested') and
+                                                pushes it asked for (push_requested: "Allow with pushing")
+    POST /web/github/b/grants                   {repo, allowed, can_push, allow_delete}: allow / change / remove (answers
+                                                any ask for that repo)
   Machine (web machine auth, see machine_user):
     GET  /web/git/github/{owner}/{repo}.git/info/refs?service=git-upload-pack|git-receive-pack
     POST /web/git/github/{owner}/{repo}.git/git-upload-pack | git-receive-pack
+
+Asking the person (2026-12-01): a git operation the machine may not do yet -- a repo it can't use, or a push to one it
+may only read -- is recorded for the person's browser / Kryex app ("Your cloud machine is asking to push to owner/repo":
+Allow with pushing / Allow read-only / Not now) and then WAITS up to HOLD_S for their answer before git sees a refusal.
+So `git push` from the agent just works once they click, instead of the agent reporting that it can't push. The decision
+is still only ever the person's, from their browser or app; the machine can ask, never allow.
 
 Machine auth: HTTP Basic, username = user id, password = "<device id>.<web credential>" (the machine's
 KRYEX_APP_VERSION = "web." + HMAC(KRYEX_WEB_CLIENT_KEY, "<user>:<device>")). Accepted only when ALL hold: the web
@@ -59,6 +67,13 @@ HEAD_MAX = 1024 * 1024                     # receive-pack ref commands we read b
 _FORWARD = ("Content-Type", "Content-Encoding", "Accept", "Git-Protocol")
 _AUTH_REQUIRED = {"WWW-Authenticate": 'Basic realm="Kryex"'}
 INSTALL_URL = "https://github.com/apps/kryex-code/installations/new"
+# A refused git operation waits this long for the person's answer (their page asks every few seconds while Kryex works).
+# Under the agent's 60 s soft limit for a command (code_agent _CMD_SOFT_BACKGROUND_S), so `git push` stays in the
+# foreground and simply finishes after "Allow with pushing".
+HOLD_S = float(os.environ.get("KRYEX_WEB_GIT_HOLD_S", "50"))
+HOLD_POLL_S = 2.0
+MAX_HOLDS = 2                              # operations waiting for the person at once, per person (per server instance)
+_holding: dict = {}
 
 _busy: dict = {}
 _lock = threading.Lock()
@@ -210,9 +225,18 @@ def _gh_api(token: str, path: str, params: dict | None = None) -> requests.Respo
 def _grants(uid: str, device: str) -> list:
     from .main import db
     with db() as con:
-        rows = con.run("""select repo, status, can_push, allow_delete, updated_at from kryex.web_repo_grants
+        rows = con.run("""select repo, status, can_push, allow_delete, updated_at, push_requested_at
+                            from kryex.web_repo_grants
                            where user_id = cast(:u as uuid) and device_id = :d order by updated_at desc""", u=uid, d=device)
-    return [{"repo": r[0], "status": r[1], "can_push": bool(r[2]), "allow_delete": bool(r[3])} for r in rows]
+    out = []
+    for repo, status, can_push, allow_delete, updated, push_at in rows:
+        push_ask = push_at is not None and not (status == "allowed" and can_push)   # may push already: nothing to ask
+        asked = push_at if push_ask else (updated if status == "requested" else None)
+        out.append({"repo": repo, "status": status, "can_push": bool(can_push), "allow_delete": bool(allow_delete),
+                    # the machine tried to push here: the browser offers "Allow with pushing" (first, for a push ask)
+                    "push_requested": bool(push_ask),
+                    "asked_at": int(asked.timestamp()) if asked is not None else 0})
+    return out
 
 
 def _list_repos(token: str) -> tuple[list, int]:
@@ -281,10 +305,13 @@ async def b_set_grant(request: Request):
         from .main import db
         with db() as con:
             if g.allowed:
+                # an answer to any ask for this repo (push_requested_at cleared): "Allow read-only" on a push ask
+                # means read-only, and a git push waiting for the answer is told so at once
                 con.run("""insert into kryex.web_repo_grants (user_id, device_id, repo, status, can_push, allow_delete)
                            values (cast(:u as uuid), :d, :r, 'allowed', :p, :x)
                            on conflict (user_id, device_id, repo) do update
-                              set status = 'allowed', can_push = :p, allow_delete = :x, updated_at = now()""",
+                              set status = 'allowed', can_push = :p, allow_delete = :x, push_requested_at = null,
+                                  updated_at = now()""",
                         u=who["user_id"], d=who["device_id"], r=repo, p=g.can_push, x=g.can_push and g.allow_delete)
             else:
                 con.run("delete from kryex.web_repo_grants where user_id = cast(:u as uuid) and device_id = :d and repo = :r",
@@ -297,23 +324,90 @@ async def b_set_grant(request: Request):
 
 
 # ── the git proxy (machine) ──────────────────────────────────────────────────
-def _grant_for(who: dict, repo: str) -> dict | None:
+def _grant_row(con, who: dict, repo: str) -> dict | None:
+    r = con.run("""select status, can_push, allow_delete, push_requested_at from kryex.web_repo_grants
+                    where user_id = cast(:u as uuid) and device_id = :d and repo = :r""",
+                u=who["user_id"], d=who["device_id"], r=repo)
+    if not r:
+        return None
+    return {"status": r[0][0], "can_push": bool(r[0][1]), "allow_delete": bool(r[0][2]), "push_asked": r[0][3] is not None}
+
+
+def _grant_for(who: dict, repo: str, push: bool = False) -> dict | None:
+    """The machine's grant for repo ({can_push, allow_delete}) when it is allowed at all, else None. What it may NOT do
+    yet is recorded for the person's browser / app: a repo it can't use ('requested'; push_requested_at when the ask was
+    a push), or a push to a repo it may only read (push_requested_at on the 'allowed' row)."""
     from .main import db
     with db() as con:
-        r = con.run("""select status, can_push, allow_delete from kryex.web_repo_grants
-                        where user_id = cast(:u as uuid) and device_id = :d and repo = :r""",
-                    u=who["user_id"], d=who["device_id"], r=repo)
-        if r and r[0][0] == "allowed":
-            return {"can_push": bool(r[0][1]), "allow_delete": bool(r[0][2])}
-        if not r:      # remember the ask, so the person's browser can offer "Allow this machine to use owner/repo?"
-            n = con.run("""select count(*) from kryex.web_repo_grants
-                            where user_id = cast(:u as uuid) and device_id = :d and status = 'requested'""",
-                        u=who["user_id"], d=who["device_id"])[0][0]
-            if int(n or 0) < 20:
-                con.run("""insert into kryex.web_repo_grants (user_id, device_id, repo, status)
-                           values (cast(:u as uuid), :d, :r, 'requested') on conflict do nothing""",
+        g = _grant_row(con, who, repo)
+        if g and g["status"] == "allowed":
+            if push and not g["can_push"]:      # "Your cloud machine wants to push to owner/repo"
+                con.run("""update kryex.web_repo_grants set push_requested_at = now()
+                            where user_id = cast(:u as uuid) and device_id = :d and repo = :r""",
                         u=who["user_id"], d=who["device_id"], r=repo)
+            return {"can_push": g["can_push"], "allow_delete": g["allow_delete"]}
+        if g:          # asked before, not answered yet: a push now makes it a push ask
+            if push:
+                con.run("""update kryex.web_repo_grants set push_requested_at = now()
+                            where user_id = cast(:u as uuid) and device_id = :d and repo = :r and status = 'requested'""",
+                        u=who["user_id"], d=who["device_id"], r=repo)
+            return None
+        # remember the ask, so the person's browser can offer "Allow this machine to use owner/repo?"
+        n = con.run("""select count(*) from kryex.web_repo_grants
+                        where user_id = cast(:u as uuid) and device_id = :d and status = 'requested'""",
+                    u=who["user_id"], d=who["device_id"])[0][0]
+        if int(n or 0) < 20:
+            con.run("""insert into kryex.web_repo_grants (user_id, device_id, repo, status, push_requested_at)
+                       values (cast(:u as uuid), :d, :r, 'requested', case when :p then now() end)
+                       on conflict do nothing""",
+                    u=who["user_id"], d=who["device_id"], r=repo, p=bool(push))
     return None
+
+
+def _answer(who: dict, repo: str, push: bool) -> tuple[str, dict | None]:
+    """Where the person's answer stands: ('yes', grant) -- allowed, with push when this is a push; ('no', grant|None)
+    -- they said Not now (the ask is gone) or allowed read-only for a push; ('waiting', grant|None)."""
+    from .main import db
+    with db() as con:
+        g = _grant_row(con, who, repo)
+    if not g:
+        return "no", None                                   # "Not now" deletes the ask
+    if g["status"] != "allowed":
+        return "waiting", None
+    grant = {"can_push": g["can_push"], "allow_delete": g["allow_delete"]}
+    if not push or g["can_push"]:
+        return "yes", grant
+    return ("waiting", grant) if g["push_asked"] else ("no", grant)   # answered read-only: the ask was cleared
+
+
+def _hold_enter(uid: str) -> bool:
+    with _lock:
+        if _holding.get(uid, 0) >= MAX_HOLDS:
+            return False
+        _holding[uid] = _holding.get(uid, 0) + 1
+        return True
+
+
+def _hold_leave(uid: str) -> None:
+    with _lock:
+        _holding[uid] = max(0, _holding.get(uid, 1) - 1)
+
+
+async def _wait_for_answer(who: dict, repo: str, push: bool) -> tuple[str, dict | None]:
+    """Waits (up to HOLD_S) while the person is asked in their browser / app. Never allows anything itself."""
+    if HOLD_S <= 0 or not _hold_enter(who["user_id"]):
+        return "waiting", None
+    try:
+        end = time.monotonic() + HOLD_S
+        state, grant = "waiting", None
+        while time.monotonic() < end:
+            await anyio.sleep(min(HOLD_POLL_S, max(0.05, end - time.monotonic())))
+            state, grant = await anyio.to_thread.run_sync(_answer, who, repo, push)
+            if state != "waiting":
+                break
+        return state, grant
+    finally:
+        _hold_leave(who["user_id"])
 
 
 def _refuse(status: int, msg: str) -> PlainTextResponse:
@@ -425,15 +519,36 @@ async def _proxy(request: Request, owner: str, repo_name: str, service: str, met
            else f"{GITHUB}/{repo}.git/{service}")
     who = await anyio.to_thread.run_sync(machine_user, request)
     push = service == "git-receive-pack"
-    grant = await anyio.to_thread.run_sync(_grant_for, who, repo)
+    grant = await anyio.to_thread.run_sync(_grant_for, who, repo, push)
+    if (not grant or (push and not grant["can_push"])) and method == "GET":
+        # the first request of a git operation: the person is being asked right now -- wait for their answer
+        await anyio.to_thread.run_sync(_audit, who, repo, service, "asked")
+        state, answered = await _wait_for_answer(who, repo, push)
+        if state == "yes":
+            grant = answered
+            await anyio.to_thread.run_sync(_audit, who, repo, service, "allowed_while_waiting")
+        elif state == "no":
+            await anyio.to_thread.run_sync(_audit, who, repo, service, "declined")
+            if answered and push:
+                return _refuse(403, f"The person kept {repo} read-only on this cloud machine for now (no pushing). Don't "
+                                    f"retry the push: tell them your commits are saved here, and that they can let Kryex "
+                                    f"push any time from the repo chip in the Code tab (tick \"Let Kryex push changes\").")
+            return _refuse(403, f"The person chose \"Not now\" for {repo} on this cloud machine. Don't retry: ask them "
+                                f"whether Kryex should use it.")
     if not grant:
         await anyio.to_thread.run_sync(_audit, who, repo, service, "not_allowed")
-        return _refuse(403, f"This cloud machine can't use {repo} yet. Ask the person to allow it in the Code tab on "
-                            f"app.kryexlabs.com (they'll see the request), then try again.")
+        verb = "push to" if push else "use"
+        return _refuse(403, f"This cloud machine can't {verb} {repo} yet. The person is being asked right now: a prompt "
+                            f"in their Code tab (app.kryexlabs.com or the Kryex app) says \"Your cloud machine is asking to "
+                            f"{verb} {repo}\". Tell them in one sentence to allow it there"
+                            f"{' (Allow with pushing)' if push else ''}, then run the same git command again once they say "
+                            f"it's allowed. Your work is safe here meanwhile.")
     if push and not grant["can_push"]:
         await anyio.to_thread.run_sync(_audit, who, repo, service, "read_only")
-        return _refuse(403, f"{repo} is read-only on this cloud machine. The person can allow pushing in the Code tab "
-                            f"on app.kryexlabs.com.")
+        return _refuse(403, f"{repo} is read-only on this cloud machine. The person is being asked right now: a prompt in "
+                            f"their Code tab (app.kryexlabs.com or the Kryex app) says \"Your cloud machine is asking to push "
+                            f"to {repo}\". Tell them in one sentence to click Allow pushing there, then run the same git push "
+                            f"again once they say it's allowed. Your commits are safe here meanwhile.")
     used = await anyio.to_thread.run_sync(_bytes_today, who["user_id"])
     over = lambda: used + _flow(who["user_id"], 0) > DAILY_BYTES   # counted today + everything running right now
     if over():
