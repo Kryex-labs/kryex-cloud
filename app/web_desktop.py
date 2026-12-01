@@ -287,6 +287,7 @@ def _clean(items) -> list:
             "kind": "code" if s.get("kind") == "code" else "chat",
             "repo": repo if _REPO.match(repo) else "",
             "updated_at": updated if 0 <= updated < 1e11 else 0.0,
+            "pinned": s.get("pinned") is True,         # the desktop lists pinned cloud sessions first
             "status": status if status in _STATUSES else "",
         })
     return out
