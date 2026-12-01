@@ -385,12 +385,14 @@ def _circuit(con, cfg: dict, model_key: str, side_model: str, names: dict) -> No
     still = [names.get(k, k) for k in names if k != model_key and not paused(k, lvl, cfg, side_model)]
     alt = (f"{', '.join(still[:3])} still work{'s' if len(still) == 1 else ''}, and so does your own model or API key "
            f"(Settings → Models).") if still else "Your own model or API key still works (Settings → Models)."
-    # 403, not 429: waiting a few seconds won't help (it's until midnight), so the app shouldn't retry; "access" makes
-    # Kryex Code 0.2.34 read it as an access problem (pick another model) rather than compressing the conversation.
+    # 403, not 429: waiting a few seconds won't help, so the app shouldn't retry; "access" makes Kryex Code 0.2.34 read it
+    # as an access problem (pick another model) rather than compressing the conversation. No time in the words: a free
+    # user is never told when it comes back -- what still works and their own model or key is the way on (Deepak,
+    # 2026-11-26 and 2026-12-01; the apps show this message as it is).
     raise HTTPException(403, detail={
-        "code": "free_plan_busy", "level": lvl, "model": model_key, "until": _midnight_text(),
-        "access": "no access to this model for free accounts until midnight UTC",
-        "message": f"Kryex's free plan is very busy today, so {name} is paused for free accounts until {_midnight_text()}. {alt}"})
+        "code": "free_plan_busy", "level": lvl, "model": model_key,
+        "access": "no access to this model for free accounts right now",
+        "message": f"Kryex's free plan is very busy today, so {name} is paused for free accounts. {alt}"})
 
 
 _TOLD: set = set()
