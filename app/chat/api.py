@@ -195,7 +195,7 @@ def bootstrap(user: dict = Depends(chat_user)):
              "model_id": key, "api_key": _MASK, "base_url": "", "enabled": True, "kryex_managed": True,
              "shows_thinking": bool((m.get("thinking") or {}).get("visible")), "tier": "unknown", "small": False,
              "vision_capable_observed": False, "vision_incapable_observed": False}
-        for k in ("context_window", "max_output_tokens", "inputs", "effort"):
+        for k in ("context_window", "max_output_tokens", "inputs", "effort", "free_credit", "free_credit_replies"):
             if m.get(k):
                 e[k] = m[k]
         if e.get("context_window"):

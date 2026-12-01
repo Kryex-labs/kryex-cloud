@@ -266,7 +266,18 @@ def list_models(user: dict = Depends(license_user)):
             _cr = _free_credit.settings(con)
             credit_keys = set(_cr["models"]) if _cr["daily_usd"] > 0 else set()
         except Exception:
-            credit_keys = set()
+            _cr, credit_keys = {"daily_usd": 0.0}, set()
+        # About how many everyday Chat replies a whole day's free credit buys on each credit model (its list price for
+        # a typical reply), so the app can say plainly when a model uses free usage fast (Claude Sonnet: ~8 a day).
+        credit_replies = {}
+        for r in rows:
+            if r[0] in credit_keys and _is_free_model(r[10]):
+                try:
+                    each = _free_credit.estimate(con, r[0], *_free_credit.TYPICAL_REPLY)
+                    if each > 0:
+                        credit_replies[r[0]] = max(1, int(float(_cr["daily_usd"]) / each))
+                except Exception:
+                    pass
     limits = _model_limits([r[0] for r in rows])
     if FREE_CONTEXT_CAP:
         own_cap = 0
@@ -297,6 +308,7 @@ def list_models(user: dict = Depends(license_user)):
                       **({"effort": effort_pub[r[0]]} if effort_pub.get(r[0]) else {}),
                       # Draws from Kryex's free credit (dollars a day) instead of a token limit.
                       **({"free_credit": True} if r[0] in credit_keys and _is_free_model(r[10]) else {}),
+                      **({"free_credit_replies": credit_replies[r[0]]} if r[0] in credit_replies else {}),
                       # Whether Kryex Code can show this model's thinking as it works (the picker says so).
                       "thinking": {"visible": _shows_thinking(r[2], r[9], r[3], r[4])}} for r in rows]}
 

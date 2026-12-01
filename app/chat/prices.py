@@ -33,6 +33,20 @@ def _num(v):
     return f if f >= 0 else None                      # OpenRouter's -1 = variable: never priced
 
 
+# List prices ($/token, OpenRouter's format) for the provider models Kryex itself serves as free models, used ONLY when
+# OpenRouter's live list has no entry for them -- a server that just started (the list loads in the background) or
+# OpenRouter not answering. Without them such a call fell to free_credit's fallback rate ($0.5/$2 per M): a Claude
+# Sonnet reply charged about a quarter of its real cost. OpenRouter's live figures always win. (2026-12-01)
+BUILTIN = {
+    "anthropic/claude-sonnet-5.5": {"pricing": {"prompt": "0.000002", "completion": "0.00001",
+                                                "input_cache_read": "0.0000001", "input_cache_write": "0.0000025"}},
+    "anthropic/claude-haiku-5.5": {"pricing": {"prompt": "0.0000001", "completion": "0.0000005",
+                                               "input_cache_read": "0.00000001", "input_cache_write": "0.000000125"}},
+    "anthropic/claude-opus-5.5": {"pricing": {"prompt": "0.000004", "completion": "0.00002",
+                                              "input_cache_read": "0.0000002", "input_cache_write": "0.000005"}},
+}
+
+
 def _table(catalogue: dict | None) -> dict:
     if catalogue is None:
         try:
@@ -40,7 +54,7 @@ def _table(catalogue: dict | None) -> dict:
             catalogue = _gw._openrouter_catalogue() or {}
         except Exception:
             catalogue = {}
-    return {str(k).lower(): v for k, v in (catalogue or {}).items()}
+    return {**BUILTIN, **{str(k).lower(): v for k, v in (catalogue or {}).items()}}
 
 
 def resolve(provider: str, model_id: str, catalogue: dict | None = None, base_url: str = "") -> str | None:

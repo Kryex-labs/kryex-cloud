@@ -37,6 +37,9 @@ _MODELS = {"at": 0.0, "v": {}}       # model key -> (provider, upstream_model, b
 # A call no price is known for at all (neither the provider nor a list price): charged at this rate rather than
 # nothing, so free use can never go unmetered. $/token.
 FALLBACK_IN, FALLBACK_OUT = 0.5e-6, 2.0e-6
+# An everyday Chat reply (system prompt + some history in, a few paragraphs out), in tokens: what the model list uses
+# to say about how many replies a day's credit buys on each model (gateway.list_models free_credit_replies).
+TYPICAL_REPLY = (6000, 700)
 
 
 def _now():
