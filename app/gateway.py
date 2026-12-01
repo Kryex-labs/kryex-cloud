@@ -2573,6 +2573,29 @@ def _log_anthropic_cache(model_key: str, total: int, cached: int, wrote: int, ou
         pass
 
 
+# The model declined (Anthropic stop_reason "refusal", Gemini's safety stops). Sent as the reply's text with
+# finish_reason "content_filter", so a client that only reads text still sees what happened instead of nothing.
+_REFUSAL_TEXT = "The model declined this request."
+
+# Gemini finishReason values that mean "blocked by a safety / policy filter".
+_GEMINI_REFUSAL_FINISH = frozenset({"SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII", "IMAGE_SAFETY"})
+
+
+def _refusal_detail(stop_details) -> dict:
+    """Anthropic's stop_details (category: cyber, bio, ...; may be null) as kryex_refusal for the app."""
+    sd = stop_details if isinstance(stop_details, dict) else {}
+    return {"category": sd.get("category") or None, "explanation": sd.get("explanation") or None}
+
+
+def _log_refusal(model_key: str, detail: dict, out_tokens: int) -> None:
+    """One line per declined call (grep "model-declined:")."""
+    try:
+        log.info("model-declined: model=%s category=%s out=%d", model_key,
+                 (detail or {}).get("category") or "-", int(out_tokens or 0))
+    except Exception:
+        pass
+
+
 _RETRYABLE_STATUS = (429, 529)      # rate limited / overloaded: one shared key serves every user
 _MAX_UPSTREAM_RETRIES = 2
 
@@ -2701,17 +2724,26 @@ def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
     # one that mattered: hardcoding "stop" here (the old behavior) told the
     # client the turn was simply over, even when the model was actually
     # trying to call a tool — the client had no signal to go look for one.
+    # "refusal" (the model or its safety classifiers declined: HTTP 200, often zero output tokens)
+    # is OpenAI's "content_filter". Mapping it to "stop" made a decline look like an empty reply,
+    # which the desktop retried three times, resending the whole prompt each time (2026-11-18).
     _FINISH_MAP = {"tool_use": "tool_calls", "max_tokens": "length",
-                  "end_turn": "stop", "stop_sequence": "stop"}
+                  "end_turn": "stop", "stop_sequence": "stop", "refusal": "content_filter"}
 
     if not up["stream"]:
         data = r.json()
+        refused = data.get("stop_reason") == "refusal"
+        if data.get("stop_reason") not in _FINISH_MAP:
+            log.warning("anthropic-stop: model=%s unmapped stop_reason=%r (sent as stop)", model_key, data.get("stop_reason"))
         text = "".join(b.get("text", "") for b in data.get("content", [])
                        if b.get("type") == "text")
         tool_calls = [{
             "id": b.get("id") or "", "type": "function",
             "function": {"name": b.get("name") or "", "arguments": json.dumps(b.get("input") or {})},
         } for b in data.get("content", []) if b.get("type") == "tool_use"]
+        if refused:
+            # The declined partial is discarded (never a tool call to run); the reply says what happened.
+            text, tool_calls = _REFUSAL_TEXT, []
         tin, tout, cached = _anthropic_usage(data.get("usage"))
         wrote = _anthropic_cache_write(data.get("usage"))
         _record(user_id, model_key, tin, tout, t0, bd=breakdown, cached=cached, cache_write=wrote,
@@ -2733,21 +2765,26 @@ def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
             out["usage"]["prompt_tokens_details"].update({"cache_write_tokens": int(wrote or 0),
                                                           "cache_write_1h_tokens": int(_w1 or 0)})
             out["usage"].update(_own_usage_extra(breakdown, model_key, upstream_model, base_url, out["usage"]))
+        if refused:
+            out["kryex_refusal"] = _refusal_detail(data.get("stop_details"))
+            _log_refusal(model_key, out["kryex_refusal"], tout)
         if quota_info:
             out["kryex_quota"] = _quota_out(quota_info, None, model_key, tin, tout, cached, wrote)
         if effort:
             out["kryex_effort"] = effort["report"]
         return out
 
-    def chunk(delta, finish=None):
+    def chunk(delta, finish=None, extra=None):
         return ("data: " + json.dumps(
             {"id": rid, "object": "chat.completion.chunk", "created": created,
              "model": model_key,
-             "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+             "choices": [{"index": 0, "delta": delta, "finish_reason": finish}], **(extra or {})}
         ) + "\n\n").encode()
 
     def pump():
         tin = tout = cached = wrote = 0
+        stop_details = None
+        text_seen = False                 # visible answer text streamed (not thinking / tool input)
         out_chars = 0                     # answer + thinking + tool input seen so far (for an estimate if cut off)
         wrote_1h = None
         stop_reason = "end_turn"
@@ -2812,6 +2849,7 @@ def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
                     else:
                         txt = delta.get("text") or ""
                         if txt:
+                            text_seen = True
                             yield chunk({"content": txt})
                 elif et == "message_start":
                     _mu = (ev.get("message") or {}).get("usage")
@@ -2832,7 +2870,19 @@ def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
                     sr = (ev.get("delta") or {}).get("stop_reason")
                     if sr:
                         stop_reason = sr
-            yield chunk({}, finish=_FINISH_MAP.get(stop_reason, "stop"))
+                    if isinstance((ev.get("delta") or {}).get("stop_details"), dict):
+                        stop_details = ev["delta"]["stop_details"]
+            if stop_reason not in _FINISH_MAP:
+                log.warning("anthropic-stop: model=%s unmapped stop_reason=%r (sent as stop)", model_key, stop_reason)
+            if stop_reason == "refusal":
+                # Text already streamed can't be taken back; the reply ends by saying it was declined,
+                # and content_filter tells the client not to run any tool call that started streaming.
+                _ref = _refusal_detail(stop_details)
+                _log_refusal(model_key, _ref, tout)
+                yield chunk({"content": ("\n\n" if text_seen else "") + _REFUSAL_TEXT})
+                yield chunk({}, finish="content_filter", extra={"kryex_refusal": _ref})
+            else:
+                yield chunk({}, finish=_FINISH_MAP.get(stop_reason, "stop"))
             if (body.get("stream_options") or {}).get("include_usage"):
                 _own = _is_own_key(model_key)
                 _x = _own_usage_extra(breakdown, model_key, upstream_model, base_url, {
@@ -3088,15 +3138,23 @@ def _proxy_gemini(body, base_url, upstream_model, api_key, user_id, model_key, t
         tin = int(um.get("promptTokenCount") or 0)
         tout = int(um.get("candidatesTokenCount") or 0) + int(um.get("thoughtsTokenCount") or 0)
         _record(user_id, model_key, tin, tout, t0, bd=breakdown)
+        _block = (cand.get("finishReason") if cand.get("finishReason") in _GEMINI_REFUSAL_FINISH
+                  else (data.get("promptFeedback") or {}).get("blockReason"))
+        if _block:
+            # Blocked by Gemini's safety filters: same shape as an Anthropic refusal (never a tool call to run).
+            text, tool_calls = _REFUSAL_TEXT, []
         message = {"role": "assistant", "content": text}
         if tool_calls:
             message["tool_calls"] = tool_calls
-        finish = "tool_calls" if tool_calls else \
+        finish = "content_filter" if _block else "tool_calls" if tool_calls else \
                  ("length" if cand.get("finishReason") == "MAX_TOKENS" else "stop")
         out = {"id": rid, "object": "chat.completion", "created": created, "model": model_key,
                "choices": [{"index": 0, "finish_reason": finish, "message": message}],
                "usage": {"prompt_tokens": tin, "completion_tokens": tout, "total_tokens": tin + tout}}
         out["usage"].update(_own_usage_extra(breakdown, model_key, upstream_model, base_url, out["usage"]))
+        if _block:
+            out["kryex_refusal"] = {"category": None, "explanation": str(_block)}
+            _log_refusal(model_key, out["kryex_refusal"], tout)
         if quota_info:
             out["kryex_quota"] = _quota_out(quota_info, None, model_key, tin, tout)
         if effort:
@@ -3116,6 +3174,8 @@ def _proxy_gemini(body, base_url, upstream_model, api_key, user_id, model_key, t
         tool_idx = 0
         saw_tool_call = False
         finish_reason_seen = None
+        block_reason = None
+        text_seen = False
         last_keepalive = time.time()
         try:
             yield chunk({"role": "assistant"})
@@ -3130,6 +3190,8 @@ def _proxy_gemini(body, base_url, upstream_model, api_key, user_id, model_key, t
                     ev = json.loads(raw)
                 except Exception:
                     continue
+                if (ev.get("promptFeedback") or {}).get("blockReason"):
+                    block_reason = str(ev["promptFeedback"]["blockReason"])
                 cands = ev.get("candidates") or []
                 if cands:
                     cand = cands[0]
@@ -3150,6 +3212,7 @@ def _proxy_gemini(body, base_url, upstream_model, api_key, user_id, model_key, t
                                 yield _KEEPALIVE
                             continue
                         if p.get("text"):
+                            text_seen = True
                             yield chunk({"content": p["text"]})
                         fc = p.get("functionCall")
                         if fc:
@@ -3170,9 +3233,20 @@ def _proxy_gemini(body, base_url, upstream_model, api_key, user_id, model_key, t
                 if um:
                     tin = int(um.get("promptTokenCount") or tin)
                     tout = (int(um.get("candidatesTokenCount") or 0) + int(um.get("thoughtsTokenCount") or 0)) or tout
-            finish = "tool_calls" if saw_tool_call else \
-                     ("length" if finish_reason_seen == "MAX_TOKENS" else "stop")
-            yield chunk({}, finish=finish)
+            _block = finish_reason_seen if finish_reason_seen in _GEMINI_REFUSAL_FINISH else block_reason
+            if _block:
+                # Blocked by Gemini's safety filters: same shape as an Anthropic refusal.
+                _ref = {"category": None, "explanation": str(_block)}
+                _log_refusal(model_key, _ref, tout)
+                yield chunk({"content": ("\n\n" if text_seen else "") + _REFUSAL_TEXT})
+                yield ("data: " + json.dumps(
+                    {"id": rid, "object": "chat.completion.chunk", "created": created, "model": model_key,
+                     "choices": [{"index": 0, "delta": {}, "finish_reason": "content_filter"}],
+                     "kryex_refusal": _ref}) + "\n\n").encode()
+            else:
+                finish = "tool_calls" if saw_tool_call else \
+                         ("length" if finish_reason_seen == "MAX_TOKENS" else "stop")
+                yield chunk({}, finish=finish)
             if (body.get("stream_options") or {}).get("include_usage"):
                 yield _usage_chunk(rid, created, model_key, tin, tout,
                                    extra=_own_usage_extra(breakdown, model_key, upstream_model, base_url,
