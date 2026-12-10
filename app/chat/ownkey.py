@@ -1057,12 +1057,14 @@ def complete(request, body: dict, user: dict, spec: dict, client: str = "chat", 
                     break
                 _failures.note_good(uid, alt["model"])
                 log.info("own key: %s refused (%s), answered by free %s", spec["model"], kind, alt["model"])
+                picked_now = bool(alt.get("picked")) or _pick_stand_in(uid, spec.get("key_id"), alt["model"])
                 info = {"reason": kind, "from": spec["model"], "from_label": from_label,
                         "to": alt["model"], "to_label": alt["label"], "to_id": (f"own:{spec['key_id']}:{alt['model']}" if spec.get("key_id")
                                   else f"byo:openrouter:{alt['model']}"),
-                        "picked": bool(alt.get("picked")),
+                        "picked": picked_now,
                         "credit_url": _failures.CREDIT_URLS.get("openrouter") if kind in _failures.FALLBACK_FROM_PAID else None}
                 info["message"] = _failures.fallback_note(kind, info["from_label"], info["to_label"])
+                _switch_fields(info, spec)
                 return _gw._brain_gate(_with_fallback(resp, info), brain_ctx)
         # Nothing on OpenRouter answered: one of Kryex's own free models, from the person's daily free usage, when they
         # have some left (gateway.own_key_kryex_stand_in) -- instead of the same failure again and again.
@@ -1078,11 +1080,43 @@ def complete(request, body: dict, user: dict, spec: dict, client: str = "chat", 
                     "credit_url": (_failures.CREDIT_URLS.get("openrouter")
                                    if reason in _failures.FALLBACK_FROM_PAID + ("free_daily_limit",) else None)}
             info["message"] = _failures.fallback_note(reason, from_label, fname, kryex=True)
+            _switch_fields(info, spec)
             return _gw._brain_gate(_with_fallback(resp, info), brain_ctx)
         e.kryex_tried = tried
         e.kryex_alternatives = alts
         raise
     return _gw._brain_gate(resp, brain_ctx)
+
+
+def _switch_fields(info: dict, spec: dict) -> None:
+    """What a newer app needs to move the chat to the model that answered (Deepak, 2026-12-10: "the request went to that
+    model but the model picker didn't update -- make sure everything aligns"): the picker, the reply's model line and the
+    next request all name the stand-in, with one calm line "Switched to X because <because>. <hint> Switch back".
+    switch: the app moves this conversation (only this one) to `to_app_id`; from_id: what "Switch back" picks."""
+    from . import failures as _failures
+    info["switch"] = True
+    info["to_app_id"] = _failures.app_model_id(info.get("to_id") or info.get("to") or "")
+    info["from_id"] = (f"own:{spec['key_id']}:{spec['model']}" if spec.get("key_id")
+                       else f"byo:{spec.get('provider') or 'openrouter'}:{spec['model']}")
+    info["because"] = _failures.fallback_because(info.get("reason") or "", info.get("from_label") or info.get("from") or "")
+    info["hint"] = _failures.fallback_hint(info.get("reason") or "")
+
+
+def _pick_stand_in(uid: str, kid, model: str) -> bool:
+    """An OpenRouter free model that stood in although the person never picked it on their key: added to the key's
+    models, so it is in their model picker everywhere (the chat moves to it -- _switch_fields -- and a picker that can't
+    show the model it is on would lie). Best effort: False when it can't be added (a key kept on the computer, the
+    50-model cap, any error). Never raises."""
+    if not kid or not model:
+        return False
+    try:
+        from ..main import db
+        with db() as con:
+            out = change_models(con, uid, str(kid), add=[model])
+        return bool(out) and model in out
+    except Exception as e:
+        log.info("own key: stand-in %s not added to the key's models (%s)", model, type(e).__name__)
+        return False
 
 
 def _catalogue_now() -> dict:

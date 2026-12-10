@@ -37,6 +37,11 @@ _NO_CREDIT = re.compile(r"prompt tokens limit exceeded|requires more credits|can
                         r"insufficient[_ ]quota|credit balance|payment required|negative balance|out of credits|"
                         r"add more credits|upgrade to a paid account|exceeded your current quota|spend(?:ing)? limit", re.I)
 _KEY_LIMIT = re.compile(r"key limit exceeded|key'?s? (?:credit |spending )?limit", re.I)
+# "This request would exceed your available credits given your current in-flight requests. Retry after in-flight
+# requests settle, or add credits." (in_flight_budget_exhausted): other replies still running hold the credit. A pause,
+# not an empty account -- the gateway already waited and sent it again (gateway._own_credit_retry), so it reads as busy
+# (the person's key, never a free stand-in for a paid model).
+_IN_FLIGHT = re.compile(r"in[-_ ]flight (?:requests|budget)", re.I)
 # "Rate limit exceeded: free-models-per-day. Add 10 credits to unlock 1000 free model requests per day"
 _FREE_DAY = re.compile(r"free-models-per-day|free model requests per day", re.I)
 _BUSY = re.compile(r"rate-limited upstream|temporarily rate.?limited|rate.?limit|too many requests|overloaded|"
@@ -112,6 +117,8 @@ def kind_of(status, text: str) -> str:
         return "free_daily_limit"
     if _KEY_LIMIT.search(low):
         return "key_limit"
+    if _IN_FLIGHT.search(low):
+        return "busy"
     if s == 402 or _NO_CREDIT.search(low):
         # Gemini's per-minute 429 says "exceeded your current quota ... retry in 12s": a pause, not an empty wallet.
         if s == 429 and re.search(r"retry in \d", low):
@@ -309,6 +316,11 @@ def describe(status, text: str, provider: str, model: str, label: str = "", *, p
         out["message"] = ("OpenRouter allows only a limited number of free-model requests a day on an account without "
                           f"credit; they come back after midnight UTC. {TOP_UP}")
         out["credit_url"] = OR_CREDITS_URL
+    elif kind == "busy" and _IN_FLIGHT.search(str(text or "")):
+        out["title"] = f"{pname} is holding your credit for other replies"
+        out["message"] = (f"Replies that are still running hold part of your {pname} credit, so there wasn't enough "
+                          "free for this one. Try again in a moment.")
+        out["credit_url"] = CREDIT_URLS.get(prov)
     elif kind == "busy":
         free = is_free_model(model)
         out["title"] = f"{name} is busy right now"
@@ -349,7 +361,8 @@ def describe(status, text: str, provider: str, model: str, label: str = "", *, p
 
 
 def fallback_note(reason: str, from_label: str, to_label: str, kryex: bool = False) -> str:
-    """The line shown above a reply a free model gave instead of the one picked. kryex=True: one of Kryex's own free
+    """The line shown above a reply a free model gave instead of the one picked (apps from before 2026-12-10 show it as
+    it is; newer ones say the chat switched -- fallback_because / fallback_hint). kryex=True: one of Kryex's own free
     models answered (it comes out of the person's daily free usage), not an OpenRouter free model."""
     f, t = short_name(from_label), short_name(to_label)
     if kryex:
@@ -360,7 +373,8 @@ def fallback_note(reason: str, from_label: str, to_label: str, kryex: bool = Fal
         return (f"Today's free OpenRouter requests are used up, so {t} answered instead. Top up your OpenRouter account, "
                 f"or add a key from any provider in Settings › Models.")
     if reason == "no_credit":
-        return f"{f} needs OpenRouter credit, so {t} answered instead. Top up your OpenRouter account to keep using {f}."
+        return (f"Your OpenRouter key is out of credit for {f}, so {t} answered instead. Top up your OpenRouter account, "
+                f"or add a key from any provider in Settings › Models.")
     if reason == "key_limit":
         return f"Your OpenRouter key reached its spending limit, so {t} answered instead."
     if reason == "busy":
@@ -372,6 +386,36 @@ def fallback_note(reason: str, from_label: str, to_label: str, kryex: bool = Fal
     if reason == "model_gone":
         return f"{f} isn't available right now, so {t} answered instead."
     return f"{f} couldn't answer, so {t} answered instead."
+
+
+def fallback_because(reason: str, from_label: str) -> str:
+    """Why the chat switched, as the end of "Switched to X because ..." (the app's one calm line, 2026-12-10)."""
+    f = short_name(from_label)
+    return {"free_daily_limit": "today's free OpenRouter requests are used up",
+            "no_credit": f"your OpenRouter key is out of credit for {f}",
+            "key_limit": "your OpenRouter key reached its spending limit",
+            "busy": f"{f} was busy",
+            "tools_unsupported": f"{f} can't use tools",
+            "images_unsupported": f"{f} can't read images",
+            "model_gone": f"{f} isn't available right now"}.get(reason, f"{f} couldn't answer")
+
+
+def fallback_hint(reason: str) -> str:
+    """What brings the picked model back, when it's something the person does (never an amount, never a refill time)."""
+    if reason in ("no_credit", "free_daily_limit"):
+        return "Top up your OpenRouter account or add a key in Settings › Models, then switch back."
+    if reason == "key_limit":
+        return "Raise the key's limit on OpenRouter, then switch back."
+    return ""
+
+
+def app_model_id(model_key: str) -> str:
+    """The id the apps give a model the gateway knows by `model_key`: own-key ids as they are, a Kryex model
+    "kryex-<name>" (app/chat/api.app_model_id, the desktop's kryex_account synced entries)."""
+    k = str(model_key or "")
+    if not k or k.startswith(("own:", "byo:")) or "/" not in k:
+        return k
+    return "kryex-" + k.split("/", 1)[-1].replace("/", "-")
 
 
 def exc_upstream(e) -> tuple[int, str]:

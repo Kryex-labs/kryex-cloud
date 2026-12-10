@@ -69,6 +69,9 @@ SYSTEM = (
 STEER_NOTE = ("[The person sent the message below while you were working on their request. Read it now: if it changes "
               "what they want, adjust; if it is a question, answer it; otherwise carry on. Mention briefly that you saw it.]")
 EMPTY_NOTE = ("The model didn't answer this one (it may have declined). Try rephrasing it, or pick another model.")
+# A reply that was all thinking and no answer (2026-12-10): asked once more with the thinking turned down, then this.
+THOUGHT_ONLY_NOTE = "The model spent its whole reply thinking, so I asked again with less thinking."
+THOUGHT_ONLY_FAILED = "The model used all of its room to think and never replied. Try again, or pick another model."
 FALLBACK_NOTE = "The model you picked couldn't answer just now, so another Kryex model answered."
 # Retry (the error card's button): the desktop's own note, added only after a finished reply (see turn()).
 RETRY_NOTE = ("[[KRYEX_RETRY]] The previous attempt stopped with an error before it finished. Continue from exactly "
@@ -496,6 +499,32 @@ def error_event(e=None, resp=None, model_id: str = "") -> dict:
     return {"type": "error", "message": str(d)[:800] or "Something went wrong.", "detail": f"HTTP {status}"}
 
 
+def _kryex_switch_info(user: dict, header: str, from_app: str) -> dict | None:
+    """The fallback dict (the own-key stand-in's shape, app/chat/ownkey._switch_fields) for a Kryex model that answered
+    for another Kryex model (gateway._free_fallback's header "<from> -> <to>"), or None when the header can't be read.
+    Never raises."""
+    try:
+        from .. import gateway as _gw
+        from . import failures as _failures
+        src, _, dst = str(header or "").partition(" -> ")
+        src, dst = src.strip(), dst.strip()
+        if not dst:
+            return None
+        names = {}
+        for m in ((_gw.list_models(user) or {}).get("data") or []):
+            if isinstance(m, dict) and m.get("id"):
+                names[str(m["id"])] = str(m.get("name") or m.get("label") or m["id"])
+        f_short = _failures.short_name(names.get(src) or src)
+        t_short = _failures.short_name(names.get(dst) or dst)
+        return {"reason": "kryex_model", "from": src, "from_label": f_short, "to": dst, "to_label": t_short,
+                "to_id": dst, "to_app_id": _failures.app_model_id(dst), "from_id": from_app or _failures.app_model_id(src),
+                "kryex": True, "picked": True, "switch": True, "credit_url": None,
+                "because": f"{f_short} couldn't answer just now", "hint": "",
+                "message": f"{f_short} couldn't answer just now, so {t_short} answered instead."}
+    except Exception:
+        return None
+
+
 def _answered(fb) -> dict:
     """The model that really answered when a free stand-in did (the app shows it under the reply, not the one picked)."""
     if not isinstance(fb, dict) or not fb.get("to"):
@@ -550,6 +579,7 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
     cache_read = cache_write = 0                              # prompt tokens served from / written to the cache
     money = {"billed": None, "calc": None, "llm": 0, "costed": 0, "calc_calls": 0}   # own key: what this reply cost
     live = {"conv": None, "partial": "", "saved": False}     # what a closed tab leaves behind is saved in `finally`
+    cost_spec = own_spec                                     # whose bill the cost line is (the key the turn began on)
     rec = {"uid": uid, "cid": cid, "model": model_key, "app_model": app_model, "steps": 0, "tools": {}, "approvals": 0,
            "outcome": "ok", "error": "", "resume": bool(p.get("resume")), "files": len(p.get("attached_files") or []),
            "images": len(p.get("images") or []), "own_key": bool(own_spec),
@@ -649,6 +679,8 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
         last_sig, repeats = None, 0
         fallback_said = False                                  # the "answered by a free model" line, once per turn
         turn_fallback = None                                   # the free stand-in that answered (shown under the reply)
+        switched = None                                        # the stand-in this chat moved to (kept after the turn)
+        thought_only_retried = False                           # one ask-again with less thinking per turn
         turn_credit = None                                     # Kryex's free credit after this turn (app/free_credit.py)
         while True:
             if await run_in_threadpool(_with_db, lambda con: _index.stop_requested(con, uid, cid)):
@@ -710,8 +742,18 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
                                                       **({"_quota": ev.get("quota")} if ev["type"] == "quota_exceeded" else {})))
                 yield _ev(ev)
                 break
-            if (getattr(resp, "headers", {}) or {}).get("x-kryex-fallback"):
-                yield _ev({"type": "notice", "message": FALLBACK_NOTE})
+            hdr_fb = str((getattr(resp, "headers", {}) or {}).get("x-kryex-fallback") or "")
+            if hdr_fb:
+                # One Kryex model couldn't take the call and another Kryex model answered (gateway._free_fallback):
+                # the rest of the turn and the chat go to the one that answered, like an own-key stand-in.
+                fb = await run_in_threadpool(_kryex_switch_info, user, hdr_fb, app_model)
+                if fb and not switched:
+                    model_key, switched, turn_fallback = str(fb["to"]), fb, fb
+                    if not fallback_said:
+                        fallback_said = True
+                        yield _ev({"type": "notice", "message": fb["message"], "fallback": fb})
+                elif not fb:
+                    yield _ev({"type": "notice", "message": FALLBACK_NOTE})
             content, calls, buf, last_check = "", {}, "", time.time()
             step_fallback = None                               # a free stand-in answered this step (kryex_fallback)
             step_usage = None                                  # this model call's usage (the last one it sent)
@@ -739,8 +781,15 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
                         fb = j["kryex_fallback"]
                         step_fallback = turn_fallback = fb
                         if own_spec and fb.get("to"):
-                            # The rest of this turn goes straight to the stand-in (no second refusal per step).
-                            own_spec = dict(own_spec, model=str(fb["to"]), model_key=f"own:openrouter:{fb['to']}")
+                            # The rest of this turn goes straight to the stand-in (no second refusal per step), and the
+                            # chat stays on it after the turn (the app moves its picker: fb["switch"]).
+                            if fb.get("kryex"):
+                                # One of Kryex's own free models (the person's daily free usage): through the gateway
+                                # under its own key -- never OpenRouter on the person's key under a Kryex model's name.
+                                own_spec, model_key = None, str(fb["to"])
+                            else:
+                                own_spec = dict(own_spec, model=str(fb["to"]), model_key=f"own:openrouter:{fb['to']}")
+                            switched = fb
                         if not fallback_said:
                             fallback_said = True
                             yield _ev({"type": "notice", "message": str(fb.get("message") or "")[:400], "fallback": fb})
@@ -825,11 +874,21 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
             blocks = ([{"type": "text", "text": content}] if content else []) + \
                      [{"type": "tool_use", "id": t["id"], "name": t["name"], "input": t["input"]} for t in tcs]
             live["partial"] = ""
+            if not blocks and not stopped and thinking and not thought_only_retried:
+                # The model spent the whole reply thinking and never answered (no text, no tool call): ask once more
+                # with its thinking turned down -- the gateway moves "off" to the lowest level this model really has
+                # (effort_caps.pick) -- and say so in one quiet line, before any "didn't answer".
+                thought_only_retried = True
+                effort = "off"
+                rec["thought_only_retry"] = True
+                yield _ev({"type": "notice", "message": THOUGHT_ONLY_NOTE, "effort_lowered": True})
+                continue
             if not blocks and not stopped:
                 # Nothing came back at all (the model declined, or answered empty): say so, never a blank reply.
-                conv["messages"].append(_display_note("soft_message", EMPTY_NOTE))
+                note = THOUGHT_ONLY_FAILED if thinking else EMPTY_NOTE
+                conv["messages"].append(_display_note("soft_message", note))
                 rec["outcome"] = "empty_answer"
-                yield _ev({"type": "notice", "message": EMPTY_NOTE})
+                yield _ev({"type": "notice", "message": note})
                 break
             if blocks:
                 amsg = {"role": "assistant", "_id": new_id("m"), "_ts": time.time(), "_model": app_model, "content": blocks}
@@ -958,6 +1017,12 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
                     mem_saved = True
                     conv["messages"].append(_display_note("memory_saved", res, _mem_titles=titles[:5]))
         umsg.pop("_memhint", None)
+        if switched and switched.get("to_app_id"):
+            # The chat stays on the model that answered: reopening it, the picker and the next turn all name it (the
+            # person switches back with one click; the app sends the model it shows with every turn).
+            conv["model_id"] = str(switched["to_app_id"])
+            conv["model_key"] = model_key = (str(switched["to"]) if switched.get("kryex")
+                                             else str(switched.get("to_id") or switched["to"]))
         last_answer = next((m.get("_id") for m in reversed(conv["messages"])
                             if m.get("role") == "assistant" and not m.get("_display_only")), "")
         if stopped:
@@ -965,7 +1030,7 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
         conv.setdefault("turn_meta", []).append({"msg_id": last_answer or umsg["_id"], "ts": time.time(),
                                                  "duration_ms": int((time.time() - started) * 1000), "model_id": app_model,
                                                  "output_tokens": out_tokens, "input_tokens": in_tokens,
-                                                 **_cost_fields(money, own_spec), **_answered(turn_fallback),
+                                                 **_cost_fields(money, cost_spec), **_answered(turn_fallback),
                                                  **({"aborted": True} if stopped else {})})
         await run_in_threadpool(_store.save_conv, uid, cid, conv)
         live["saved"] = True
@@ -991,7 +1056,7 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
                 pass
         yield _ev({"type": "done", "aborted": stopped, "conv_id": cid, "model_id": app_model, "msg_id": last_answer,
                    "output_tokens": out_tokens, "steer_applied": steer_applied, "retries": [],
-                   **_cost_fields(money, own_spec), **_answered(turn_fallback),
+                   **_cost_fields(money, cost_spec), **_answered(turn_fallback),
                    **({"credit": turn_credit} if turn_credit else {})})
         if stopped and rec["outcome"] == "ok":
             rec["outcome"] = "stopped"
@@ -1010,7 +1075,7 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
     finally:
         rec.update(ms=int((time.time() - started) * 1000), in_tokens=in_tokens, out_tokens=out_tokens,
                    cache_read_tokens=cache_read, cache_write_tokens=cache_write,
-                   **{k: v for k, v in _cost_fields(money, own_spec).items() if k in ("cost_usd", "calc_cost_usd", "uncosted_calls")},
+                   **{k: v for k, v in _cost_fields(money, cost_spec).items() if k in ("cost_usd", "calc_cost_usd", "uncosted_calls")},
                    closed_early=not live["saved"] and rec["outcome"] != "crash")
         trace("WARNING" if rec["outcome"] not in ("ok", "stopped") else "INFO", "chat turn", **rec)
         # Synchronous on purpose: this also runs when the person closed the tab (the request was cancelled), where

@@ -2014,6 +2014,12 @@ def _own_key_error_plain(status: int, text: str, model_key: str) -> HTTPExceptio
     name = _OWN_PROVIDER_NAMES.get(prov, "your provider")
     if status in (400, 413) and (any(t in low for t in _TOKEN_LIMIT_PHRASES) or ("context" in low and "exceed" in low)):
         return HTTPException(400, f"Upstream error {status}: {text[:600]}")
+    if status == 402 and _own_in_flight(low):
+        # Credit held by the person's other replies still running (OpenRouter's in-flight budget), still refused after
+        # the retries in _proxy_openai: a pause, never "out of credit" -- a 429 the app waits on and sends again.
+        return HTTPException(429, detail={"code": "own_key_credit_held", "provider": prov or None,
+                                          "message": f"{name} is holding your credit for other replies that are still "
+                                                     f"running. Trying again in a moment usually works."})
     if status == 402 or _model_health.classify(status, low) == "billing":
         if prov == "openrouter":
             msg = ("Your OpenRouter account needs more credit for this reply. Add credit on OpenRouter "
@@ -2034,6 +2040,28 @@ def _own_key_error_plain(status: int, text: str, model_key: str) -> HTTPExceptio
 # afford 2381." -- a reply sent without max_tokens is priced at the model's whole output. One retry at what the
 # account can pay for (a little under it) answers instead of failing; too little for a real reply -> the 402 above.
 _OWN_AFFORD_MIN = 1024
+# OpenRouter refuses a paid call in three more ways that are about the size of the hold, not an empty account
+# (production, 2026-11-29: one person's Claude Haiku calls got all three in five minutes and every one of them went to
+# a free stand-in, although their key could pay for a normal reply):
+#   * "This request would exceed your available credits given your current in-flight requests. Retry after in-flight
+#     requests settle" (reason in_flight_budget_exhausted) -- other replies still running hold the credit: wait a
+#     moment and send again with a smaller hold;
+#   * "This request's maximum cost exceeds your available credits. Add credits, or lower max_tokens or prompt size"
+#     (weight_exceeds_budget) -- no figure given: the same call asking for a quarter of the output;
+#   * "can only afford N" again after the first retry (the figure moves with the holds of other replies).
+# At most _OWN_CREDIT_RETRIES more sends, then the refusal goes back as before (ownkey.complete decides on a stand-in).
+_OWN_CREDIT_RETRIES = 2
+_OWN_IN_FLIGHT_WAIT_S = (2.0, 5.0)
+_IN_FLIGHT_RX = None
+
+
+def _own_in_flight(text: str) -> bool:
+    """OpenRouter's "credit held by other replies still running" refusal (a pause, not an empty account)."""
+    import re
+    global _IN_FLIGHT_RX
+    if _IN_FLIGHT_RX is None:
+        _IN_FLIGHT_RX = re.compile(r"in[-_ ]flight (?:requests|budget)", re.I)
+    return bool(_IN_FLIGHT_RX.search(text or ""))
 
 
 def _affordable_tokens(r) -> int:
@@ -2045,6 +2073,46 @@ def _affordable_tokens(r) -> int:
         return 0
     n = int(m.group(1)) * 95 // 100
     return n if n >= _OWN_AFFORD_MIN else 0
+
+
+def _asked_output(body: dict, upstream_model: str) -> int:
+    """The output the call holds credit for: its max_tokens / max_completion_tokens, else what OpenRouter prices a call
+    without one at (the model's own largest reply, from its catalogue entry). 0 when unknown."""
+    for k in ("max_tokens", "max_completion_tokens"):
+        try:
+            v = int(body.get(k) or 0)
+        except (TypeError, ValueError):
+            v = 0
+        if v > 0:
+            return v
+    try:
+        e = (_openrouter_catalogue() or {}).get(upstream_model) or {}
+        tp = e.get("top_provider") if isinstance(e.get("top_provider"), dict) else {}
+        return int(tp.get("max_completion_tokens") or e.get("context_length") or 0)
+    except Exception:
+        return 0
+
+
+def _own_credit_retry(r, body: dict, upstream_model: str, attempt: int):
+    """How to send an own-key call OpenRouter refused for the size of its credit hold once more: (max output tokens, or 0
+    to keep it; seconds to wait first), or None when it can't pay at all (a figure too small for a real reply, no
+    credit, a prompt the credit doesn't cover) -- then the refusal stands. attempt: 0 for the first retry."""
+    if getattr(r, "status_code", 0) != 402:
+        return None
+    text = r.text or ""
+    low = text.lower()
+    asked = _asked_output(body, upstream_model)
+    fit = _affordable_tokens(r)
+    if fit:
+        return (fit, 0.0) if not asked or fit < asked else None
+    if _own_in_flight(low):
+        half = asked // 2 if asked else 0
+        return (half if half >= _OWN_AFFORD_MIN else 0,
+                _OWN_IN_FLIGHT_WAIT_S[min(attempt, len(_OWN_IN_FLIGHT_WAIT_S) - 1)])
+    if "weight_exceeds_budget" in low or "maximum cost exceeds your available credits" in low:
+        quarter = asked // 4 if asked else 0
+        return (quarter, 0.0) if quarter >= _OWN_AFFORD_MIN else None
+    return None
 
 
 def _with_max_tokens(body: dict, n: int) -> dict:
@@ -2172,12 +2240,25 @@ def _proxy_openai(body, base_url, upstream_model, api_key, user_id, model_key, t
             r.close()
             r = _post(url, headers=headers,
                               json=plain_body, stream=stream, timeout=_UPSTREAM_TIMEOUT, allow_redirects=False)
-        fit = _affordable_tokens(r) if _is_own_key(model_key) else 0
-        if fit:
-            log.info("own key: %s can only afford %s output tokens, sent again at that", model_key, fit)
+        # The person's own key, refused for the size of the credit hold (see _own_credit_retry): the same model on the
+        # same key again with a smaller hold -- before anything else answers for it (ownkey.complete's stand-ins).
+        tries = 0
+        while _is_own_key(model_key) and tries < _OWN_CREDIT_RETRIES:
+            plan = _own_credit_retry(r, up_body, upstream_model, tries)
+            if not plan:
+                break
+            n, wait = plan
+            tries += 1
+            log.info("own key: %s refused for its credit hold (%s), sent again%s%s (retry %s/%s)", model_key,
+                     "in-flight" if wait else "afford", f" at {n} output tokens" if n else "",
+                     f" after {wait:.0f}s" if wait else "", tries, _OWN_CREDIT_RETRIES)
             r.close()
-            r = _post(url, headers=headers, json=_with_max_tokens(up_body, fit), stream=stream,
-                              timeout=_UPSTREAM_TIMEOUT, allow_redirects=False)
+            if wait:
+                time.sleep(wait)
+            if n:
+                up_body = _with_max_tokens(up_body, n)
+            r = _post(url, headers=headers, json=up_body, stream=stream,
+                      timeout=_UPSTREAM_TIMEOUT, allow_redirects=False)
     except requests.RequestException as e:
         _upstream_failed(user_id, model_key, t0, breakdown, 0, f"unreachable: {e.__class__.__name__}: {e}")
         raise HTTPException(502, f"Upstream unreachable: {e.__class__.__name__}")
