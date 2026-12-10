@@ -39,6 +39,7 @@ from . import client_filter as _client_filter
 from . import brain as _brain
 from . import free_credit as _free_credit
 from .chat import hopscotch as _hopscotch
+from . import tool_history as _tool_history
 
 log = logging.getLogger("kryex.gateway")
 
@@ -2107,6 +2108,9 @@ def _usage_option_refused(r) -> bool:
 def _proxy_openai(body, base_url, upstream_model, api_key, user_id, model_key, t0,
                   quota_info=None, extra_headers=None, azure=False, api_version="", breakdown=None,
                   effort=None, kryex_paid=False):
+    # Every call answered right after it, whoever built the conversation (app/tool_history.py): one broken pair and
+    # the provider refuses the whole request, every time. The same body when it is already valid.
+    body = _tool_history.repair_body(body, f"openai {model_key}")
     up_body = _paid_body(body) if kryex_paid else dict(body)
     up_body["model"] = upstream_model
     if kryex_paid and _hopscotch.is_hopscotch(base_url):
@@ -2624,6 +2628,9 @@ def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
                      user_id, model_key, t0, quota_info=None, extra_headers=None, breakdown=None,
                      effort=None, show_thinking=False, call_kind=""):
     msgs, system = _openai_messages_to_anthropic(body.get("messages"))
+    # Checked in Anthropic's own terms after the translation (app/tool_history.py): every tool_use answered in the
+    # next message, results first in it, never a conversation that starts with a tool result, no empty text blocks.
+    msgs = _tool_history.repair_anthropic(msgs, f"anthropic {model_key}")
     up = {"model": upstream_model,
           "max_tokens": int(body.get("max_tokens") or 4096),
           "messages": msgs,
@@ -3048,6 +3055,7 @@ def _gemini_native_base(base_url):
 
 def _proxy_gemini(body, base_url, upstream_model, api_key, user_id, model_key, t0,
                   quota_info=None, extra_headers=None, breakdown=None, effort=None, show_thinking=False):
+    body = _tool_history.repair_body(body, f"gemini {model_key}")   # app/tool_history.py
     contents, system_parts = _openai_messages_to_gemini(body.get("messages"))
     up = {"contents": contents}
     if system_parts:
