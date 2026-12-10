@@ -325,14 +325,56 @@ def _fail_signin(state: str, provider: str, step: str, reason: str, detail: str 
     return RedirectResponse(error_url(state, reason))
 
 
+WEB_APP_URL = os.environ.get("KRYEX_WEB_APP_URL", "https://app.kryexlabs.com").rstrip("/")
+
+
+def _state_app(state: str) -> str:
+    """Which app started this sign-in ('web' = app.kryexlabs.com, 'site', 'desktop'; '' when unknown). A label only
+    (app/signin_apps.py): it picks the wording of the finished page, never who may sign in."""
+    try:
+        from . import client_filter as _cf
+        with db() as con:
+            if not _cf.has_column(con, "pending_auth_sessions", "app"):   # before migration 087 (a failed select
+                return ""                                                 # would also spoil the caller's transaction)
+            r = con.run("select app from kryex.pending_auth_sessions where state = :s", s=state)
+        return str(r[0][0] or "") if r else ""
+    except Exception:                                       # a blip: the plain finish page
+        return ""
+
+
 def verified_url(state: str) -> str:
     """Where a finished sign-in lands. A website sign-in (state minted with ?client=web) gets a page that closes
-    itself instead of one that launches the desktop app through kryex://."""
-    return f"{KRYEX_CLOUD_URL}/auth/verified?oauth=1" + ("&web=1" if str(state or "").startswith(WEB_STATE_PREFIX) else "")
+    itself instead of one that launches the desktop app through kryex://. One started on Kryex on the web
+    (app.kryexlabs.com) also says so (&app=web), so that page can offer the way into Kryex when it can't close."""
+    if not str(state or "").startswith(WEB_STATE_PREFIX):
+        return f"{KRYEX_CLOUD_URL}/auth/verified?oauth=1"
+    return f"{KRYEX_CLOUD_URL}/auth/verified?oauth=1&web=1" + ("&app=web" if _state_app(state) == "web" else "")
 
 
 @router.get("/auth/verified", response_class=HTMLResponse)
-def auth_verified(oauth: str = Query(default=""), web: str = Query(default="")):
+def auth_verified(oauth: str = Query(default=""), web: str = Query(default=""), app: str = Query(default="")):
+    if web == "1" and app == "web":
+        # Signed in from app.kryexlabs.com. The tab that started it is already signed in and opens Kryex by itself;
+        # this window then closes. A browser only lets a page close a window a script opened, so when the sign-in
+        # opened anywhere else (a link from Teams / Slack / mail opening the sign-in in another browser, a phone
+        # opening it as a normal tab) the window stayed on "go back to the page you came from" with nothing to
+        # click -- people reported that as "signing up didn't take me to Kryex". After a moment, if it is still
+        # open, it offers Kryex itself (in this browser it is already signed in when it is the same browser; in
+        # another one, Kryex asks for the sign-in once more).
+        return HTMLResponse(_page("Signed in", f"""
+      <div class="status-icon ok">{_CHECK_ICON}</div>
+      <h1>You're signed in</h1>
+      <p id="kx-web-msg">Kryex opens in the page you started from. This window closes on its own.</p>
+      <a class="primary-link" id="kx-open-web" href="{html.escape(WEB_APP_URL, quote=True)}/chat" style="display:none">Open Kryex</a>
+      <script>
+        setTimeout(function() {{ try {{ window.close(); }} catch (e) {{}} }}, 600);
+        setTimeout(function() {{
+          if (window.closed) return;
+          document.getElementById('kx-web-msg').textContent = 'If Kryex didn\\u2019t open where you started, continue here.';
+          document.getElementById('kx-open-web').style.display = 'flex';
+        }}, 1500);
+      </script>
+    """))
     if web == "1":
         return HTMLResponse(_page("Signed in", f"""
       <div class="status-icon ok">{_CHECK_ICON}</div>
@@ -714,6 +756,10 @@ def auth_login(state: str = Query(default=""), mode: str = Query(default=""), re
             <button type="button" class="linklike" id="btn-forgot">Forgot password?</button>
           </div>
           <div class="msg" id="msg-signin"></div>
+          <div class="switch-mode">
+            <span>New to Kryex?</span>
+            <button type="button" class="linklike" id="btn-signin-to-signup">Create an account</button>
+          </div>
         </div>
 
         <div id="view-forgot" class="view">
@@ -946,7 +992,15 @@ def auth_login(state: str = Query(default=""), mode: str = Query(default=""), re
       }});
       var d = await r.json();
       if (!r.ok || !d.access_token) {{
-        setMsg(msgEl, authErr(d, 'Sign-in failed'), false);
+        var m = authErr(d, 'Sign-in failed');
+        // Supabase says "Invalid login credentials" both for a wrong password and for an email with no account yet
+        // (people who are new often type their email under Sign in). Say what it means and both ways forward,
+        // without telling which of the two it is.
+        if (/invalid login credentials/i.test(m)) {{
+          m = 'That email and password don’t match an account. New to Kryex? Choose Create an account below. '
+            + 'Forgot your password? Reset it above.';
+        }}
+        setMsg(msgEl, m, false);
         btn.disabled = false; return;
       }}
       completeSession(d.access_token, d.refresh_token, d.expires_in);
@@ -955,6 +1009,14 @@ def auth_login(state: str = Query(default=""), mode: str = Query(default=""), re
       btn.disabled = false;
     }}
   }}
+  // Someone new who typed their email under Sign in lands on a password field for an account they don't have. One
+  // click takes them to account creation with the email kept (the security check shows there when it is on).
+  $('btn-signin-to-signup').addEventListener('click', function() {{
+    setMode('signup');
+    $('f-email').value = pendingEmail || $('f-email').value || '';
+    showView('view-email');
+    if (!TS_SITE_KEY) {{ continueWithEmail(); }} else {{ $('btn-continue').focus(); }}
+  }});
   $('btn-signin').addEventListener('click', signIn);
   $('f-pass').addEventListener('keydown', function(e) {{ if (e.key === 'Enter') signIn(); }});
 
