@@ -219,6 +219,54 @@ def _model_limits(keys) -> dict:
     return out
 
 
+def _pos_int(v):
+    try:
+        n = int(v)
+    except (TypeError, ValueError):
+        return None
+    return n if n > 0 else None
+
+
+def model_limits_for(user: dict, model_key: str) -> dict:
+    """{context_window, max_output_tokens} of one of the gateway's models as Kryex knows them, for fitting a Kryex Chat
+    conversation into what that model takes (app/chat/engine.py): the admin's declared limits (migration 017), else the
+    model's own provider list -- OpenRouter's public catalogue, Hopscotch's list, the numbers the own-key picker shows.
+    A free-plan account on a free model: never above the free plan's window (what list_models advertises and
+    _free_context_check enforces). A key that's missing = unknown. Never raises."""
+    try:
+        with db() as con:
+            r = con.run("""select context_window, max_output_tokens, provider, base_url, upstream_model, org_id::text
+                             from kryex.gateway_models where key = :k""", k=model_key)
+            if not r:
+                return {}
+            cw, mo, prov, base, up, org = r[0]
+            cap = 0
+            if FREE_CONTEXT_CAP and _is_free_model(org):
+                p = con.run("""select coalesce(org_id::text, ''), settings->'kryex_code'->>'context_window'
+                                 from kryex.profiles where user_id = cast(:u as uuid)""", u=user["sub"])
+                if p and p[0][0] == _policy.FREE_ORG:
+                    cap = max(FREE_CONTEXT_CAP, _pos_int(p[0][1]) or 0)
+    except Exception as e:
+        log.info("model limits unknown for %s: %s", model_key, type(e).__name__)
+        return {}
+    cw, mo = _pos_int(cw), _pos_int(mo)
+    try:
+        if not (cw and mo):
+            if _hopscotch.is_hopscotch(base) or prov == "hopscotch":
+                e = _hopscotch.model(up) or {}
+                cw, mo = cw or _pos_int(e.get("context_window")), mo or _pos_int(e.get("max_output_tokens"))
+            elif "openrouter.ai" in str(base or "").lower() or prov == "openrouter":
+                e = _effort.openrouter_lookup(_openrouter_catalogue(), up) or {}
+                tp = e.get("top_provider") if isinstance(e.get("top_provider"), dict) else {}
+                cw = cw or _pos_int(e.get("context_length")) or _pos_int(tp.get("context_length"))
+                mo = mo or _pos_int(tp.get("max_completion_tokens"))
+    except Exception:
+        pass
+    if cap:
+        cw = min(cw or cap, cap)
+    return {**({"context_window": cw} if cw else {}), **({"max_output_tokens": mo} if mo else {})}
+
+
 def _usage_chunk(rid, created, model_key, tin, tout, cached=None, cache_write=None, cache_write_1h=None,
                  extra=None) -> bytes:
     """The final OpenAI-style streaming chunk that carries token usage

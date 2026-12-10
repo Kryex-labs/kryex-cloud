@@ -108,13 +108,10 @@ def problems_openai(messages) -> list:
                 j += 1
             if not got and j < n and isinstance(messages[j], dict) and messages[j].get("role") == "user" \
                     and isinstance(messages[j].get("content"), list) and any(_is_res(b) for b in messages[j]["content"]):
-                c = messages[j]["content"]
-                lead = 0
-                while lead < len(c) and _is_res(c[lead]):
-                    lead += 1
-                if any(_is_res(b) for b in c[lead:]):
-                    out.append(f"{j}: tool results after other content")
-                got = [str(b.get("tool_use_id") or "") for b in c if _is_res(b)]
+                # Anthropic's shape in an OpenAI-format list: OpenAI, Gemini and the Responses API only read tool
+                # messages (the Anthropic proxy never checks this list: it translates, then repair_anthropic).
+                out.append(f"{j}: tool results inside a user message, not as tool messages")
+                got = [str(b.get("tool_use_id") or "") for b in messages[j]["content"] if _is_res(b)]
                 j += 1
             want = Counter(x for x in ids if x)
             if Counter(got) != want:
