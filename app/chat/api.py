@@ -462,6 +462,22 @@ def delete_key(kid: str, user: dict = Depends(chat_user)):
 
 # ── an earlier chat from the person's cloud machine ─────────────────────────────────────────────────────────────────
 _IMPORT_BLOCKS = ("text", "tool_use", "tool_result")
+# The images a tool round produced (browser screenshots, image files read), which the desktop sends to the model in
+# their own user-role message after the tool results (code_agent; flagged `_tool_images` since 2026-12-10, the text
+# alone before; the second wording is the pre-2026-10-30 one). Images aren't imported, so all that would arrive is that
+# sentence -- drawn as a message the person never sent, and handed to the model as if they had said it.
+_TOOL_IMAGES_PREFIXES = ("(Image(s) for the tool call(s) above", "(Screenshot(s) from browser_screenshot")
+
+
+def _is_tool_images(m: dict) -> bool:
+    if (m or {}).get("role") != "user":
+        return False
+    if m.get("_tool_images"):
+        return True
+    c = m.get("content")
+    first = c if isinstance(c, str) else next((str(b.get("text") or "") for b in c or []
+                                                if isinstance(b, dict) and b.get("type") == "text"), "")
+    return first.lstrip().startswith(_TOOL_IMAGES_PREFIXES)
 
 
 def _clean_import_message(m: dict) -> dict | None:
@@ -470,6 +486,8 @@ def _clean_import_message(m: dict) -> dict | None:
     with its context."""
     role = (m or {}).get("role")
     if role not in ("user", "assistant"):
+        return None
+    if _is_tool_images(m):
         return None
     content = m.get("content")
     if isinstance(content, str):
