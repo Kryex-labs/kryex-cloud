@@ -40,6 +40,7 @@ from . import prices as _prices
 from . import skills as _skills
 from . import store as _store
 from . import tools as _tools
+from .. import tool_history as _tool_history
 
 log = logging.getLogger("kryex.chat")
 
@@ -221,22 +222,15 @@ def _wire(uid: str, conv: dict) -> list:
             out[-1]["content"] = prev + cur
         else:
             out.append(msg)
+    # Every call answered right after it, before the cut (so a call and its result are one piece to keep or leave
+    # out) and again after it: an open call ([Not run.]), a result that landed after a note (a chat brought over from
+    # a machine, a late "chat was closed" answer) moved back to its call, a result whose call is gone made a note.
+    # Repaired here on the way out, never in storage: a conversation saved by older code works on its next message.
+    out = _tool_history.repair_openai(out, "chat")
     pins = set(conv.get("pinned_ids") or [])
     out = _fit(out, [_text_of(m.get("content")) for m in conv.get("messages") or [] if m.get("_id") in pins],
                str(conv.get("working_notes") or ""))
-    # every tool call answered (a crash between a call and its result would make the next request invalid)
-    fixed: list = []
-    for i, w in enumerate(out):
-        fixed.append(w)
-        if w["role"] == "assistant" and w.get("tool_calls"):
-            answered = set()
-            j = i + 1
-            while j < len(out) and out[j]["role"] == "tool":
-                answered.add(out[j]["tool_call_id"]); j += 1
-            for t in w["tool_calls"]:
-                if t["id"] not in answered:
-                    fixed.append({"role": "tool", "tool_call_id": t["id"], "content": "[Not run.]"})
-    return fixed
+    return _tool_history.repair_openai(out, "chat fit")
 
 
 CONTEXT_MAX_CHARS = 400_000            # what one request carries at most (a long chat brought over from a machine)
@@ -253,24 +247,76 @@ def _size(m: dict) -> int:
     return n + sum(len(str((t.get("function") or {}).get("arguments") or "")) for t in m.get("tool_calls") or [])
 
 
+_STEPS_NOTE = ("[Some earlier steps of this answer are left out here to keep the request within its size; the newest "
+               "steps follow. If something from the left-out steps matters, run that tool again.]")
+
+
+def _units(out: list) -> list:
+    """The wire in the pieces that are kept or left out whole: one of the person's messages, or one reply of the model
+    together with the results of its tool calls (a call and its result are never separated)."""
+    units: list = []
+    for m in out:
+        if m.get("role") == "tool" and units:
+            units[-1].append(m)
+        else:
+            units.append([m])
+    return units
+
+
 def _fit(out: list, pinned: list | None = None, notes: str = "") -> list:
-    """Keep the newest part of a very long conversation, starting at one of the person's messages (never in the middle
-    of a tool call and its result), with a note that the start was left out -- and what the person pinned and the
-    working notes, always (the desktop carries both over its compression the same way)."""
+    """Keep a very long conversation within CONTEXT_MAX_CHARS, cutting only between whole pieces (_units), with a note
+    that the start was left out -- and what the person pinned and the working notes, always (the desktop carries both
+    over its compression the same way).
+
+    What is kept, in order: the person's latest message (always: what they asked, with what they attached), the newest
+    steps of the answer to it (the newest always), then older turns, newest first, starting at a person's message.
+    When even the steps of this answer don't all fit, the older ones are left out with a note after the person's
+    message. Before 2026-12-09 the cut walked back from the newest message and then dropped everything that wasn't the
+    person's: a first message with 11 attached files plus one read_file result was over the limit, nothing older was
+    the person's, and the request became a lone tool result -- refused by every provider, on every retry, for good."""
     total = sum(_size(m) for m in out)
     if total <= CONTEXT_MAX_CHARS:
         return out
-    keep, budget = [], CONTEXT_MAX_CHARS
-    for m in reversed(out):
-        budget -= _size(m)
-        if budget < 0 and keep:
-            break
-        keep.append(m)
-    keep.reverse()
-    while keep and not (keep[0]["role"] == "user"):
-        keep.pop(0)
-    if not keep:
-        keep = out[-1:]
+    units = _units(out)
+    size = [sum(_size(m) for m in u) for u in units]
+    last = len(units) - 1
+    cur = next((i for i in range(last, -1, -1) if units[i][0].get("role") == "user"), None)
+    budget = CONTEXT_MAX_CHARS
+    if cur is None:
+        # Nothing of the person's at all (an odd chat brought over from a machine): the newest replies that fit.
+        a = last
+        budget -= size[a]
+        while a > 0 and size[a - 1] <= budget:
+            a -= 1
+            budget -= size[a]
+        keep = [{"role": "user", "content": []}] + [m for u in units[a:] for m in u]
+        start_cut, steps_cut = True, False
+    else:
+        budget -= size[cur]
+        b = last + 1                                   # the first kept step of this answer
+        for i in range(last, cur, -1):
+            if b == last + 1 or size[i] <= budget:
+                budget -= size[i]
+                b = i
+            else:
+                break
+        steps_cut = b > cur + 1
+        a = cur                                        # the first kept piece before the person's latest message
+        if not steps_cut:
+            for i in range(cur - 1, -1, -1):
+                if size[i] > budget:
+                    break
+                budget -= size[i]
+                a = i
+            while a < cur and units[a][0].get("role") != "user":
+                a += 1
+        start_cut = a > 0
+        keep = [m for u in units[a:cur + 1] for m in u]
+        if steps_cut:
+            keep.append({"role": "user", "content": _STEPS_NOTE})
+        keep += [m for u in units[b:] for m in u]
+    if not start_cut:
+        return keep
     first = keep[0]
     kept = json.dumps(keep, ensure_ascii=False)
     lost_pins = [t for t in (pinned or []) if t and t[:200] not in kept]
@@ -278,7 +324,7 @@ def _fit(out: list, pinned: list | None = None, notes: str = "") -> list:
                                                  + "\n---\n".join(t[:4000] for t in lost_pins) if lost_pins else "")
             + (f"\n[Your working notes for this conversation (kept word for word):]\n{notes}" if notes.strip() else "")}
     c = first["content"]
-    keep[0] = {**first, "content": [note] + (c if isinstance(c, list) else [{"type": "text", "text": str(c or "")}])}
+    keep[0] = {**first, "content": [note] + (c if isinstance(c, list) else [{"type": "text", "text": str(c or "")}] if c else [])}
     return keep
 
 
