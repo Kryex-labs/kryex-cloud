@@ -40,7 +40,9 @@ from . import prices as _prices
 from . import skills as _skills
 from . import store as _store
 from . import tools as _tools
+from .. import effort_caps as _effort_caps
 from .. import tool_history as _tool_history
+from . import failures as _failures
 
 log = logging.getLogger("kryex.chat")
 
@@ -173,13 +175,18 @@ def _image_part(uid: str, cid: str, src: dict) -> dict | None:
                                                       f"{base64.b64encode(raw).decode('ascii')}"}}
 
 
-def _wire(uid: str, conv: dict) -> list:
-    """The stored conversation as an OpenAI-format message list (the gateway's input). Display-only notes are left out;
-    a tool call left without its answer gets one, so the list is always valid."""
+def _build(uid: str, conv: dict, caps: dict | None = None, cache: dict | None = None) -> list:
+    """The stored conversation as an OpenAI-format message list (the gateway's input). Display-only notes are left out.
+    caps {stored message index: L}: that message's attached files' text, PDFs and tool results shortened to about L
+    characters each (_shorten); None = everything whole (what is sent whenever it fits). cache: files read from storage
+    once per request, however often the list is built."""
     cid = conv["id"]
     files = conv.get("files") or {}
+    cache = {} if cache is None else cache
+    caps = caps or {}
+    names = _tool_names(conv) if caps else {}
     out: list = []
-    for m in conv.get("messages") or []:
+    for i, m in enumerate(conv.get("messages") or []):
         if not isinstance(m, dict) or m.get("_display_only"):
             continue
         blocks = m.get("content") if isinstance(m.get("content"), list) else [{"type": "text", "text": str(m.get("content") or "")}]
@@ -193,28 +200,44 @@ def _wire(uid: str, conv: dict) -> list:
             if w["content"] or calls:
                 out.append(w)
             continue
+        cap = caps.get(i)
         for b in blocks:
             if b.get("type") == "tool_result":
                 c = b.get("content")
-                out.append({"role": "tool", "tool_call_id": b.get("tool_use_id"),
-                            "content": c if isinstance(c, str) else _text_of(c)})
+                c = c if isinstance(c, str) else _text_of(c)
+                if cap is not None and len(c) > cap:
+                    c = _shorten(c, cap, f"{names.get(b.get('tool_use_id')) or 'tool'} result")
+                out.append({"role": "tool", "tool_call_id": b.get("tool_use_id"), "content": c})
         text = m.get("_task") or _text_of(blocks)
         if m.get("_extra"):
-            text = (text + "\n\n" + m["_extra"]).strip()
+            extra = m["_extra"] if cap is None else _shorten_extra(m["_extra"], cap)
+            text = (text + "\n\n" + extra).strip()
+        left_out = []                                   # PDFs not sent again (an older message of a long chat)
+        if cap is not None and cap < _PDF_SIZE:
+            left_out = [str((files[fid] or {}).get("name") or "attached") for fid in m.get("_pdf") or [] if fid in files]
+            if left_out:
+                text = (text + "\n\n" + "\n".join(f"[PDF {n} is not included here to keep the request within its size; "
+                                                  f"ask the person to attach it again if it matters.]" for n in left_out)).strip()
         if m.get("_memhint"):
             text = (text + "\n\n" + m["_memhint"]).strip()
         parts = [{"type": "text", "text": text}] if text else []
         for b in blocks:
             if b.get("type") == "image" and (b.get("source") or {}).get("type") == "kx_file":
-                p = _image_part(uid, cid, b["source"])
-                if p:
-                    parts.append(p)
-        for fid in m.get("_pdf") or []:
+                key = ("img", (b.get("source") or {}).get("file_id"))
+                if key not in cache:
+                    cache[key] = _image_part(uid, cid, b["source"])
+                if cache[key]:
+                    parts.append(cache[key])
+        for fid in ([] if left_out else m.get("_pdf") or []):
             f = files.get(fid)
-            raw = _store.get_obj(uid, cid, f"f/{fid}") if f else None
-            if raw is not None:
-                parts.append({"type": "file", "file": {"filename": f["name"],
-                              "file_data": "data:application/pdf;base64," + base64.b64encode(raw).decode("ascii")}})
+            key = ("pdf", fid)
+            if key not in cache:
+                raw = _store.get_obj(uid, cid, f"f/{fid}") if f else None
+                cache[key] = (None if raw is None else
+                              {"type": "file", "file": {"filename": f["name"],
+                               "file_data": "data:application/pdf;base64," + base64.b64encode(raw).decode("ascii")}})
+            if cache[key]:
+                parts.append(cache[key])
         if not parts:
             continue
         msg = {"role": "user", "content": parts if any(p["type"] != "text" for p in parts) else text}
@@ -225,20 +248,245 @@ def _wire(uid: str, conv: dict) -> list:
             out[-1]["content"] = prev + cur
         else:
             out.append(msg)
-    # Every call answered right after it, before the cut (so a call and its result are one piece to keep or leave
-    # out) and again after it: an open call ([Not run.]), a result that landed after a note (a chat brought over from
-    # a machine, a late "chat was closed" answer) moved back to its call, a result whose call is gone made a note.
-    # Repaired here on the way out, never in storage: a conversation saved by older code works on its next message.
-    out = _tool_history.repair_openai(out, "chat")
+    return out
+
+
+def _wire(uid: str, conv: dict, budget: int | None = None) -> list:
+    """What the model receives: the conversation (_build), every tool call answered right after it, within `budget`
+    characters (the answering model's own window less the system prompt, the tools and room for its answer:
+    message_budget; CONTEXT_MAX_CHARS when the window isn't known).
+
+    Every call answered right after it, before the cut (so a call and its result are one piece to keep or leave out) and
+    again after it: an open call ([Not run.]), a result that landed after a note (a chat brought over from a machine, a
+    late "chat was closed" answer) moved back to its call, a result whose call is gone made a note. Repaired here on the
+    way out, never in storage: a conversation saved by older code works on its next message.
+
+    A conversation bigger than the budget is made smaller in this order, each step only when the one before isn't
+    enough (2026-12-10: the 12-09 chat lost all 11 of its files to a fixed 400,000-character cut):
+      1. older attached files' text, PDFs and tool results shortened to a head and tail excerpt with a one-line note
+         ("[file X shortened: N of M characters kept]"), all to the same length, as long as fits;
+      2. whole older messages left out, oldest first (_fit), the older ones still sent as short as they go;
+      3. only then the person's latest message and this answer's steps: their files and results shortened the same way;
+      4. last, the oldest steps of this answer (_fit).
+    A conversation that fits is sent exactly as stored: byte for byte the same request (the prompt cache keeps it)."""
+    B = CONTEXT_MAX_CHARS if budget is None else max(int(budget), 1)
+    cache: dict = {}
+    out = _tool_history.repair_openai(_build(uid, conv, None, cache), "chat")
     pins = set(conv.get("pinned_ids") or [])
-    out = _fit(out, [_text_of(m.get("content")) for m in conv.get("messages") or [] if m.get("_id") in pins],
-               str(conv.get("working_notes") or ""))
+    pinned = [_text_of(m.get("content")) for m in conv.get("messages") or [] if m.get("_id") in pins]
+    notes = str(conv.get("working_notes") or "")
+    total = sum(_size(m) for m in out)
+    if total > B:
+        out = _shrink(uid, conv, out, total, B, pinned, notes, cache)
+    out = _fit(out, pinned, notes, B)
     return _tool_history.repair_openai(out, "chat fit")
 
 
-CONTEXT_MAX_CHARS = 400_000            # what one request carries at most (a long chat brought over from a machine)
+# ── shortening before leaving out ──────────────────────────────────────────────────────────────────────────────────
+_PIECE_FLOOR = 1_200        # characters an attached file or a tool result keeps at the least before messages are left out
+_PDF_SIZE = 2_000           # what _size counts for a PDF (or image) part; a PDF gives way once text pieces are this short
+_NOTE_COST = 160            # what the note and the "[…]" mark add to one shortened piece (at most)
+_PDF_NOTE_COST = 160
+_GAP = "\n[…]\n"
+# Where one attachment in _extra ends and the next begins (build_user_message's headers, and the working-notes block a
+# turn adds), so each attached file is shortened on its own and nothing else is.
+_SECTION_RE = re.compile(r"(?m)^\[(?:(Attached(?: [A-Za-z ]+)?|Pasted): ([^\n]*)\]$|The person edited your working notes)")
+
+
+def _tool_names(conv: dict) -> dict:
+    return {b.get("id"): b.get("name") for m in conv.get("messages") or []
+            if isinstance(m, dict) and m.get("role") == "assistant"
+            for b in (m.get("content") if isinstance(m.get("content"), list) else []) if b.get("type") == "tool_use"}
+
+
+def _excerpt(text: str, n: int) -> str:
+    """About n characters of text: its start and its end (where a file's or a result's main facts usually are), cut at
+    a line end where one is near."""
+    tail_n = n // 3
+    head, tail = text[:n - tail_n], (text[-tail_n:] if tail_n else "")
+    j = head.rfind("\n", int(len(head) * 0.9))
+    if j > 0:
+        head = head[:j]
+    k = tail.find("\n", 0, int(len(tail) * 0.1))
+    if k >= 0:
+        tail = tail[k + 1:]
+    return head + _GAP + tail if tail else head
+
+
+def _shorten(text: str, n: int, what: str) -> str:
+    ex = _excerpt(text, n)
+    kept = len(ex) - (len(_GAP) if _GAP in ex else 0)
+    return f"[{what} shortened: {kept} of {len(text)} characters kept]\n{ex}"
+
+
+def _sections(extra: str) -> list:
+    """_extra in pieces [(head, body, tail, name)] that join back to it exactly (head + body + tail); `name` is set only
+    for the body of an attached file or pasted text (what may be shortened)."""
+    marks = list(_SECTION_RE.finditer(extra))
+    if not marks:
+        return [(extra, "", "", "")]
+    out = [(extra[:marks[0].start()], "", "", "")] if marks[0].start() else []
+    for k, mk in enumerate(marks):
+        seg = extra[mk.start():marks[k + 1].start() if k + 1 < len(marks) else len(extra)]
+        nl = seg.find("\n")
+        if not mk.group(1) or mk.group(1) in ("Attached", "Attached PDF") or nl < 0:
+            out.append((seg, "", "", ""))           # a one-line note (a PDF, a file that couldn't be read), the notes block
+            continue
+        body = seg[nl + 1:].rstrip("\n")
+        out.append((seg[:nl + 1], body, seg[nl + 1 + len(body):], mk.group(2).rsplit("/", 1)[-1] or "attached"))
+    return out
+
+
+def _shorten_extra(extra: str, n: int) -> str:
+    return "".join(h + (_shorten(b, n, f"file {name}") if name and len(b) > n else b) + t
+                   for h, b, t, name in _sections(extra))
+
+
+def _pieces(conv: dict) -> dict:
+    """{stored message index: [(characters, is_pdf)]}: what _build can shorten in each of the person's messages."""
+    files = conv.get("files") or {}
+    out: dict = {}
+    for i, m in enumerate(conv.get("messages") or []):
+        if not isinstance(m, dict) or m.get("_display_only") or m.get("role") == "assistant":
+            continue
+        ps = []
+        for b in m.get("content") if isinstance(m.get("content"), list) else []:
+            if b.get("type") == "tool_result":
+                c = b.get("content")
+                ps.append((len(c if isinstance(c, str) else _text_of(c)), False))
+        if m.get("_extra"):
+            ps += [(len(b), False) for _h, b, _t, name in _sections(m["_extra"]) if name]
+        ps += [(_PDF_SIZE, True) for fid in m.get("_pdf") or [] if fid in files]
+        if ps:
+            out[i] = ps
+    return out
+
+
+def _cost(ps: list, cap: int | None) -> int:
+    if cap is None:
+        return sum(s for s, _pdf in ps)
+    return sum((s if cap >= _PDF_SIZE else _PDF_NOTE_COST) if pdf else (s if s <= cap else cap + _NOTE_COST)
+               for s, pdf in ps)
+
+
+def _largest_cap(ps: list, room: int) -> int | None:
+    """The longest length every piece may keep with all of them within `room` (None: not even _PIECE_FLOOR fits)."""
+    lo = _PIECE_FLOOR
+    hi = max([s for s, pdf in ps if not pdf] + [_PDF_SIZE, lo])
+    if not ps or _cost(ps, lo) > room:
+        return None
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if _cost(ps, mid) <= room:
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo
+
+
+def _latest_person(messages: list) -> int | None:
+    """The stored index of the person's latest message (not one that only carries tool results)."""
+    for i in range(len(messages) - 1, -1, -1):
+        m = messages[i]
+        if not isinstance(m, dict) or m.get("_display_only") or m.get("role") == "assistant":
+            continue
+        blocks = m.get("content") if isinstance(m.get("content"), list) else [{"type": "text", "text": str(m.get("content") or "")}]
+        if m.get("_task") or m.get("_extra") or m.get("_pdf") or any(
+                b.get("type") == "image" or (b.get("type") == "text" and str(b.get("text") or "").strip()) for b in blocks):
+            return i
+    return None
+
+
+def _cut_note_size(pinned: list | None, notes: str) -> int:
+    return len(_CUT_NOTE) + 200 + sum(min(len(t), 4000) + 5 for t in (pinned or []) if t) + len(notes or "")
+
+
+def _shrink(uid: str, conv: dict, out: list, total: int, budget: int, pinned: list, notes: str, cache: dict) -> list:
+    """Steps 1-3 of _wire's order (leaving out whole messages, and step 4, are _fit's). Returns the list to fit."""
+    pieces = _pieces(conv)
+    cur = _latest_person(conv.get("messages") or [])
+    older = [i for i in pieces if cur is None or i < cur]
+    now = [i for i in pieces if cur is not None and i >= cur]
+    old_ps = [p for i in older for p in pieces[i]]
+    now_ps = [p for i in now for p in pieces[i]]
+    rest = total - _cost(old_ps, None) - _cost(now_ps, None)
+    if old_ps:
+        cap = _largest_cap(old_ps, budget - rest - _cost(now_ps, None))
+        if cap is not None:                                        # 1. older pieces shortened, nothing left out
+            return _tool_history.repair_openai(_build(uid, conv, {i: cap for i in older}, cache), "chat shortened")
+    caps = {i: _PIECE_FLOOR for i in older}                        # 2. as short as they go; _fit leaves out the oldest
+    built = _tool_history.repair_openai(_build(uid, conv, caps, cache), "chat shortened") if caps else out
+    if not now_ps:
+        return built
+    units = _units(built)
+    c = next((k for k in range(len(units) - 1, -1, -1) if units[k][0].get("role") == "user"), None)
+    if c is None:
+        return built
+    now_size = sum(_size(m) for u in units[c:] for m in u)
+    room = budget - _cut_note_size(pinned, notes)
+    if now_size <= room:
+        return built
+    cap = _largest_cap(now_ps, room - (now_size - _cost(now_ps, None)))   # 3. the latest message and this answer's steps
+    caps.update({i: cap if cap is not None else _PIECE_FLOOR for i in now})
+    return _tool_history.repair_openai(_build(uid, conv, caps, cache), "chat shortened")
+
+
+# What one request's messages carry at most when the answering model's context window isn't known (message_budget
+# uses the model's own window whenever Kryex knows it).
+CONTEXT_MAX_CHARS = 400_000
 _CUT_NOTE = ("[Earlier messages of this conversation are not included here because it is very long. If something "
              "from early on matters, ask the person.]")
+_ANSWER_ROOM = 16_000        # tokens kept for the model's answer (more at High effort and up: effort_caps' output floors)
+_ESTIMATE_SLACK = 0.05       # of the window: what the characters / 4 estimate may be off by
+_BUDGET_MIN = 8_000          # characters: a tiny window still gets the person's message
+# A provider that says the prompt is too long anyway (the estimate was off, or a free stand-in with a smaller window
+# answered): the same step again with the conversation fitted into this much of the budget, then less, for the rest of
+# the turn -- instead of a failure card the person can't get past.
+_TOO_LONG_SCALE, _TOO_LONG_TRIES = 0.7, 4
+
+
+def context_limits(user: dict, model_key: str, own_spec: dict | None = None) -> dict:
+    """{context_window, max_output_tokens} of the model answering this turn, as Kryex knows them (the gateway's model
+    rows and the providers' lists; own keys: the provider's list). {} = unknown. Never raises."""
+    try:
+        if own_spec:
+            return _ownkey.model_limits(str(own_spec.get("provider") or ""), str(own_spec.get("model") or ""))
+        from .. import gateway as _gw
+        return _gw.model_limits_for(user, model_key)
+    except Exception as e:
+        log.info("chat: model limits unknown (%s)", type(e).__name__)
+        return {}
+
+
+def message_budget(limits: dict | None, system_chars: int = 0, tools_chars: int = 0, effort: str = "",
+                   scale: float = 1.0) -> int:
+    """Characters the conversation may take in one request: the model's context window (tokens, at the app's own
+    characters / 4) less room for its answer, a little slack for the estimate, the system prompt and the tools. No cap
+    below the model's own limit; CONTEXT_MAX_CHARS only when the window isn't known (as before 2026-12-10)."""
+    cw = int((limits or {}).get("context_window") or 0)
+    if cw <= 0:
+        return max(int(CONTEXT_MAX_CHARS * scale), 1)
+    answer = max(_ANSWER_ROOM, _effort_caps._OUTPUT_FLOOR.get(_effort_caps.normalize_level(effort), 0))
+    mo = int((limits or {}).get("max_output_tokens") or 0)
+    if mo > 0:
+        answer = min(answer, mo)
+    answer = min(answer, cw // 4)
+    chars = (cw - answer - int(cw * _ESTIMATE_SLACK)) * 4 - int(system_chars) - int(tools_chars)
+    return max(int(chars * scale), _BUDGET_MIN)
+
+
+def _too_long(e=None, resp=None) -> bool:
+    """A provider (or the free plan's own check) refusing the request because the prompt is bigger than the model's
+    window."""
+    try:
+        if e is not None:
+            status, said = _failures.exc_upstream(e)
+        else:
+            body = _json_body(resp) if isinstance(resp, JSONResponse) else {}
+            status, said = int(getattr(resp, "status_code", 0) or 0), str(body.get("message") or body.get("detail") or "")
+        return _failures.kind_of(status, said) == "context_too_long" or (int(status) == 413)
+    except Exception:
+        return False
 
 
 def _size(m: dict) -> int:
@@ -266,8 +514,9 @@ def _units(out: list) -> list:
     return units
 
 
-def _fit(out: list, pinned: list | None = None, notes: str = "") -> list:
-    """Keep a very long conversation within CONTEXT_MAX_CHARS, cutting only between whole pieces (_units), with a note
+def _fit(out: list, pinned: list | None = None, notes: str = "", budget: int | None = None) -> list:
+    """Keep a very long conversation within `budget` characters (CONTEXT_MAX_CHARS when not given), cutting only between
+    whole pieces (_units), with a note
     that the start was left out -- and what the person pinned and the working notes, always (the desktop carries both
     over its compression the same way).
 
@@ -277,14 +526,15 @@ def _fit(out: list, pinned: list | None = None, notes: str = "") -> list:
     message. Before 2026-12-09 the cut walked back from the newest message and then dropped everything that wasn't the
     person's: a first message with 11 attached files plus one read_file result was over the limit, nothing older was
     the person's, and the request became a lone tool result -- refused by every provider, on every retry, for good."""
+    limit = CONTEXT_MAX_CHARS if budget is None else budget
     total = sum(_size(m) for m in out)
-    if total <= CONTEXT_MAX_CHARS:
+    if total <= limit:
         return out
     units = _units(out)
     size = [sum(_size(m) for m in u) for u in units]
     last = len(units) - 1
     cur = next((i for i in range(last, -1, -1) if units[i][0].get("role") == "user"), None)
-    budget = CONTEXT_MAX_CHARS
+    budget = limit
     if cur is None:
         # Nothing of the person's at all (an odd chat brought over from a machine): the newest replies that fit.
         a = last
@@ -677,6 +927,10 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
             yield _ev({"type": "approval_result", "approval_id": aid, "tool_id": tool_id,
                        "approved": bool(answer and answer["approved"])})
         last_sig, repeats = None, 0
+        # What the conversation may take in each request: the answering model's own window (message_budget).
+        limits = await run_in_threadpool(context_limits, user, model_key, own_spec)
+        tools_chars = len(json.dumps(turn_tools, ensure_ascii=False))
+        fit_scale, too_long_tries = 1.0, 0
         fallback_said = False                                  # the "answered by a free model" line, once per turn
         turn_fallback = None                                   # the free stand-in that answered (shown under the reply)
         switched = None                                        # the stand-in this chat moved to (kept after the turn)
@@ -701,10 +955,10 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
                                          "content": [{"type": "text", "text": s["text"]}]})
                 steer_applied.append(s["id"])
                 yield _ev({"type": "steer_applied", "id": s["id"], "text": s["text"], "msg_id": s["id"]})
+            sys_text = _system(uid, cid, str(p.get("ui_language") or ""), about, bool(conn_defs))
+            budget = message_budget(limits, len(sys_text), tools_chars, effort, fit_scale)
             body = {"model": model_key, "stream": True, "stream_options": {"include_usage": True},
-                    "messages": [{"role": "system", "content": _system(uid, cid, str(p.get("ui_language") or ""), about,
-                                                                       bool(conn_defs))}]
-                    + _wire(uid, conv),
+                    "messages": [{"role": "system", "content": sys_text}] + _wire(uid, conv, budget),
                     "tools": turn_tools, "kryex_surface": "chat", "kryex_session": cid, "kryex_thinking": "show"}
             if effort:
                 body["reasoning_effort"] = effort
@@ -716,6 +970,14 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
                 else:
                     resp = await run_in_threadpool(_gw._chat_completions, request, body, user)
             except HTTPException as e:
+                if too_long_tries < _TOO_LONG_TRIES and _too_long(e):
+                    # Bigger than the model takes after all: the same step, fitted into less (_wire shortens older
+                    # files first). Not a failure the person sees unless even the smallest fit is refused.
+                    too_long_tries += 1
+                    fit_scale *= _TOO_LONG_SCALE
+                    log.warning("chat: prompt too long for %s, fitting into %d%% (try %d)", model_key,
+                                int(fit_scale * 100), too_long_tries)
+                    continue
                 # The model that actually failed (a free stand-in later in the turn, after a switch, names itself).
                 failed_id = (f"own:{own_spec['key_id']}:{own_spec['model']}" if own_spec and own_spec.get("key_id")
                              else model_key)
@@ -736,6 +998,12 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
                 yield _ev(ev)
                 break
             if isinstance(resp, JSONResponse) or getattr(resp, "status_code", 200) != 200 or not hasattr(resp, "body_iterator"):
+                if too_long_tries < _TOO_LONG_TRIES and getattr(resp, "status_code", 200) != 200 and _too_long(resp=resp):
+                    too_long_tries += 1
+                    fit_scale *= _TOO_LONG_SCALE
+                    log.warning("chat: prompt too long for %s, fitting into %d%% (try %d)", model_key,
+                                int(fit_scale * 100), too_long_tries)
+                    continue
                 ev = error_event(resp=resp, model_id=app_model)
                 rec.update(outcome=ev["type"], error=f"HTTP {getattr(resp, 'status_code', '?')}: {str(ev.get('message') or '')[:160]}")
                 conv["messages"].append(_display_note(ev["type"], ev["message"], _model_id=app_model,

@@ -435,6 +435,30 @@ def _context_window(provider: str, model: str):
         return None
 
 
+def model_limits(provider: str, model: str) -> dict:
+    """{context_window, max_output_tokens} of a model used with the person's own key, as its provider's list says
+    (OpenRouter's catalogue, Hopscotch's list); a key that's missing = unknown (other providers: both). Kryex Chat fits a
+    conversation into it (app/chat/engine.py). Never raises."""
+    out = {}
+    cw = _context_window(provider, model)
+    if cw:
+        out["context_window"] = cw
+    try:
+        mo = None
+        if provider == "hopscotch":
+            from . import hopscotch as _hs
+            mo = (_hs.model(model) or {}).get("max_output_tokens")
+        elif provider == "openrouter":
+            from .. import gateway as _gw
+            tp = ((_gw._openrouter_catalogue() or {}).get(model) or {}).get("top_provider")
+            mo = tp.get("max_completion_tokens") if isinstance(tp, dict) else None
+        if mo and int(mo) > 0:
+            out["max_output_tokens"] = int(mo)
+    except Exception:
+        pass
+    return out
+
+
 # ── prompt caching with the person's own key ────────────────────────────────────────────────────────────────────────
 # A chat re-sends its whole conversation on every model step (each tool call is one more step). With prompt caching the
 # provider keeps the repeated part and bills it at a fraction (Claude: a tenth); without it every step pays full price
