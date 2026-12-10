@@ -297,7 +297,18 @@ def describe(status, text: str, provider: str, model: str, label: str = "", *, p
     out = {"kind": kind, "model": model, "model_label": name, "provider": prov or None, "provider_name": pname,
            "paid": paid, "status": int(status or 0) or None, "said": scrub(text), "alternatives": []}
     if kind == "no_credit":
-        if is_or:
+        if is_or and is_free_model(model):
+            # A FREE model refused for credit (2026-12-10): OpenRouter caps how long a request may be on an account
+            # without credit ("Prompt tokens limit exceeded: 16149 > 7933 ... upgrade to a paid account"). Since chats
+            # move to the free model that stood in, this is the likely next failure there -- never call it a paid
+            # model, never promise that free models keep working.
+            out["title"] = f"{name} needs OpenRouter credit for this reply"
+            if re.search(r"prompt tokens limit", str(text or ""), re.I):
+                out["message"] = ("It's a free model, but OpenRouter limits how long a request can be on an account "
+                                  f"without credit, and this chat is now longer than that. {TOP_UP} Or start a new chat.")
+            else:
+                out["message"] = f"OpenRouter wants credit on your account for this reply, even for a free model. {TOP_UP}"
+        elif is_or:
             out["title"] = f"{name} needs OpenRouter credit"
             out["message"] = (f"{name} is a paid model, and your OpenRouter account doesn't have enough credit for this "
                               f"reply. {TOP_UP} Free models keep working without credit.")
