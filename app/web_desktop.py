@@ -20,6 +20,11 @@ used on someone else's computer -- must not be enough on its own:
                                list: id, title, Chat/Code, repo, updated_at, status. Never content. Cleaned and capped.
   GET  /v1/web/sessions        desktop licence of an allowed computer -> that list (no machine wake-up).
 
+CLOUD MACHINES ARE OFF since 2026-12-16 (KRYEX_WEB_CODE, the same switch as kryex-web's broker): Code runs in the desktop
+app, the web is Chat. GET /v1/web/sessions then answers 403 {"code": "enterprise"}, the answer every desktop since
+0.2.42 takes as "this person has no cloud sessions": its Kryex Cloud section isn't shown, with no message. (From 0.2.46
+it also takes away "Cloud…" and "Continue in cloud".) The broker refuses the connection itself, with the reason.
+
 A desktop pass never touches web presence: Kryex's free models on the cloud machine stay tied to the person's BROWSER.
 Off (404) until KRYEX_DESKTOP_BROKER_KEY is set.
 """
@@ -320,8 +325,14 @@ async def sessions_summary(request: Request):
     return {"ok": True, "count": len(sessions)}
 
 
+def web_code_on() -> bool:
+    return os.environ.get("KRYEX_WEB_CODE", "off").strip().lower() == "on"
+
+
 @router.get("/v1/web/sessions")
 def my_cloud_sessions(request: Request, user: dict = Depends(license_user)):
+    if not web_code_on():
+        _refuse(403, "enterprise", "Cloud sessions have ended. Kryex Code runs on your computer, in the desktop app.")
     d = _desktop(user, request)
     _require_allowed(d)
     with db() as con:
