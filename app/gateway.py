@@ -2194,8 +2194,9 @@ def _free_fallback(request, body: dict, user: dict, user_id: str, model_key: str
 
 
 def _is_capacity_refusal(status: int, low: str) -> bool:
-    # Same judgement as the model-call doctor's "billing" kind, so the incident it files and this message agree.
-    return status in (400, 402, 403, 429) and _model_health.classify(status, low) == "billing"
+    # Same judgement as the model-call doctor's "billing" kind, so the incident it files and this message agree. Or the
+    # provider closed Kryex's account: no chat is at fault, and starting a new one can't help.
+    return status in (400, 402, 403, 429) and (_model_health.ORG_OFF in low or _model_health.classify(status, low) == "billing")
 
 
 def _working_alternatives(user_id: str, model_key: str, base_url: str) -> list:
@@ -2827,7 +2828,8 @@ def _openai_messages_to_anthropic(messages):
                 blocks.append({
                     "type": "tool_use",
                     "id": tc.get("id") or "",
-                    "name": fn.get("name") or "",
+                    # Claude refuses other characters here too, and models of other makers invent names ("functions.search")
+                    "name": re.sub(r"[^a-zA-Z0-9_-]", "_", str(fn.get("name") or "tool"))[:128],
                     "input": args if isinstance(args, dict) else {},      # some models write [] or null; Claude wants an object
                 })
             msgs.append({"role": "assistant", "content": blocks or [{"type": "text", "text": ""}]})

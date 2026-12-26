@@ -800,7 +800,7 @@ def _down_event(model_key: str, refused: bool = False) -> dict | None:
     if refused:
         return {"type": "error", "detail": "kryex_chat_refused",
                 "message": f"{name} couldn't take something in this chat, so there's no answer to this message. Start a new "
-                           "chat and send it there. Nothing came off your free usage."}
+                           "chat and send it there."}
     return {"type": "error", "detail": "kryex_model_down",
             "message": f"{name} can't answer right now. That's on Kryex's side, not yours, and nothing was lost. Try again "
                        f"in a few minutes, or use your own key or OpenRouter to keep going."}

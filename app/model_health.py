@@ -73,9 +73,14 @@ REMIND_KINDS = ("auth", "billing", "model_gone", "unavailable")
 CLEARED_BY_SUCCESS = ("rate_limited", "unavailable", "auth", "billing", "model_gone", "other")
 
 
+ORG_OFF = "organization has been disabled"     # Anthropic closed the account behind the key: a 400, like a badly formed request
+
+
 def classify(status: int | None, text: str) -> str:
     t = (text or "").lower()
     s = int(status or 0)
+    if ORG_OFF in t:
+        return "auth"
     if any(p in t for p in _CONTEXT_PHRASES) or s == 413:
         return "context_too_long"
     if _BILLING_RE.search(t) or s == 402:
