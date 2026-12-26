@@ -74,7 +74,7 @@ def _load(con, uid: str) -> dict:
     except (TypeError, ValueError):
         daily_at = 0.0
     return {"generate": raw.get("generate", True) is not False, "search_chats": raw.get("search_chats", True) is not False,
-            "entries": entries, "daily_at": daily_at, "news": news}
+            "entries": entries, "daily_at": daily_at, "news": news, "unread": raw.get("unread") is True}
 
 
 def _save(con, uid: str, mem: dict) -> None:
@@ -84,6 +84,7 @@ def _save(con, uid: str, mem: dict) -> None:
             m=json.dumps({"generate": bool(mem.get("generate", True)), "search_chats": bool(mem.get("search_chats", True)),
                           "entries": mem.get("entries") or [],
                           **({"daily_at": mem["daily_at"]} if mem.get("daily_at") else {}),
+                          **({"unread": True} if mem.get("unread") else {}),
                           **({"news": mem["news"]} if isinstance(mem.get("news"), dict) else {})}), u=uid)
 
 
@@ -616,14 +617,19 @@ def apply_daily(con, uid: str, reply: str) -> dict:
 
 def _daily_mark(con, uid: str, at: float, titles=None) -> None:
     def change(mem):
-        mem["daily_at"] = round(at, 3)
+        mem["daily_at"], mem["unread"] = round(at, 3), False
         if titles:
             mem["news"] = {"at": round(at, 3), "titles": list(dict.fromkeys(titles))[:5], "seen": False}
         return {"ok": True}
     _mutate(con, uid, change)
 
 
-_UNREADABLE: set = set()       # whose last pass gave nothing readable: one more try next hour, then that day is let go
+def _first_unreadable(con, uid: str) -> bool:
+    """A pass that gave nothing readable is tried once more the next hour, then that day is let go. True the first time."""
+    def change(mem):
+        first, mem["unread"] = not mem["unread"], True
+        return {"ok": True, "first": first}
+    return _mutate(con, uid, change)["first"]
 
 
 def daily_review(uid: str) -> dict:
@@ -649,10 +655,8 @@ def daily_review(uid: str) -> dict:
         return {"skipped": why}
     with _db() as con:
         out = apply_daily(con, uid, text)
-        if not out.get("ok") and uid not in _UNREADABLE:
-            _UNREADABLE.add(uid)
+        if not out.get("ok") and _first_unreadable(con, uid):
             return {"skipped": "unreadable"}
-        _UNREADABLE.discard(uid)
         _daily_mark(con, uid, now, out.get("titles") if out.get("ok") else None)
     return {"saved": out.get("changed", 0)} if out.get("ok") else {"skipped": "unreadable"}
 

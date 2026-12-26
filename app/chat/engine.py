@@ -788,14 +788,19 @@ def _pace_wait(e) -> int:
     return n if 0 < n <= 61 else 0
 
 
-def _down_event(model_key: str) -> dict | None:
+def _down_event(model_key: str, refused: bool = False) -> dict | None:
     """One of Kryex's own models couldn't answer and nothing could stand in: said in words. The provider's raw answer (it
     is in the log) read to the person as if THEIR access had changed, with a Request access button that can't help. None
-    for an organization's own model: there the provider's words tell its admin what to fix."""
+    for an organization's own model: there the provider's words tell its admin what to fix. refused: the model won't take
+    this conversation as it is, so sending it again can't help and a new chat can."""
     from .. import gateway as _gw
     if not _gw.is_kryex_model(model_key):
         return None
     name = _failures.short_name(_gw.model_name(model_key) or "This model")
+    if refused:
+        return {"type": "error", "detail": "kryex_chat_refused",
+                "message": f"{name} couldn't take something in this chat, so there's no answer to this message. Start a new "
+                           "chat and send it there. Nothing came off your free usage."}
     return {"type": "error", "detail": "kryex_model_down",
             "message": f"{name} can't answer right now. That's on Kryex's side, not yours, and nothing was lost. Try again "
                        f"in a few minutes, or use your own key or OpenRouter to keep going."}
@@ -1005,7 +1010,7 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
         fallback_said = False                                  # the "answered by a free model" line, once per turn
         turn_fallback = None                                   # the free stand-in that answered (shown under the reply)
         switched = None                                        # the stand-in this chat moved to (kept after the turn)
-        thought_only_retried = False                           # one ask-again with less thinking per turn
+        thought_only_retried = dropped_retried = False         # one ask-again with less thinking per turn, one as it was
         turn_credit = None                                     # Kryex's free credit after this turn (app/free_credit.py)
         if off:
             fallback_said, switched, turn_fallback = True, off, off
@@ -1036,7 +1041,8 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
             budget = message_budget(limits, len(sys_text), tools_chars, effort, fit_scale)
             body = {"model": model_key, "stream": True, "stream_options": {"include_usage": True},
                     "messages": [{"role": "system", "content": sys_text}] + _wire(uid, conv, budget),
-                    "tools": turn_tools, "kryex_surface": "chat", "kryex_session": cid, "kryex_thinking": "show"}
+                    "tools": turn_tools, "kryex_surface": "chat", "kryex_from_chat": True, "kryex_session": cid,
+                    "kryex_thinking": "show"}
             if effort:
                 body["reasoning_effort"] = effort
             rec["steps"] += 1
@@ -1080,10 +1086,11 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
                     break
                 ev = error_event(e, model_id=app_model)
                 rec.update(outcome=ev["type"], error=f"HTTP {e.status_code}: {str(ev.get('message') or '')[:160]}")
-                # The provider's side, or (a 503 in plain words) Kryex's own stored key can't be read.
-                if not own_spec and (_gw._provider_side(e) or str(e.detail).startswith("Upstream error 404")
+                # The provider's side, or (a 503 in plain words) Kryex's own stored key can't be read; or it refused the chat.
+                refused = _gw._upstream_code(e) in (400, 413, 422)
+                if not own_spec and (refused or _gw._provider_side(e) or str(e.detail).startswith("Upstream error 404")
                                      or (e.status_code == 503 and isinstance(e.detail, str))):
-                    ev = await run_in_threadpool(_down_event, model_key) or ev
+                    ev = await run_in_threadpool(_down_event, model_key, refused) or ev
                 conv["messages"].append(_display_note(ev["type"], ev["message"], _model_id=app_model,
                                                       **({"_quota": ev.get("quota")} if ev["type"] == "quota_exceeded" else {})))
                 yield _ev(ev)
@@ -1242,13 +1249,14 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
             blocks = ([{"type": "text", "text": content}] if content else []) + \
                      [{"type": "tool_use", "id": t["id"], "name": t["name"], "input": t["input"]} for t in tcs]
             live["partial"] = ""
-            if not blocks and not stopped and thinking and not thought_only_retried:
+            if not blocks and not stopped and thinking and dropped and not dropped_retried:
+                dropped_retried = True                         # the provider broke off while it still thought: just again
+                continue
+            if not blocks and not stopped and thinking and not dropped and not thought_only_retried:
                 # The model spent the whole reply thinking and never answered (no text, no tool call): ask once more
                 # with its thinking turned down -- the gateway moves "off" to the lowest level this model really has
                 # (effort_caps.pick) -- and say so in one quiet line, before any "didn't answer".
                 thought_only_retried = True
-                if dropped:                                    # the provider broke off while it still thought: just again
-                    continue
                 effort = "off"
                 rec["thought_only_retry"] = True
                 yield _ev({"type": "notice", "message": THOUGHT_ONLY_NOTE, "effort_lowered": True})

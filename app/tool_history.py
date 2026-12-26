@@ -15,7 +15,8 @@ bytes), and otherwise a valid copy:
   * a result whose call isn't in the conversation becomes a short plain note where it was (never a tool result);
   * a second result for the same call is dropped; a call id used twice is renamed on the wire (pairs stay together);
   * the conversation never starts with the model's turn or a tool result (a short note goes first);
-  * Anthropic only: tool results first in their message, no empty text blocks or empty messages.
+  * Anthropic only: tool results first in their message, no empty text blocks or empty messages (blank ones neither: many
+    models write a line break before a tool call); call ids of letters, digits, _ and - (others are respelled).
 Nothing stored is rewritten: a conversation saved by older code is repaired on its next request and simply works.
 problems_openai / problems_anthropic say what is wrong (the definition of valid the repair is held to; tests use them).
 """
@@ -23,6 +24,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from collections import Counter
 
 log = logging.getLogger("kryex.tool_history")
@@ -31,6 +33,7 @@ NOT_RUN = "[Not run.]"
 ORPHAN_NOTE = "[An earlier tool result (the call it answered is no longer part of this conversation):]\n"
 ORPHAN_MAX = 2000
 START_NOTE = "[Earlier messages of this conversation are not included here.]"
+_ID_BAD = re.compile(r"[^a-zA-Z0-9_-]")     # what Anthropic refuses in a call id ("functions.search:0" from other models)
 _SYS = ("system", "developer")
 
 
@@ -43,8 +46,12 @@ def _is_res(b) -> bool:
     return isinstance(b, dict) and b.get("type") == "tool_result"
 
 
+def _blank(c) -> bool:
+    return isinstance(c, str) and not c.strip()
+
+
 def _empty_text(b) -> bool:
-    return isinstance(b, dict) and b.get("type") == "text" and not str(b.get("text") or "")
+    return isinstance(b, dict) and b.get("type") == "text" and not str(b.get("text") or "").strip()
 
 
 def _text(c) -> str:
@@ -138,7 +145,7 @@ def problems_anthropic(msgs) -> list:
             out.append(f"{i}: not a user or assistant message")
             continue
         c = m.get("content")
-        if c is None or c == "" or c == []:
+        if c is None or c == [] or _blank(c):
             out.append(f"{i}: empty {m['role']} message")
             continue
         if isinstance(c, list) and any(_empty_text(b) for b in c):
@@ -150,6 +157,8 @@ def problems_anthropic(msgs) -> list:
                     out.append(f"{i}: a call without an id")
                 elif x in seen:
                     out.append(f"{i}: call id {x} used twice")
+                elif _ID_BAD.search(x):
+                    out.append(f"{i}: call id {x} has characters Anthropic refuses")
                 seen.add(x)
             if ids:
                 nxt = msgs[i + 1] if i + 1 < n else None
@@ -190,7 +199,7 @@ def _parse(messages: list, fmt: str) -> list:
             if fmt == "openai":
                 items.append({"k": "asst", "m": m, "ids": _oa_calls(m), "empty": _oa_empty_assistant(m)})
             else:
-                blocks = [b for b in c if not _empty_text(b)] if isinstance(c, list) else c
+                blocks = [b for b in c if not _empty_text(b)] if isinstance(c, list) else ("" if _blank(c) else c)
                 ids = [str(b.get("id") or "") for b in blocks if _is_use(b)] if isinstance(blocks, list) else []
                 items.append({"k": "asst", "m": m, "ids": ids, "blocks": blocks, "empty": not blocks})
         elif role == "user":
@@ -202,7 +211,7 @@ def _parse(messages: list, fmt: str) -> list:
                 if rest:
                     items.append({"k": "user", "m": m, "rest": rest})
             elif fmt == "anthropic":
-                rest = [b for b in c if not _empty_text(b)] if isinstance(c, list) else c
+                rest = [b for b in c if not _empty_text(b)] if isinstance(c, list) else ("" if _blank(c) else c)
                 if rest:
                     items.append({"k": "user", "m": m, "rest": rest})
             else:
@@ -212,8 +221,9 @@ def _parse(messages: list, fmt: str) -> list:
     return items
 
 
-def _pair(items: list, stats: Counter) -> list:
-    """Each assistant item followed by its results (or placeholders); results left over become notes or are dropped."""
+def _pair(items: list, stats: Counter, plain_ids: bool = False) -> list:
+    """Each assistant item followed by its results (or placeholders); results left over become notes or are dropped.
+    plain_ids: call ids respelled with the characters Anthropic takes."""
     n, consumed, answered, used, out = len(items), set(), set(), set(), []
     for k, it in enumerate(items):
         kind = it["k"]
@@ -232,9 +242,10 @@ def _pair(items: list, stats: Counter) -> list:
                         if o["k"] == "res" and o["id"] == cid and q not in consumed:
                             p = q
                             break
-                wire = cid
-                if not cid or cid in used:
-                    wire = f"{cid or 'call'}_kx{k}_{x}"
+                wire = _ID_BAD.sub("_", cid) if plain_ids else cid
+                if not wire or wire in used:
+                    wire = f"{wire or 'call'}_kx{k}_{x}"
+                if wire != cid:
                     stats["renamed"] += 1
                 used.add(wire)
                 if p is not None:
@@ -375,7 +386,7 @@ def repair_anthropic(msgs, where: str = ""):
     if not bad:
         return msgs
     stats: Counter = Counter()
-    fixed = _build_anthropic(_pair(_parse(msgs, "anthropic"), stats))
+    fixed = _build_anthropic(_pair(_parse(msgs, "anthropic"), stats, plain_ids=True))
     _report(where, "anthropic", bad, stats)
     return fixed
 

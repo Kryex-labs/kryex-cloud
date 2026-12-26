@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import queue
+import re
 import threading
 import time
 from datetime import date, datetime, timedelta, timezone
@@ -674,6 +675,7 @@ def _chat_completions(request: Request, body: dict, user: dict):
     user_id   = user["sub"]
     surface   = _client_filter.surface_of_body(body)    # read before kryex_* fields are dropped below
     call_kind = str(body.get("kryex_call") or "")        # read before _strip_effort drops every kryex_* field
+    from_chat = bool(body.get("kryex_from_chat"))        # Kryex Chat's own engine (a desktop session with no folder says "chat" too)
     brain_ctx = None
     if model_key.startswith("own:"):
         return _own_key_call(request, body, user, surface)
@@ -782,8 +784,8 @@ def _chat_completions(request: Request, body: dict, user: dict):
                     "code": "rules_unavailable",
                     "message": "Your organization's rules couldn't be checked, so this request wasn't sent. Try again."})
         body, requested = _strip_effort(body)
-        if call_kind == "side" and not requested and kind == "anthropic" and _is_free_model(model_org):
-            body, requested = _short_answer(body)
+        if _is_free_model(model_org):
+            body, requested = _short_answer(body, requested, kind, call_kind)
         effort = None
         if not blocked:
             effort = _resolve_effort(con, user_id, model_key, requested, kind, provider, base_url,
@@ -794,7 +796,7 @@ def _chat_completions(request: Request, body: dict, user: dict):
     t0 = time.time()
     bd = _prompt_breakdown(body)          # what the prompt is made of, for the console's usage view
     # ...and which app it came from (web machine or desktop app; Chat/Code when the app said): app/client_filter.py.
-    bd = {**(bd or {}), "client": _client_filter.client_of_claims(user), "surface": surface}
+    bd = {**(bd or {}), "client": _client_filter.client_of_claims(user), "surface": surface, "from_chat": from_chat}
     try:
         if kind == "anthropic":
             resp = _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
@@ -816,7 +818,7 @@ def _chat_completions(request: Request, body: dict, user: dict):
         # free fallback model instead of an error (2026-11-19: two whole hours of failed first messages).
         # The fallback answer goes through the same brain check as any answer (its tool calls are judged too).
         fb = _free_fallback(request, body, user, user_id, model_key, model_org, kind, e, requested, bd, show_thinking,
-                            brain_ctx=brain_ctx)
+                            brain_ctx=brain_ctx, call_kind=call_kind)
         if fb is not None:
             return fb
         # The provider refused for Kryex's own account (usage / credit limits): the person can't fix that, so the error
@@ -824,10 +826,11 @@ def _chat_completions(request: Request, body: dict, user: dict):
         if e.status_code == 502 and _CAPACITY_MARK in str(e.detail):
             alts = _working_alternatives(user_id, model_key, base_url)
             raise HTTPException(502, f"{e.detail} | kryex_alternatives: {json.dumps(alts)}")
-        if e.status_code == 502 and _account_refused(e):
-            # The provider refused Kryex's KEY (expired, revoked): the same call fails the same way every time. Every
-            # Kryex Code sends a 502 again up to ten times before it says anything (2026-12-26: 38 failed calls from one
-            # person's few messages); a 424 it sends once, and shows the same words. Staff get the model-incident email.
+        if e.status_code == 502 and (_account_refused(e) or _upstream_code(e) in _FALLBACK_NEVER):
+            # The provider refused Kryex's KEY (expired, revoked) or the request itself: the same call fails the same way
+            # every time. Every Kryex Code sends a 502 again up to ten times before it says anything (2026-12-26: 38 failed
+            # calls from one person's few messages); a 424 it sends once, and shows the same words. Staff get the
+            # model-incident email.
             raise HTTPException(424, e.detail)
         raise
 
@@ -867,7 +870,7 @@ def system_completion(user_id: str, model_key: str, system: str, prompt: str, ma
         body, effort = {"model": model_key, "stream": False, "max_tokens": int(max_tokens),
                         "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}]}, None
         if kind_ == "anthropic":
-            body, level = _short_answer(body)
+            body, level = _short_answer(body, "", kind_, "side")
             effort = _resolve_effort(con, user_id, model_key, level, kind_, provider, base_url, upstream_model, model_org)
     bd = {"client": "server", "surface": "chat", "kind": kind}
     t0 = time.time()
@@ -1127,13 +1130,16 @@ def _strip_effort(body: dict):
 _SHORT_ANSWER, _SHORT_ROOM = 4096, 1024
 
 
-def _short_answer(body: dict) -> tuple[dict, str]:
-    """(body, effort level) for a background call that names no level: "off" when it wants a short answer."""
+def _short_answer(body: dict, level: str, kind: str, call_kind: str) -> tuple[dict, str]:
+    """(body, effort level) of a call: "off" and some room when it is a background one that names no level and wants a short
+    answer from Claude, whichever way it got there (asked for, or standing in for another model); else as they were."""
+    if call_kind != "side" or level or kind != "anthropic":
+        return body, level
     try:
         n = int(body.get("max_tokens") or 0)
     except (TypeError, ValueError):
         n = 0
-    return (dict(body, max_tokens=max(n, _SHORT_ROOM)), "off") if 0 < n <= _SHORT_ANSWER else (body, "")
+    return (dict(body, max_tokens=max(n, _SHORT_ROOM)), "off") if 0 < n <= _SHORT_ANSWER else (body, level)
 
 
 def _refresh_openrouter() -> None:
@@ -1986,15 +1992,19 @@ FALLBACK_HEADER = "X-Kryex-Fallback"
 _FALLBACK_NEVER = (400, 404, 413, 422)
 
 
+def _upstream_code(err: HTTPException) -> int:
+    """The provider's own status inside a gateway error ("Upstream error 400: ..."), 0 when there is none."""
+    m = re.match(r"Upstream error (\d{3})", str(err.detail or ""))
+    return int(m.group(1)) if m else 0
+
+
 def _provider_side(err: HTTPException) -> bool:
     """A 502 that is the provider's side, not the request's: Kryex's account refused (capacity), the provider is
     overloaded / failing (5xx), rate-limited Kryex's shared account (429), refused Kryex's key, or was unreachable."""
-    import re
     d = str(err.detail or "")
     if _CAPACITY_MARK in d or d.startswith("Upstream unreachable"):
         return True
-    m = re.match(r"Upstream error (\d{3})", d)
-    return bool(m) and int(m.group(1)) not in _FALLBACK_NEVER
+    return _upstream_code(err) not in (0, *_FALLBACK_NEVER)
 
 
 def _with_fallback_header(resp, mark: str):
@@ -2016,9 +2026,7 @@ def _host_of(base_url: str) -> str:
 def _account_refused(err: HTTPException) -> bool:
     """The provider refused KRYEX's account itself (out of credit / spend cap, or Kryex's key refused): every model on
     that provider fails the same way, so a stand-in must come from another one."""
-    import re
-    d = str(err.detail or "")
-    return _CAPACITY_MARK in d or bool(re.match(r"Upstream error (401|403)\b", d))
+    return _CAPACITY_MARK in str(err.detail or "") or _upstream_code(err) in (401, 403)
 
 
 def _fallback_ready(con, request, body: dict, user: dict, user_id: str, fk: str, allowed: list, spent: list | None = None,
@@ -2056,11 +2064,13 @@ def _fallback_ready(con, request, body: dict, user: dict, user_id: str, fk: str,
             "quota": quota_info, "prov": fprov, "org": forg}, ""
 
 
-def _answer_with(fb: dict, fk: str, fbody: dict, user_id: str, t0: float, fbd: dict, feffort, show_thinking: bool):
+def _answer_with(fb: dict, fk: str, fbody: dict, user_id: str, t0: float, fbd: dict, feffort, show_thinking: bool,
+                 call_kind: str = ""):
     """One call to a ready stand-in (_fallback_ready's dict): recorded and charged as that model."""
     if fb["kind"] == "anthropic":
         return _proxy_anthropic(fbody, fb["base"], fb["up"], fb["api_key"], fb["ver"], user_id, fk, t0, fb["quota"],
-                                extra_headers=fb["extra"], breakdown=fbd, effort=feffort, show_thinking=show_thinking)
+                                extra_headers=fb["extra"], breakdown=fbd, effort=feffort, show_thinking=show_thinking,
+                                call_kind=call_kind)
     if fb["kind"] == "gemini":
         return _proxy_gemini(fbody, fb["base"], fb["up"], fb["api_key"], user_id, fk, t0, fb["quota"],
                              extra_headers=fb["extra"], breakdown=fbd, effort=feffort, show_thinking=show_thinking)
@@ -2075,7 +2085,7 @@ _STAND_IN_FIELDS = ("messages", "tools", "tool_choice", "stream", "stream_option
                     "temperature", "top_p", "stop", "response_format", "parallel_tool_calls", "seed")
 
 
-def own_key_kryex_stand_in(request, body: dict, user: dict, requested, bd: dict, show_thinking: bool):
+def own_key_kryex_stand_in(request, body: dict, user: dict, requested, bd: dict, show_thinking: bool, call_kind: str = ""):
     """An own-key OpenRouter call nothing on OpenRouter could answer (today's free OpenRouter requests used up, or every
     free stand-in failed too): one of Kryex's own free models answers instead, when the person can use one right now --
     the same checks as any Kryex stand-in (_fallback_ready: theirs, their free usage / its limit not spent, the free
@@ -2095,13 +2105,14 @@ def own_key_kryex_stand_in(request, body: dict, user: dict, requested, bd: dict,
             with db() as con:
                 fb, why = _fallback_ready(con, request, fbody0, user, user_id, fk, allowed)
                 if fb:
-                    feffort = _resolve_effort(con, user_id, fk, requested, fb["kind"], fb["prov"], fb["base"], fb["up"], fb["org"])
+                    fbody, level = _short_answer(fbody0, requested, fb["kind"], call_kind)
+                    feffort = _resolve_effort(con, user_id, fk, level, fb["kind"], fb["prov"], fb["base"], fb["up"], fb["org"])
             if not fb:
                 notes.append(f"{fk}: {why}")
                 continue
             try:
-                resp = _answer_with(fb, fk, dict(fbody0, model=fk), user_id, time.time(),
-                                    {**(bd or {}), "fallback_from": "own_key"}, feffort, show_thinking)
+                resp = _answer_with(fb, fk, dict(fbody, model=fk), user_id, time.time(),
+                                    {**(bd or {}), "fallback_from": "own_key"}, feffort, show_thinking, call_kind)
             except HTTPException as e2:
                 notes.append(f"{fk}: failed too ({e2.status_code})")
                 continue
@@ -2116,7 +2127,7 @@ def own_key_kryex_stand_in(request, body: dict, user: dict, requested, bd: dict,
 
 
 def _free_fallback(request, body: dict, user: dict, user_id: str, model_key: str, model_org, kind: str,
-                   err: HTTPException, requested, bd: dict, show_thinking: bool, brain_ctx=None):
+                   err: HTTPException, requested, bd: dict, show_thinking: bool, brain_ctx=None, call_kind: str = ""):
     """The call answered by the first usable stand-in in FREE_FALLBACKS, or None (then the original error goes back
     exactly as before).
 
@@ -2151,18 +2162,19 @@ def _free_fallback(request, body: dict, user: dict, user_id: str, model_key: str
             with db() as con:
                 fb, why = _fallback_ready(con, request, body, user, user_id, fk, allowed, spent, count=False)
                 if fb:
-                    feffort = _resolve_effort(con, user_id, fk, requested, fb["kind"], fb["prov"], fb["base"], fb["up"], fb["org"])
+                    fbody, level = _short_answer(body, requested, fb["kind"], call_kind)
+                    feffort = _resolve_effort(con, user_id, fk, level, fb["kind"], fb["prov"], fb["base"], fb["up"], fb["org"])
             if not fb:
                 notes.append(f"{fk}: {why}")
                 continue
             log.warning(json.dumps({"severity": "WARNING", "kx_event": "free_model_fallback",
                                     "message": f"{model_key} couldn't take the call ({str(err.detail)[:160]}); "
                                                f"answered with {fk}"}))
-            fbody = dict(body, model=fk)
+            fbody = dict(fbody, model=fk)
             t0 = time.time()
             fbd = {**(bd or {}), "fallback_from": model_key}
             try:
-                resp = _answer_with(fb, fk, fbody, user_id, t0, fbd, feffort, show_thinking)
+                resp = _answer_with(fb, fk, fbody, user_id, t0, fbd, feffort, show_thinking, call_kind)
             except HTTPException as e2:
                 notes.append(f"{fk}: failed too ({e2.status_code})")
                 failed_too = True
@@ -2664,6 +2676,62 @@ def _openai_tool_choice_to_anthropic(tool_choice):
     return None
 
 
+def _picture_format(b64: str) -> str:
+    """The media type a picture really has, by its first bytes: one of the four Claude reads, or ""."""
+    try:
+        head = base64.b64decode("".join(b64[:64].split())[:32])
+    except Exception:
+        return ""
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if head.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if head[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    return "image/webp" if head[:4] == b"RIFF" and head[8:12] == b"WEBP" else ""
+
+
+def _claude_picture(media: str, data: str) -> dict:
+    """One picture the way Claude takes it: labelled as what it really is (a WebP saved as .jpg is refused under that
+    name), or, in a format it can't read (SVG, BMP, HEIC), a line that says so. Refused, it fails this message and every
+    one after it, because it stays in the conversation (37 requests of 6 people, October and November 2026)."""
+    real = _picture_format(data)
+    if real:
+        return {"type": "image", "source": {"type": "base64", "media_type": real, "data": data}}
+    return {"type": "text", "text": f"[A picture was attached here in a format you can't see ({media or 'unknown'}). If it "
+                                    "matters, say so and ask for it as PNG or JPEG.]"}
+
+
+_FILE_AT_RE = re.compile(r"messages\.(\d+)\.content\.(\d+)(?:\.tool_result)?(?:\.content\.(\d+))?")
+_FILE_GONE = {"type": "text", "text": "[A picture or PDF that was here is left out: it is too large, damaged or locked, so "
+                                      "you can't see it. If it matters, say so and ask for another copy.]"}
+
+
+def _without_refused_file(msgs: list, said: str) -> list | None:
+    """The same messages without the picture or PDF Claude refused in its 400 (too large, damaged, password-protected), a
+    line in its place; None when the refusal isn't about one. It stays in the conversation, so without this every later
+    message is refused the same way. With more than 20 pictures Claude wants all of them small: the newest 20 stay."""
+    low = said.lower()
+    kinds = (["image"] if "image" in low else []) + (["document"] if "pdf" in low or "document" in low else [])
+    if not kinds:
+        return None
+    spots = []                                   # (message, block, block inside a tool result | None), oldest first
+    for i, m in enumerate(msgs):
+        for j, b in enumerate(m["content"] if isinstance(m.get("content"), list) else []):
+            inside = b.get("content") if isinstance(b, dict) and b.get("type") == "tool_result" else None
+            spots += [(i, j, k) for k, x in (enumerate(inside) if isinstance(inside, list) else [(None, b)])
+                      if isinstance(x, dict) and x.get("type") in kinds]
+    at = _FILE_AT_RE.search(said)
+    named = (int(at[1]), int(at[2]), int(at[3]) if at[3] else None) if at else None
+    gone = (spots[:-20] if "many-image" in low else []) or ([named] if named in spots else spots)
+    out = list(msgs)
+    for i, j, k in gone:
+        c = list(out[i]["content"])
+        c[j] = _FILE_GONE if k is None else dict(c[j], content=[_FILE_GONE if n == k else x for n, x in enumerate(c[j]["content"])])
+        out[i] = dict(out[i], content=c)
+    return out if gone else None
+
+
 def _openai_part_to_anthropic(part):
     """One OpenAI content part -> one Anthropic content block (None = drop).
 
@@ -2686,8 +2754,7 @@ def _openai_part_to_anthropic(part):
         if not isinstance(url, str) or not url:
             return None
         if url.startswith("data:") and ";base64," in url:
-            media, data = url[5:].split(";base64,", 1)
-            return {"type": "image", "source": {"type": "base64", "media_type": media or "image/png", "data": data}}
+            return _claude_picture(*url[5:].split(";base64,", 1))
         if url.startswith("http://") or url.startswith("https://"):
             return {"type": "image", "source": {"type": "url", "url": url}}
         return None
@@ -2701,6 +2768,10 @@ def _openai_part_to_anthropic(part):
                 block["title"] = str(f["filename"])[:200]
             return block
         return None
+    src = part.get("source")
+    if t == "image" and isinstance(src, dict) and src.get("type") == "base64" and isinstance(src.get("data"), str):
+        pic = _claude_picture(str(src.get("media_type") or ""), src["data"])
+        return part if (pic.get("source") or {}).get("media_type") == src.get("media_type") else pic
     if t in ("image", "document", "tool_result", "tool_use"):
         return part                              # already Anthropic-shaped
     return None
@@ -2736,7 +2807,7 @@ def _openai_messages_to_anthropic(messages):
             block = {
                 "type": "tool_result",
                 "tool_use_id": m.get("tool_call_id") or "",
-                "content": tc if tc not in (None, "") else "",
+                "content": "" if tc is None or (isinstance(tc, str) and not tc.strip()) else tc,    # blank text is refused
             }
             if msgs and msgs[-1]["role"] == "user" and msgs[-1].get("_tool_result_turn"):
                 msgs[-1]["content"].append(block)
@@ -2745,7 +2816,7 @@ def _openai_messages_to_anthropic(messages):
             continue
         if role == "assistant":
             blocks = []
-            if content:
+            if content and not (isinstance(content, str) and not content.strip()):
                 blocks.append({"type": "text", "text": content if isinstance(content, str) else json.dumps(content)})
             for tc in m.get("tool_calls") or []:
                 fn = tc.get("function") or {}
@@ -2757,7 +2828,7 @@ def _openai_messages_to_anthropic(messages):
                     "type": "tool_use",
                     "id": tc.get("id") or "",
                     "name": fn.get("name") or "",
-                    "input": args,
+                    "input": args if isinstance(args, dict) else {},      # some models write [] or null; Claude wants an object
                 })
             msgs.append({"role": "assistant", "content": blocks or [{"type": "text", "text": ""}]})
             continue
@@ -2970,6 +3041,9 @@ def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
     # Checked in Anthropic's own terms after the translation (app/tool_history.py): every tool_use answered in the
     # next message, results first in it, never a conversation that starts with a tool result, no empty text blocks.
     msgs = _tool_history.repair_anthropic(msgs, f"anthropic {model_key}")
+    if not msgs or msgs[-1]["role"] == "assistant":
+        # Claude answers a person: it refuses a request with no message at all, and (since 4.6) one that ends on its own turn.
+        msgs = msgs + [{"role": "user", "content": [{"type": "text", "text": "[Continue.]"}]}]
     # An app still sized for another model (one that was switched off) may ask for more than this one writes: refused as is.
     most = _claude_max_out(upstream_model)
     asked = int(body.get("max_tokens") or most)
@@ -2977,7 +3051,7 @@ def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
           "max_tokens": min(asked, most) if upstream_model in _CLAUDE_MAX_OUT else asked,
           "messages": msgs,
           "stream": bool(body.get("stream"))}
-    if system:
+    if any(s.strip() for s in system):
         up["system"] = "\n".join(system)
     if body.get("temperature") is not None and upstream_model not in _NO_TEMPERATURE:
         up["temperature"] = body["temperature"]
@@ -2991,7 +3065,7 @@ def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
         # compatible upstreams keep standard buffered streaming.
         _bu = (base_url or "").lower()
         if up["stream"] and ("anthropic.com" in _bu or ".azure." in _bu or "aiplatform.googleapis.com" in _bu):
-            eager = _CHAT_EAGER_INPUT_TOOLS if (breakdown or {}).get("surface") == "chat" else _EAGER_INPUT_TOOLS
+            eager = _CHAT_EAGER_INPUT_TOOLS if (breakdown or {}).get("from_chat") else _EAGER_INPUT_TOOLS
             up["tools"] = [dict(t, eager_input_streaming=True) if t.get("name") in eager else t for t in up["tools"]]
         choice = _openai_tool_choice_to_anthropic(body.get("tool_choice"))
         if choice:
@@ -3058,6 +3132,13 @@ def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
         if r.status_code == 400 and up is not no_display_up and up is not plain_up and "display" in (r.text or "").lower():
             # This upstream doesn't take display: the same request without it (thinking just isn't shown).
             up = no_display_up
+            r = send(up)
+        for _ in range(4):                       # a picture or PDF it can't take: the reply goes on without it
+            kept = _without_refused_file(up["messages"], r.text or "") if r.status_code == 400 else None
+            if not kept:
+                break
+            log.warning("anthropic: %s refused a picture or PDF, sent again without it: %s", model_key, (r.text or "")[:200])
+            up = dict(up, messages=kept)
             r = send(up)
     except requests.RequestException as e:
         _upstream_failed(user_id, model_key, t0, breakdown, 0, f"unreachable: {e.__class__.__name__}: {e}")
@@ -3153,7 +3234,7 @@ def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
                     if ev.get("type") == "error":
                         err = ev.get("error") if isinstance(ev.get("error"), dict) else {"message": str(ev.get("error"))}
                         break
-                    begun = begun or ev.get("type") == "content_block_start"
+                    begun = begun or ev.get("type") in ("content_block_start", "content_block_delta")
                     # The stop reason comes after the last word: the whole reply is here, and a line that drops now is no
                     # failure.
                     whole = whole or ev.get("type") == "message_stop" or bool(

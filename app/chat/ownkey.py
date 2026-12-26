@@ -1093,8 +1093,9 @@ def complete(request, body: dict, user: dict, spec: dict, client: str = "chat", 
         # Nothing on OpenRouter answered: one of Kryex's own free models, from the person's daily free usage, when they
         # have some left (gateway.own_key_kryex_stand_in) -- instead of the same failure again and again.
         kx = _gw.own_key_kryex_stand_in(request, body, user, requested,
-                                        {"client": client or "chat", "surface": (surface or "code") if code else "chat"},
-                                        show_thinking)
+                                        {"client": client or "chat", "surface": (surface or "code") if code else "chat",
+                                         "from_chat": not code},
+                                        show_thinking, call_kind)
         if kx:
             resp, fk, fname = kx
             reason = "free_daily_limit" if free_day else kind
@@ -1189,6 +1190,7 @@ def _send(body: dict, user: dict, spec: dict, effort, ctx: dict):
     body = dict(body, model=spec["model"])
     t0 = time.time()
     bd = {"client": ctx["client"] or "chat", "surface": (ctx["surface"] or "code") if code else "chat", "own_key": True,
+          "from_chat": not code,
           # for own-key usage (own_key_usage.record_server_call): which conversation, key and kind of call
           "conv_id": ctx["conv_ref"] or session or None, "turn_id": ctx["turn_ref"] or None,
           "kind": call_kind or "reply", "key_id": spec.get("key_id"), "base_url": spec.get("base_url")}
