@@ -15,6 +15,7 @@ Every call is scoped to the signed-in person: another person's chat id is simply
 """
 from __future__ import annotations
 
+import json
 import re
 import time
 
@@ -226,9 +227,9 @@ async def sessions_autotitle(request, user, p):
                                                "Reply with the name only: no quotes, no full stop.", text, 24, own_spec)
     raw_title = new
     new = _clean_title(new)
-    if not new and answered and own_spec:
-        # The person's own model answered but wrote no name (a reasoning model can spend everything on thinking):
-        # name it after their first words rather than call their model again on every turn.
+    if not new and answered:
+        # The model answered but wrote no name (a reasoning model can spend everything on thinking): name it after their
+        # first words rather than ask again on every turn.
         new = title if (src == "provisional" and title) else _first_words_title(text)
     fallback = bool(new) and not _clean_title(raw_title)
     _engine.trace("INFO" if new else "WARNING", "chat title", uid=uid, cid=cid, model=model, own_key=bool(own_spec),
@@ -332,6 +333,17 @@ def steer_cancel(user, p):
         return {"ok": True, "cancelled": _index.cancel_steer(con, user["sub"], cid, sid)}
 
 
+_NEXT = "next.json"          # in the chat's own folder: {n: how many messages it was made after, s: the suggestion}
+
+
+def _kept_next(uid: str, cid: str, n: int) -> str:
+    try:
+        d = json.loads((_store.get_obj(uid, cid, _NEXT) or b"{}").decode("utf-8"))
+        return str(d.get("s") or "")[:140] if d.get("n") == n else ""
+    except Exception:
+        return ""
+
+
 async def next_prompt(request, user, p):
     uid, cid = user["sub"], _cid(p)
     if not cid:
@@ -340,6 +352,12 @@ async def next_prompt(request, user, p):
     if not row:
         return {"ok": True, "suggestion": "", "reason": "not-found"}
     conv = await run_in_threadpool(_store.load_conv, uid, cid)
+    n = len(conv.get("messages") or [])
+    if p.get("reason") == "reload":
+        # An old chat opened again: what was suggested when its last reply ended. Asking a model each time a chat was
+        # opened took a little of the person's free usage for looking at it.
+        s = await run_in_threadpool(_kept_next, uid, cid, n)
+        return {"ok": True, "suggestion": s, "reason": "saved" if s else "none"}
     model = conv.get("model_key") or await run_in_threadpool(_engine.resolve_model, user, conv.get("model_id") or row.get("model") or "")
     text = _engine.transcript(conv, limit=4000)
     if not model or not text or _ownkey.is_own(model):
@@ -350,6 +368,10 @@ async def next_prompt(request, user, p):
     s = (s.strip().strip("\"'").splitlines() or [""])[0][:140].strip() if s else ""
     if not s or s.upper().startswith("NONE"):
         return {"ok": True, "suggestion": "", "reason": "none"}
+    try:
+        await run_in_threadpool(_store.put_obj, uid, cid, _NEXT, json.dumps({"n": n, "s": s}).encode("utf-8"), "application/json")
+    except Exception:
+        pass                 # it is shown now; only a reopened chat goes without
     return {"ok": True, "suggestion": s, "reason": "model"}
 
 
@@ -758,7 +780,7 @@ def account_request_access(user, p):
     try:
         j = _gw.request_access(body, user=user) or {}
     except HTTPException as e:
-        if e.status_code == 403:
+        if e.status_code == 403 and e.detail == "Account suspended":
             return {"ok": False, "network": False, "message": "Your Kryex account has been suspended. If you think this is "
                                                               "a mistake, email support@kryexlabs.com."}
         if e.status_code == 404:
@@ -782,7 +804,7 @@ def account_limits(user, p):
     try:
         return {"ok": True, **(_gw.usage_limits(user=user) or {})}
     except HTTPException as e:
-        return {"ok": False, "error": "Account suspended" if e.status_code == 403 else (_detail(e) or "Usage fetch failed")}
+        return {"ok": False, "error": _detail(e) or ("Account suspended" if e.status_code == 403 else "Usage fetch failed")}
 
 
 def account_feedback(user, p):

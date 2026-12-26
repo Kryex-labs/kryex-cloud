@@ -194,7 +194,8 @@ class EveryoneLimitsBody(BaseModel):
 
 class FreeCreditBody(BaseModel):
     daily_usd: float                   # dollars per person per window; 0 turns the free credit off
-    hours: int = 24                    # the window restores this long after a person's first call in it
+    hours: int = 24                    # 24 = the calendar day (starts again at midnight UTC); another length runs from
+                                       # a person's first call in it
     models: list[str] = []             # Kryex's own model keys that draw from the credit (dollars, not tokens)
 
 

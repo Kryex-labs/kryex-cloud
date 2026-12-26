@@ -24,7 +24,7 @@ from datetime import date, datetime, timedelta, timezone
 import jwt
 import requests
 from fastapi import APIRouter, Depends, HTTPException, Header, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 
 from .main import PUB_KEY_PEM, db, decode_license
@@ -74,6 +74,7 @@ def license_user(request: Request, authorization: str = Header(...)) -> dict:
     try:
         claims = decode_license(authorization[7:])
     except jwt.ExpiredSignatureError:
+        request.state.kx_known = True       # a genuine one, only too old: an app that slept (main._network_guard)
         raise HTTPException(401, "License expired — sign in again")
     except Exception:
         raise HTTPException(401, "Invalid license")
@@ -231,8 +232,8 @@ def model_limits_for(user: dict, model_key: str) -> dict:
     """{context_window, max_output_tokens} of one of the gateway's models as Kryex knows them, for fitting a Kryex Chat
     conversation into what that model takes (app/chat/engine.py): the admin's declared limits (migration 017), else the
     model's own provider list -- OpenRouter's public catalogue, Hopscotch's list, the numbers the own-key picker shows.
-    A free-plan account on a free model: never above the free plan's window (what list_models advertises and
-    _free_context_check enforces). A key that's missing = unknown. Never raises."""
+    A free-plan account on a free model: never above the free plan's window (FREE_CONTEXT_CAP, what _free_context_check
+    enforces). A key that's missing = unknown. Never raises."""
     try:
         with db() as con:
             r = con.run("""select context_window, max_output_tokens, provider, base_url, upstream_model, org_id::text
@@ -245,6 +246,7 @@ def model_limits_for(user: dict, model_key: str) -> dict:
                 p = con.run("""select coalesce(org_id::text, ''), settings->'kryex_code'->>'context_window'
                                  from kryex.profiles where user_id = cast(:u as uuid)""", u=user["sub"])
                 if p and p[0][0] == _policy.FREE_ORG:
+                    # Not the shorter _free_window: Chat has no summary to fall back on, a long document would be cut.
                     cap = max(FREE_CONTEXT_CAP, _pos_int(p[0][1]) or 0)
     except Exception as e:
         log.info("model limits unknown for %s: %s", model_key, type(e).__name__)
@@ -317,7 +319,7 @@ def list_models(user: dict = Depends(license_user)):
         except Exception:
             _cr, credit_keys = {"daily_usd": 0.0}, set()
         # About how many everyday Chat replies a whole day's free credit buys on each credit model (its list price for
-        # a typical reply), so the app can say plainly when a model uses free usage fast (Claude Sonnet: ~8 a day).
+        # a typical reply), so the app can say plainly when a model uses free usage fast (Claude Sonnet: ~2 a day).
         credit_replies = {}
         for r in rows:
             if r[0] in credit_keys and _is_free_model(r[10]):
@@ -341,15 +343,15 @@ def list_models(user: dict = Depends(license_user)):
             free_user = False
         if free_user:
             # Free users start on the everyday model (Kryex Code selects it when nothing is selected yet).
-            default_key = FREE_SIDE_MODEL if any(r[0] == FREE_SIDE_MODEL for r in rows) else ""
+            default_key = _everyday({r[0] for r in rows})
             if default_key:
                 limits.setdefault(default_key, {})["default"] = True
             # Free users: conversations compress before they grow huge (the app compresses relative to this window).
-            cap = max(FREE_CONTEXT_CAP, own_cap)
             for r in rows:
                 if _is_free_model(r[10]):
                     cur = limits.setdefault(r[0], {})
-                    cur["context_window"] = min(int(cur.get("context_window") or FREE_CONTEXT_CAP), cap)   # never above what the model declares
+                    cur["context_window"] = min(int(cur.get("context_window") or FREE_CONTEXT_CAP),    # never above what the model declares
+                                                _free_window(r[0], own_cap))
     return {"object": "list",
             "data": [{"id": r[0], "object": "model", "owned_by": "kryex",
                       "display_name": r[1], **limits.get(r[0], {}),
@@ -495,7 +497,8 @@ def usage_limits(user: dict = Depends(license_user)):
                 lvl = _free_guard.level(con, cfg)
                 if lvl:
                     busy = {"level": lvl, "until": _free_guard._midnight_text(),
-                            "paused": [m["key"] for m in snap["models"] if _free_guard.paused(m["key"], lvl, cfg, FREE_SIDE_MODEL)]}
+                            "paused": [m["key"] for m in snap["models"]
+                                       if _free_guard.paused(m["key"], lvl, cfg, _everyday({x["key"] for x in snap["models"]}))]}
         except Exception:
             busy = {}
         # Top-ups per limited model ("1 of 2 used today"), when the person's org tops up automatically.
@@ -684,17 +687,29 @@ def _chat_completions(request: Request, body: dict, user: dict):
                                          images=_body_has_images(body))
             body = dict(body, model=model_key)
         rows = [r for r in allowed if r[0] == model_key]
+        moved = ""                                  # "<switched-off model> -> <the one answering>" (FALLBACK_HEADER)
+        if not rows:
+            # One of Kryex's own models that was switched off: another one answers, under every check it always has.
+            stand = _turned_off_stand_in(con, model_key, allowed, _body_has_images(body))
+            if stand:
+                log.warning(json.dumps({"kx_event": "model_off_stand_in", "message": f"{model_key} is switched off; {stand} answers"}))
+                moved, model_key, body = f"{model_key} -> {stand}", stand, dict(body, model=stand)
+                rows = [r for r in allowed if r[0] == model_key]
         if not rows:
             # 403, not 404: the model EXISTS — the caller just isn't granted
             # it (revoked, or never granted). 404 read as "unknown model" and
             # the client surfaced it as a mystery error instead of an access
             # issue. A structured `code` lets the client show a precise
             # "request access" affordance rather than guessing from the text.
+            free_person = _is_free_person(con, user_id)
             raise HTTPException(403, detail={
                 "code": "model_access_denied",
-                "message": f"You don't have access to '{model_key}'. "
-                           "Request access from your admin, or pick another model.",
-                "model": model_key,
+                "message": ("This model isn't available on your account. Pick another one, or add your own key or connect "
+                            "OpenRouter to use it."
+                            if free_person else
+                            f"You don't have access to '{model_key}'. "
+                            "Request access from your admin, or pick another model."),
+                "model": model_key, **({"free_person": True} if free_person else {}),
             })
         (_, _, kind, base_url, upstream_model, api_key, api_version, extra_headers, _inputs,
          provider, model_org) = rows[0]
@@ -705,8 +720,8 @@ def _chat_completions(request: Request, body: dict, user: dict):
             free_ip = _free_caller_ip(request, user)
             _free_access.gate(con, user_id, free_ip)
             # Pace, floods and the free plan's daily circuit breaker (app/free_guard.py): 429 with a plain message.
-            _free_guard.check_call(con, user_id, model_key, free_ip, FREE_SIDE_MODEL,
-                                   {r[0]: r[1] for r in allowed if _is_free_model(r[10])})
+            names = {r[0]: r[1] for r in allowed if _is_free_model(r[10])}
+            _free_guard.check_call(con, user_id, model_key, free_ip, _everyday(names), names)
             _free_context_check(con, user_id, body)
         api_key, extra_headers = _open_model_secrets(con, model_key, api_key, extra_headers)
 
@@ -767,6 +782,8 @@ def _chat_completions(request: Request, body: dict, user: dict):
                     "code": "rules_unavailable",
                     "message": "Your organization's rules couldn't be checked, so this request wasn't sent. Try again."})
         body, requested = _strip_effort(body)
+        if call_kind == "side" and not requested and kind == "anthropic" and _is_free_model(model_org):
+            body, requested = _short_answer(body)
         effort = None
         if not blocked:
             effort = _resolve_effort(con, user_id, model_key, requested, kind, provider, base_url,
@@ -792,7 +809,8 @@ def _chat_completions(request: Request, body: dict, user: dict):
                                  user_id, model_key, t0, quota_info, extra_headers=extra_headers,
                                  azure=(kind == "azure-openai"), api_version=api_version, breakdown=bd,
                                  effort=effort, kryex_paid=_is_free_model(model_org))
-        return _brain_gate(resp, brain_ctx)
+        resp = _brain_gate(resp, brain_ctx)
+        return _with_fallback_header(resp, moved) if moved else resp
     except HTTPException as e:
         # Claude (Kryex's own) couldn't take the call at all -- nothing has been sent to the app yet: answer it with the
         # free fallback model instead of an error (2026-11-19: two whole hours of failed first messages).
@@ -806,6 +824,11 @@ def _chat_completions(request: Request, body: dict, user: dict):
         if e.status_code == 502 and _CAPACITY_MARK in str(e.detail):
             alts = _working_alternatives(user_id, model_key, base_url)
             raise HTTPException(502, f"{e.detail} | kryex_alternatives: {json.dumps(alts)}")
+        if e.status_code == 502 and _account_refused(e):
+            # The provider refused Kryex's KEY (expired, revoked): the same call fails the same way every time. Every
+            # Kryex Code sends a 502 again up to ten times before it says anything (2026-12-26: 38 failed calls from one
+            # person's few messages); a 424 it sends once, and shows the same words. Staff get the model-incident email.
+            raise HTTPException(424, e.detail)
         raise
 
 
@@ -814,8 +837,10 @@ def system_completion(user_id: str, model_key: str, system: str, prompt: str, ma
     """(answer text, "" | why it wasn't made). A call Kryex makes for itself on a person's behalf with no request
     behind it (a scheduled job: the daily memory pass). Kryex's own model only -- never a person's own key -- and only
     when the person could make the same call themselves right now: a model they may use (their organization's rules),
-    their free models not off, under the model's limit. Routed and recorded like their own calls (it shows in their
-    usage as Kryex's background work, client "server"); no tools, so the brain check has nothing to judge."""
+    their free models not off, under the model's token limit. Routed and recorded like their own calls, with what it cost
+    (it shows in their usage as Kryex's background work, client "server"); no tools, so the brain check has nothing to
+    judge. Kryex's work is never paid from the person's free usage: it doesn't wait for it and takes nothing off it
+    (_record). Otherwise the busiest people, whose free usage is gone, would be the ones it skips."""
     if str(model_key or "").startswith("own:"):
         return "", "own_key"
     with db() as con:
@@ -830,20 +855,26 @@ def system_completion(user_id: str, model_key: str, system: str, prompt: str, ma
             except HTTPException:
                 return "", "free_models_off"
         st = _quota.states(con, user_id, [model_key])[model_key]
-        if st["limit"] and st["used"] >= st["limit"]:
+        rule = _free_credit.rule_for(con, model_key) if _is_free_model(model_org) else None
+        if rule:                                    # in the free usage: a token limit doesn't govern it
+            st = dict(st, limit=0)
+        elif st["limit"] and st["used"] >= st["limit"]:
             return "", "limit"
         quota_info = {"used": st["used"], "limit": st["limit"],
                       "source": {"override": "override", "model": "model", "pool": "tier"}[st["scope"]],
                       "reset_at": st["reset_at"].isoformat()}
         api_key, extra_headers = _open_model_secrets(con, model_key, api_key, extra_headers)
-    body = {"model": model_key, "stream": False, "max_tokens": int(max_tokens),
-            "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}]}
+        body, effort = {"model": model_key, "stream": False, "max_tokens": int(max_tokens),
+                        "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}]}, None
+        if kind_ == "anthropic":
+            body, level = _short_answer(body)
+            effort = _resolve_effort(con, user_id, model_key, level, kind_, provider, base_url, upstream_model, model_org)
     bd = {"client": "server", "surface": "chat", "kind": kind}
     t0 = time.time()
     try:
         if kind_ == "anthropic":
             resp = _proxy_anthropic(body, base_url, upstream_model, api_key, api_version, user_id, model_key, t0,
-                                    quota_info, extra_headers=extra_headers, breakdown=bd, call_kind="side")
+                                    quota_info, extra_headers=extra_headers, breakdown=bd, effort=effort, call_kind="side")
         elif kind_ == "gemini":
             resp = _proxy_gemini(body, base_url, upstream_model, api_key, user_id, model_key, t0, quota_info,
                                  extra_headers=extra_headers, breakdown=bd)
@@ -1089,6 +1120,22 @@ def _strip_effort(body: dict):
     return clean, level
 
 
+# A background call that wants a few words back (a chat's name, a suggestion, a memory note). Claude 5.5 thinks before it
+# answers unless told not to, out of the same max_tokens: the 24 tokens a name gets could be gone before its first word. So
+# it is asked without thinking, with some room for when the levels a person may use leave Off out; only what is written is
+# paid for. A long one (a whole conversation being summarised) keeps the model's own way.
+_SHORT_ANSWER, _SHORT_ROOM = 4096, 1024
+
+
+def _short_answer(body: dict) -> tuple[dict, str]:
+    """(body, effort level) for a background call that names no level: "off" when it wants a short answer."""
+    try:
+        n = int(body.get("max_tokens") or 0)
+    except (TypeError, ValueError):
+        n = 0
+    return (dict(body, max_tokens=max(n, _SHORT_ROOM)), "off") if 0 < n <= _SHORT_ANSWER else (body, "")
+
+
 def _refresh_openrouter() -> None:
     try:
         r = requests.get(_OPENROUTER_URL, timeout=10)
@@ -1150,6 +1197,19 @@ def _shows_thinking(kind, provider, base_url, upstream_model) -> bool:
 # the app is told is capped), which cuts what every call resends without anyone noticing.
 FREE_SIDE_MODEL = os.environ.get("KRYEX_FREE_SIDE_MODEL", "kryex/claude-haiku-5-5")
 FREE_CONTEXT_CAP = int(os.environ.get("KRYEX_FREE_CONTEXT_CAP", "250000") or 0)
+# Claude Haiku 5.5 costs five times as much once a prompt is over 100,000 tokens (app/chat/prices.py). Told this window
+# the apps compress at about 95,000: a long session keeps the low price, so the same daily free usage lasts several
+# times longer. What the app is told only -- _free_context_check still refuses nothing below FREE_CONTEXT_CAP.
+#   KRYEX_FREE_CONTEXT_CAPS = "kryex/claude-haiku-5-5=130000" (default); "" = FREE_CONTEXT_CAP for every model
+FREE_CONTEXT_CAPS = {k.strip(): int(v) for k, _, v in
+                     (x.partition("=") for x in os.environ.get("KRYEX_FREE_CONTEXT_CAPS",
+                                                               "kryex/claude-haiku-5-5=130000").split(","))
+                     if v.strip().isdigit()}
+
+
+def _free_window(model_key: str, own: int = 0) -> int:
+    """The context window a free-plan account is told for one of Kryex's models; `own`: more room Kryex gave them."""
+    return max(min(FREE_CONTEXT_CAP, FREE_CONTEXT_CAPS.get(model_key) or FREE_CONTEXT_CAP), own)
 
 
 def _user_org(con, user_id: str) -> str:
@@ -1163,12 +1223,20 @@ def _user_org(con, user_id: str) -> str:
 # Only for "side" calls (compression, titles, suggestions): plain text in, text out, so any capable model does the job.
 # Sub-agents use tools and stay on the everyday model or the picked one.
 FREE_SIDE_FALLBACKS = [k.strip() for k in os.environ.get(
-    "KRYEX_FREE_SIDE_FALLBACKS", "kryex/qwen-qwen3-coder-480b-a35b-instruct,kryex/claude-sonnet-5-5").split(",") if k.strip()]
+    "KRYEX_FREE_SIDE_FALLBACKS", "kryex/claude-haiku-5-5,kryex/claude-sonnet-5-5").split(",") if k.strip()]
 
 
-def _side_usable(con, user_id: str, keys: list) -> set:
-    """Which of `keys` this free user's call can run on right now: limit not spent, not paused today. Never raises
-    (on any doubt a key counts as usable -- the normal checks that follow still apply to whatever is chosen)."""
+def _everyday(keys) -> str:
+    """The everyday model among `keys` (Kryex's models that are on, or that a person may use): the configured one, or
+    while that one is switched off the first of FREE_SIDE_FALLBACKS there is. "" when there is none. Without this, switching
+    the configured model off left new sign-ins with no model, and a busy day would have paused every model there is."""
+    return next((k for k in [FREE_SIDE_MODEL] + FREE_SIDE_FALLBACKS if k in keys), "") if FREE_SIDE_MODEL else ""
+
+
+def _side_usable(con, user_id: str, keys: list, everyday: str = "") -> set:
+    """Which of `keys` this free user's call can run on right now: limit (or, for a model in the free usage, its
+    dollars) not spent, not paused today. Never raises (on any doubt a key counts as usable -- the normal checks that
+    follow still apply to whatever is chosen)."""
     ok = set(keys)
     try:
         exempt = _free_guard.exempt(con, user_id)
@@ -1181,13 +1249,19 @@ def _side_usable(con, user_id: str, keys: list) -> set:
     try:
         st = _quota.states(con, user_id, list(keys))
         ok = {k for k in keys if not (st.get(k, {}).get("limit") and st[k].get("used", 0) >= st[k]["limit"])}
+        # A model in the free usage is governed by its dollars, never by its token limit (as in _chat_completions): with
+        # them spent it can't take a background call, so the call stays on the model the person picked.
+        rules = {k: _free_credit.rule_for(con, k) for k in keys}
+        if any(rules.values()):
+            spent = _free_credit.spent(_free_credit.state(con, user_id, next(r for r in rules.values() if r)))
+            ok = {k for k in keys if (not spent if rules[k] else k in ok)}
     except Exception:
         pass
     try:
         cfg = _free_guard.settings(con)
         lvl = _free_guard.level(con, cfg)
         if lvl:
-            ok = {k for k in ok if not _free_guard.paused(k, lvl, cfg, FREE_SIDE_MODEL)}
+            ok = {k for k in ok if not _free_guard.paused(k, lvl, cfg, everyday or FREE_SIDE_MODEL)}
     except Exception:
         pass
     return ok
@@ -1216,7 +1290,8 @@ def _free_side_model(con, user_id: str, model_key: str, allowed, kind: str = "si
     can take the call; for one-off "side" calls, otherwise the first FREE_SIDE_FALLBACKS model that can; otherwise the
     picked model -- exactly what the call asked for, so a background call is never refused because of this."""
     try:
-        if not FREE_SIDE_MODEL or model_key == FREE_SIDE_MODEL:
+        everyday = _everyday({r[0] for r in allowed if _is_free_model(r[10])})
+        if not everyday or model_key == everyday:
             return model_key
         picked = next((r for r in allowed if r[0] == model_key), None)
         if not picked or not _is_free_model(picked[10]):
@@ -1226,8 +1301,8 @@ def _free_side_model(con, user_id: str, model_key: str, allowed, kind: str = "si
         # A call that carries images may only fall back to a model that reads them. The everyday model itself is
         # chosen exactly as before (it reads images: image+pdf).
         free_keys = {r[0] for r in allowed if _is_free_model(r[10])
-                     and (r[0] == FREE_SIDE_MODEL or not images or _reads_images(r[8]))}
-        order = [FREE_SIDE_MODEL] + (FREE_SIDE_FALLBACKS if kind == "side" else [])
+                     and (r[0] == everyday or not images or _reads_images(r[8]))}
+        order = [everyday] + (FREE_SIDE_FALLBACKS if kind == "side" else [])
         cands = []
         for k in order:
             if k == model_key:
@@ -1236,13 +1311,69 @@ def _free_side_model(con, user_id: str, model_key: str, allowed, kind: str = "si
                 cands.append(k)
         if not cands:
             return model_key
-        usable = _side_usable(con, user_id, cands + [model_key])
+        usable = _side_usable(con, user_id, cands + [model_key], everyday)
         for k in cands:
             if k in usable:
                 return k
         return model_key
     except Exception:
         return model_key
+
+
+def _turned_off_stand_in(con, model_key: str, allowed: list, images: bool = False) -> str:
+    """The model that answers a call for one of Kryex's own free models that was switched off for everyone: a chat saved on
+    it, or an app whose model list hasn't refreshed yet, still asks for it, and "you don't have access, ask your admin" is
+    the wrong answer to that. The everyday model, else the first other model of Kryex's this person has. "" for anything
+    else (a model that isn't Kryex's own, one that is on but not theirs, no other model): refused as before. Never raises."""
+    try:
+        row = con.run("select enabled, org_id::text from kryex.gateway_models where key = :k", k=model_key)
+        if not row or row[0][0] or not _is_free_model(row[0][1]):
+            return ""
+        theirs = {r[0]: r for r in allowed if _is_free_model(r[10]) and (not images or _reads_images(r[8]))}
+        return next((k for k in [FREE_SIDE_MODEL] + FREE_SIDE_FALLBACKS + sorted(theirs) if k in theirs), "")
+    except Exception:
+        return ""
+
+
+def turned_off_switch(user: dict, model_key: str) -> str:
+    """_turned_off_stand_in for a signed-in person's model key ("" when the model is still theirs). For Kryex Chat, which
+    says so and moves the chat before its first call."""
+    with db() as con:
+        allowed = _allowed_models(con, user["sub"])
+        return "" if any(r[0] == model_key for r in allowed) else _turned_off_stand_in(con, model_key, allowed)
+
+
+def turned_off_key(app_id: str) -> str:
+    """The key of a switched-off Kryex model from the id the apps give it ("kryex-<name>"), or "". Never raises."""
+    try:
+        with db() as con:
+            r = con.run("""select key from kryex.gateway_models
+                            where not enabled and (org_id is null or org_id = cast(:f as uuid))
+                              and 'kryex-' || replace(substr(key, strpos(key, '/') + 1), '/', '-') = :m
+                            order by key limit 1""", f=_policy.FREE_ORG, m=app_id)
+        return r[0][0] if r else ""
+    except Exception:
+        return ""
+
+
+def is_kryex_model(model_key: str) -> bool:
+    """One of Kryex's own free models, whether it is on or off: not an organization's, not a person's own key. Never raises."""
+    try:
+        with db() as con:
+            r = con.run("select org_id::text from kryex.gateway_models where key = :k", k=model_key)
+        return bool(r) and _is_free_model(r[0][0])
+    except Exception:
+        return False
+
+
+def model_name(model_key: str) -> str:
+    """A Kryex model's display name, whether it is on or off ("" when there is none). Never raises."""
+    try:
+        with db() as con:
+            r = con.run("select display_name from kryex.gateway_models where key = :k", k=model_key)
+        return str(r[0][0] or "") if r else ""
+    except Exception:
+        return ""
 
 
 def _limit_reached_extras(con, user: dict, model_key: str, model_org, st: dict, blocked: dict, names: dict) -> None:
@@ -1320,6 +1451,15 @@ def _free_budget_watch(con) -> None:
 def _is_free_model(model_org) -> bool:
     """Kryex's own free models: no owner, or the free-users org."""
     return not model_org or str(model_org) == _policy.FREE_ORG
+
+
+def _is_free_person(con, user_id: str) -> bool:
+    """In the free-users organization: there is no admin of theirs to ask for anything."""
+    try:
+        r = con.run("select coalesce(org_id::text, '') from kryex.profiles where user_id = cast(:u as uuid)", u=user_id)
+        return bool(r) and str(r[0][0] or "") == _policy.FREE_ORG
+    except Exception:
+        return False
 
 
 def _effort_inputs(con, user_id: str, model_key: str) -> tuple:
@@ -1615,7 +1755,7 @@ def _upstream_failed(user_id, model_key, t0, breakdown, status, text):
     _model_health.note_failure(db, model_key, user_id, status, text)
 
 
-def _quota_out(quota_info, cost=None, model_key="", tin=0, tout=0, cached=None, cache_write=None):
+def _quota_out(quota_info, cost=None, model_key="", tin=0, tout=0, cached=None, cache_write=None, cache_write_1h=None):
     """The kryex_quota block a client gets when an answer ends: the token snapshot as before, and for a model in the
     free credit the credit left once this call is paid for -- the same figure _record charges (the provider's billed
     cost, else the model's list price)."""
@@ -1625,7 +1765,7 @@ def _quota_out(quota_info, cost=None, model_key="", tin=0, tout=0, cached=None, 
     if c is None:
         try:
             with db() as con:
-                c = _free_credit.estimate(con, model_key, tin, tout, cached, cache_write)
+                c = _free_credit.estimate(con, model_key, tin, tout, cached, cache_write, cache_write_1h)
         except Exception:
             c = 0.0
     return dict(quota_info, credit=_free_credit.after(quota_info["credit"], c))
@@ -1651,7 +1791,8 @@ def _record(user_id, model_key, tin, tout, t0, status="ok", bd=None, cached=None
             rule = _free_credit.rule_for(con, model_key)
             charge_cost = None
             if rule and (tin or tout or cost):
-                charge_cost = cost if cost is not None else _free_credit.estimate(con, model_key, tin, tout, cached, cache_write)
+                charge_cost = cost if cost is not None else _free_credit.estimate(con, model_key, tin, tout, cached, cache_write,
+                                                                                  cache_write_1h)
             row_cost, row_source = cost, cost_source
             if row_cost is None and charge_cost is not None:
                 row_cost, row_source = round(float(charge_cost), 10), "list_price"
@@ -1733,7 +1874,7 @@ def _record(user_id, model_key, tin, tout, t0, status="ok", bd=None, cached=None
             if rule:
                 # A model in the free credit costs the person its dollars (the provider's billed figure, else the list
                 # price) and never tokens from a limit (app/free_credit.py). A call that produced nothing costs nothing.
-                if charge_cost is not None:
+                if charge_cost is not None and (bd or {}).get("client") != "server":     # Kryex's own work: system_completion
                     _free_credit.charge(con, user_id, charge_cost, rule)
             else:
                 _quota.charge(con, user_id, model_key, tin + tout)
@@ -1745,8 +1886,30 @@ def _record(user_id, model_key, tin, tout, t0, status="ok", bd=None, cached=None
         _model_health.note_success(db, model_key)
 
 
-def _est(txt) -> int:
-    return max(1, len(str(txt)) // 4)
+_ATTACHMENT_TOKENS = 1500          # about what one picture or PDF page weighs as a prompt
+
+
+def _est_prompt(body: dict) -> int:
+    """What a prompt weighs when the reply was cut off before the provider said: its text (characters / 4) and tools, and
+    about 1,500 for each picture or file. Never a file's base64 read as text: until 2026-12-26 one phone photo and a press
+    on Stop counted as a million tokens and took the person's whole free usage for the day."""
+    n = _prompt_tokens_estimate(body)
+    try:
+        for m in body.get("messages") or []:
+            c = m.get("content") if isinstance(m, dict) else None
+            if isinstance(c, list):
+                n += _ATTACHMENT_TOKENS * sum(1 for p in c if isinstance(p, dict) and p.get("type") not in (None, "text"))
+    except Exception:
+        pass
+    return max(1, n)
+
+
+def _est_sent_before(body: dict) -> int:
+    """How much of that prompt an earlier call of this conversation had already sent (everything before the last answer in
+    it): Claude has it cached and it costs a tenth."""
+    msgs = [m for m in body.get("messages") or [] if isinstance(m, dict)]
+    last = max((i for i, m in enumerate(msgs) if m.get("role") == "assistant"), default=0)
+    return _est_prompt(dict(body, messages=msgs[:last])) if last else 0
 
 
 # The desktop's governed ("MCP") tools: a small fixed set the org's admin controls. Everything else in the
@@ -1807,11 +1970,13 @@ _CAPACITY_MARK = "provider capacity"
 # overloaded or unreachable: a 502 raised before anything was streamed), the call is answered by the first of these
 # stand-ins the person can use instead -- same request, the person's own allowance for it (its token limit, or their
 # free usage for a model in it), recorded under it. A stand-in on the SAME provider is skipped when that provider refused
-# Kryex's account itself (out of credit, key refused): it would fail the same way. Until 2026-11-26 only Claude had a
-# stand-in (Qwen3 Coder); the free models since (Hopscotch, Bedrock) had none. Off when empty.
+# Kryex's account itself (out of credit, key refused): it would fail the same way. Off when empty.
+# Since 2026-12-26 Kryex's own models are Claude Haiku and Claude Sonnet only (Deepak), so Haiku stands in: for Sonnet, and
+# for an own-key call nothing else could answer. Sonnet is NOT a stand-in for Haiku: it costs about 20 times as much of
+# the person's free usage, and a chat stays on the model that answered. Both are Anthropic's: nothing here can answer when
+# Kryex's Anthropic account itself is refused (add a model from another provider to this list for that).
 #   KRYEX_FREE_FALLBACKS  comma-separated keys, in order (the older KRYEX_FREE_FALLBACK, when set, goes first)
-_FALLBACKS_DEFAULT = ("kryex/qwen-qwen3-coder-480b-a35b-instruct,kryex/gpt-6-luna,default-organization/gpt-6-luna,"
-                      "kryex/deepseek-v4-1-flash,default-organization/deepseek-v4-1-flash")
+_FALLBACKS_DEFAULT = "kryex/claude-haiku-5-5"
 FREE_FALLBACKS = [k for k in dict.fromkeys(
     x.strip() for x in ([os.environ.get("KRYEX_FREE_FALLBACK", "")]
                         + os.environ.get("KRYEX_FREE_FALLBACKS", _FALLBACKS_DEFAULT).split(","))) if k]
@@ -1832,6 +1997,17 @@ def _provider_side(err: HTTPException) -> bool:
     return bool(m) and int(m.group(1)) not in _FALLBACK_NEVER
 
 
+def _with_fallback_header(resp, mark: str):
+    """An answer carrying "<asked for> -> <answered>" (FALLBACK_HEADER): the app says which model really answered."""
+    if isinstance(resp, (dict, list)):                    # a non-streamed answer is returned as data: give it a header
+        return JSONResponse(content=resp, headers={FALLBACK_HEADER: mark})
+    try:
+        resp.headers[FALLBACK_HEADER] = mark
+    except Exception:
+        pass
+    return resp
+
+
 def _host_of(base_url: str) -> str:
     from urllib.parse import urlparse
     return (urlparse(base_url or "").hostname or "").lower()
@@ -1845,8 +2021,11 @@ def _account_refused(err: HTTPException) -> bool:
     return _CAPACITY_MARK in d or bool(re.match(r"Upstream error (401|403)\b", d))
 
 
-def _fallback_ready(con, request, body: dict, user: dict, user_id: str, fk: str, allowed: list):
-    """(prepared stand-in, "") when this person can use `fk` right now, else (None, why not). Never raises."""
+def _fallback_ready(con, request, body: dict, user: dict, user_id: str, fk: str, allowed: list, spent: list | None = None,
+                    count: bool = True):
+    """(prepared stand-in, "") when this person can use `fk` right now, else (None, why not). Never raises.
+    spent: filled with the person's free usage when that is what's in the way (_free_fallback says so instead of an error).
+    count=False: the request was already counted against the free plan's pace, under the model that couldn't take it."""
     row = next((r for r in allowed if r[0] == fk), None)
     if not row or not _is_free_model(row[10]):
         return None, "not theirs"
@@ -1861,13 +2040,15 @@ def _fallback_ready(con, request, body: dict, user: dict, user_id: str, fk: str,
     if rule:                                        # in the free usage: dollars govern it, not its token limit
         credit = _free_credit.state(con, user_id, rule)
         if _free_credit.spent(credit):
+            if spent is not None:
+                spent.append(credit)
             return None, "free usage used"
         quota_info = dict(quota_info, limit=0, credit=credit)
     elif st["limit"] and st["used"] >= st["limit"]:
         return None, "limit spent"
     try:
-        _free_guard.check_call(con, user_id, fk, _free_caller_ip(request, user), FREE_SIDE_MODEL,
-                               {r[0]: r[1] for r in allowed if _is_free_model(r[10])})
+        names = {r[0]: r[1] for r in allowed if _is_free_model(r[10])}
+        _free_guard.check_call(con, user_id, fk, _free_caller_ip(request, user), _everyday(names), names, count=count)
     except HTTPException:
         return None, "free plan guard"
     fkey, fextra = _open_model_secrets(con, fk, fkey, fextra)
@@ -1944,12 +2125,17 @@ def _free_fallback(request, body: dict, user: dict, user_id: str, model_key: str
     the person can use right now: theirs, its limit / their free usage not spent, the free plan's guard lets it through,
     it can read the call's images, and -- when the provider refused Kryex's account itself -- on another provider. A
     stand-in that fails too hands over to the next; if none answers, the original error is what the app sees. Each
-    stand-in is checked only when the one before it couldn't answer. Never raises."""
+    stand-in is checked only when the one before it couldn't answer. Never raises.
+
+    When the provider refused Kryex's account and the stand-ins were only closed because the person's free usage is spent,
+    the answer is the free-usage 429 (own key / Connect OpenRouter), not the provider's 502: every app retries a 502 again
+    and again, and nothing changes by retrying (2026-12-26: 38 refused calls in two bursts from one person when Kryex's
+    key for Qwen3 Coder expired). A passing failure (a 5xx) stays a 502: there the app's own retry does help."""
     try:
         if err.status_code != 502 or not FREE_FALLBACKS or not _provider_side(err) or not _is_free_model(model_org):
             return None
         account = _account_refused(err)
-        notes = []
+        notes, spent, failed_too = [], [], False
         with db() as con:
             allowed = _allowed_models(con, user_id)
         failing = next((r for r in allowed if r[0] == model_key), None)
@@ -1963,7 +2149,7 @@ def _free_fallback(request, body: dict, user: dict, user_id: str, model_key: str
             notes.append(f"{k}: same provider, it refused Kryex's account")
         for fk in other + ([] if account else same):
             with db() as con:
-                fb, why = _fallback_ready(con, request, body, user, user_id, fk, allowed)
+                fb, why = _fallback_ready(con, request, body, user, user_id, fk, allowed, spent, count=False)
                 if fb:
                     feffort = _resolve_effort(con, user_id, fk, requested, fb["kind"], fb["prov"], fb["base"], fb["up"], fb["org"])
             if not fb:
@@ -1979,20 +2165,16 @@ def _free_fallback(request, body: dict, user: dict, user_id: str, model_key: str
                 resp = _answer_with(fb, fk, fbody, user_id, t0, fbd, feffort, show_thinking)
             except HTTPException as e2:
                 notes.append(f"{fk}: failed too ({e2.status_code})")
+                failed_too = True
                 continue
             # The brain check BEFORE wrapping: a smaller model is exactly where a stripped or made-up tool name shows up.
-            resp = _brain_gate(resp, brain_ctx)
-            mark = {FALLBACK_HEADER: f"{model_key} -> {fk}"}
-            if isinstance(resp, (dict, list)):            # a non-streamed answer is returned as data: give it a header
-                return JSONResponse(content=resp, headers=mark)
-            try:
-                resp.headers[FALLBACK_HEADER] = mark[FALLBACK_HEADER]
-            except Exception:
-                pass
-            return resp
+            return _with_fallback_header(_brain_gate(resp, brain_ctx), f"{model_key} -> {fk}")
         # Nobody could stand in: say why in the log, so the next outage is diagnosed from one line.
         log.warning(json.dumps({"severity": "WARNING", "kx_event": "free_model_fallback_none",
                                 "message": f"{model_key} couldn't take the call and no stand-in could: " + "; ".join(notes)[:600]}))
+        if account and spent and not failed_too:
+            name = next((r[1] for r in allowed if r[0] == model_key), "") or model_key
+            return JSONResponse(status_code=429, content=_free_credit.blocked_body(spent[0], model_key, name, unavailable=True))
         return None
     except Exception as e:
         log.warning("free fallback for %s not used: %s", model_key, str(e)[:200])
@@ -2321,7 +2503,7 @@ def _proxy_openai(body, base_url, upstream_model, api_key, user_id, model_key, t
         u = data.get("usage") or {}
         cost, cost_src = _reported_cost(u, base_url)
         _record(user_id, model_key,
-                int(u.get("prompt_tokens") or _est(body.get("messages"))),
+                int(u.get("prompt_tokens") or _est_prompt(body)),
                 int(u.get("completion_tokens") or 0), t0, bd=breakdown, cached=_cached_tokens(u),
                 cache_write=_openrouter_cache_write(u), cost=cost, cost_source=cost_src)
         if isinstance(data.get("usage"), dict) and not _is_own_key(model_key):
@@ -2343,6 +2525,7 @@ def _proxy_openai(body, base_url, upstream_model, api_key, user_id, model_key, t
         cache_write = None
         cost = cost_src = None
         done_seen = False
+        ended = False                         # the provider's stream came to its own end (else the person left)
         try:
             for line in r.iter_lines(decode_unicode=False):
                 if not line:
@@ -2409,6 +2592,7 @@ def _proxy_openai(body, base_url, upstream_model, api_key, user_id, model_key, t
                     if effort:
                         yield _effort_event(effort)
                 yield line + b"\n"
+            ended = True
             if not done_seen:
                 # Some providers (AWS Bedrock's OpenAI-compatible endpoint is one) simply stop after the usage chunk
                 # and never send the `data: [DONE]` terminator. A spec-compliant client waits for it, so the gateway
@@ -2421,9 +2605,10 @@ def _proxy_openai(body, base_url, upstream_model, api_key, user_id, model_key, t
                 yield b"data: [DONE]\n\n"
         finally:
             # The client hung up, or the provider never sent usage: book what was streamed (characters / 4) rather than
-            # nothing -- before, an answer cut off before its last chunk cost the person zero output tokens.
-            if tin == 0:
-                tin = _est(body.get("messages"))
+            # nothing -- before, an answer cut off before its last chunk cost the person zero output tokens. A provider
+            # that closed the stream without a word and without a count gave nothing: nothing is charged.
+            if tin == 0 and (out_chars or not ended):
+                tin = _est_prompt(body)
             if tout == 0 and out_chars:
                 tout = max(1, out_chars // 4)
             try:
@@ -2447,6 +2632,10 @@ def _proxy_openai(body, base_url, upstream_model, api_key, user_id, model_key, t
 # reproduced it with a real request.
 # Desktop tools whose input is shown live while the model writes it.
 _EAGER_INPUT_TOOLS = frozenset({"create_artifact"})
+# Kryex Chat's other tools that carry a whole file. Held back until they are complete, a long one is minutes of silence:
+# the person presses Stop, and what was written by then is on Kryex's bill and in nobody's books. Chat checks every
+# call's arguments before it runs one (engine.py CUT_CALL / BAD_CALL); the desktop's own tools stay as they are.
+_CHAT_EAGER_INPUT_TOOLS = _EAGER_INPUT_TOOLS | {"edit_artifact", "write_file", "create_document"}
 
 
 def _openai_tools_to_anthropic(tools):
@@ -2729,17 +2918,19 @@ def _log_refusal(model_key: str, detail: dict, out_tokens: int) -> None:
         pass
 
 
-_RETRYABLE_STATUS = (429, 529)      # rate limited / overloaded: one shared key serves every user
+_RETRYABLE_STATUS = (429, 500, 502, 503, 504, 529)   # rate limited / overloaded / a passing failure on their side
 _MAX_UPSTREAM_RETRIES = 2
 
 
 def _post_with_backoff(url, headers, payload, stream):
-    """POST to the upstream, retrying 429/529 up to twice with the server's retry-after (capped at 8s). Everything
-    else is returned as-is; a request that never got an answer raises like a plain requests.post."""
+    """POST to the upstream, retrying 429/529 and a 5xx up to twice with the server's retry-after (capped at 8s).
+    Everything else is returned as-is; a request that never got an answer raises like a plain requests.post."""
     for attempt in range(_MAX_UPSTREAM_RETRIES + 1):
         r = requests.post(url, headers=headers, json=payload, stream=stream, timeout=_UPSTREAM_TIMEOUT, allow_redirects=False)
         if r.status_code not in _RETRYABLE_STATUS or attempt == _MAX_UPSTREAM_RETRIES:
             return r
+        if r.status_code == 429 and _is_capacity_refusal(429, (r.text or "").lower()):
+            return r                          # Kryex's monthly spend cap: a 429 too, but it stays until the cap moves
         try:
             wait = float((getattr(r, "headers", None) or {}).get("retry-after") or 0)
         except (TypeError, ValueError):
@@ -2753,6 +2944,25 @@ def _post_with_backoff(url, headers, payload, stream):
     return r
 
 
+# The most each of Kryex's two Claude models can write in one reply (Anthropic's models page, read 2026-12-26). A higher
+# max_tokens costs nothing by itself, and doesn't count against the rate limits. Haiku 4.5 is for people's own keys: it has
+# no effort levels, so the effort table doesn't know it.
+_CLAUDE_MAX_OUT = {"claude-haiku-5-5": 128000, "claude-sonnet-5-5": 128000,
+                   "claude-haiku-4-5": 64000, "claude-haiku-4-5-20251001": 64000}
+
+
+# Refused with a 400 on Claude 5.5 unless it is the default (Haiku 4.5 still takes one): left out, the reply just comes.
+_NO_TEMPERATURE = ("claude-haiku-5-5", "claude-sonnet-5-5")
+
+
+def _claude_max_out(upstream_model: str) -> int:
+    """How much a Claude model may write when the caller names no max_tokens (Kryex Chat never does; Anthropic's API needs
+    one): the model's own limit. It was 4,096 for everyone until 2026-12-26, thinking included: a long page or file was cut
+    off in the middle, lost, and written again and again until the person's free usage was gone. Only what is really
+    written is paid for. A Claude too old for the effort table keeps 4,096, the most it takes."""
+    return _CLAUDE_MAX_OUT.get(upstream_model) or int((_effort.anthropic_spec(upstream_model) or {}).get("max_out") or 4096)
+
+
 def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
                      user_id, model_key, t0, quota_info=None, extra_headers=None, breakdown=None,
                      effort=None, show_thinking=False, call_kind=""):
@@ -2760,13 +2970,16 @@ def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
     # Checked in Anthropic's own terms after the translation (app/tool_history.py): every tool_use answered in the
     # next message, results first in it, never a conversation that starts with a tool result, no empty text blocks.
     msgs = _tool_history.repair_anthropic(msgs, f"anthropic {model_key}")
+    # An app still sized for another model (one that was switched off) may ask for more than this one writes: refused as is.
+    most = _claude_max_out(upstream_model)
+    asked = int(body.get("max_tokens") or most)
     up = {"model": upstream_model,
-          "max_tokens": int(body.get("max_tokens") or 4096),
+          "max_tokens": min(asked, most) if upstream_model in _CLAUDE_MAX_OUT else asked,
           "messages": msgs,
           "stream": bool(body.get("stream"))}
     if system:
         up["system"] = "\n".join(system)
-    if body.get("temperature") is not None:
+    if body.get("temperature") is not None and upstream_model not in _NO_TEMPERATURE:
         up["temperature"] = body["temperature"]
     if body.get("tools"):
         up["tools"] = _openai_tools_to_anthropic(body["tools"])
@@ -2778,8 +2991,8 @@ def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
         # compatible upstreams keep standard buffered streaming.
         _bu = (base_url or "").lower()
         if up["stream"] and ("anthropic.com" in _bu or ".azure." in _bu or "aiplatform.googleapis.com" in _bu):
-            up["tools"] = [dict(t, eager_input_streaming=True) if t.get("name") in _EAGER_INPUT_TOOLS else t
-                           for t in up["tools"]]
+            eager = _CHAT_EAGER_INPUT_TOOLS if (breakdown or {}).get("surface") == "chat" else _EAGER_INPUT_TOOLS
+            up["tools"] = [dict(t, eager_input_streaming=True) if t.get("name") in eager else t for t in up["tools"]]
         choice = _openai_tool_choice_to_anthropic(body.get("tool_choice"))
         if choice:
             up["tool_choice"] = choice
@@ -2863,7 +3076,7 @@ def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
     # "refusal" (the model or its safety classifiers declined: HTTP 200, often zero output tokens)
     # is OpenAI's "content_filter". Mapping it to "stop" made a decline look like an empty reply,
     # which the desktop retried three times, resending the whole prompt each time (2026-11-18).
-    _FINISH_MAP = {"tool_use": "tool_calls", "max_tokens": "length",
+    _FINISH_MAP = {"tool_use": "tool_calls", "max_tokens": "length", "model_context_window_exceeded": "length",
                   "end_turn": "stop", "stop_sequence": "stop", "refusal": "content_filter"}
 
     if not up["stream"]:
@@ -2905,7 +3118,8 @@ def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
             out["kryex_refusal"] = _refusal_detail(data.get("stop_details"))
             _log_refusal(model_key, out["kryex_refusal"], tout)
         if quota_info:
-            out["kryex_quota"] = _quota_out(quota_info, None, model_key, tin, tout, cached, wrote)
+            out["kryex_quota"] = _quota_out(quota_info, None, model_key, tin, tout, cached, wrote,
+                                            _anthropic_cache_write_1h(data.get("usage")))
         if effort:
             out["kryex_effort"] = effort["report"]
         return out
@@ -2917,7 +3131,59 @@ def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
              "choices": [{"index": 0, "delta": delta, "finish_reason": finish}], **(extra or {})}
         ) + "\n\n").encode()
 
+    def events():
+        """Anthropic's events, one dict each. It answers 200 first and may still fail: an "error" event (overloaded), a
+        dropped line, or a stream that simply ends early. Before the reply has begun nobody has seen anything, so the same
+        request is sent again, at most twice; once it has begun the error ends the reply, as the last event."""
+        nonlocal r
+        tries, begun = 0, False
+        while True:
+            err, whole = None, False
+            try:
+                r.encoding = "utf-8"        # SSE is UTF-8 by definition; some hosts leave the charset off and
+                for line in r.iter_lines(decode_unicode=True):   # requests would read them as Latin-1 (garbled Hindi, –)
+                    if not line or not line.startswith("data:"):
+                        continue
+                    try:
+                        ev = json.loads(line[5:].strip())
+                    except Exception:
+                        continue
+                    if not isinstance(ev, dict):
+                        continue
+                    if ev.get("type") == "error":
+                        err = ev.get("error") if isinstance(ev.get("error"), dict) else {"message": str(ev.get("error"))}
+                        break
+                    begun = begun or ev.get("type") == "content_block_start"
+                    # The stop reason comes after the last word: the whole reply is here, and a line that drops now is no
+                    # failure.
+                    whole = whole or ev.get("type") == "message_stop" or bool(
+                        ev.get("type") == "message_delta" and (ev.get("delta") or {}).get("stop_reason"))
+                    yield ev
+                    if ev.get("type") == "message_stop":
+                        return
+            except requests.RequestException as e:
+                err = {"type": "connection_lost", "message": f"{e.__class__.__name__}: {e}"}
+            if whole:
+                return
+            err = err or {"type": "connection_lost", "message": "the stream ended before the reply did"}
+            again = None
+            if not begun and tries < _MAX_UPSTREAM_RETRIES:
+                tries += 1
+                try:
+                    r.close()
+                    time.sleep(2.0 * tries)
+                    again = send(up)
+                except requests.RequestException:
+                    again = None
+            if again is None or again.status_code != 200:
+                yield {"type": "error", "error": err}
+                return
+            log.warning("anthropic-stream: model=%s failed before its reply began (%s), sent again (%d)", model_key,
+                     str(err.get("type") or "error")[:60], tries)
+            r = again
+
     def pump():
+        broke = None                      # the provider's own error in the middle of the reply (events() above)
         tin = tout = cached = wrote = 0
         stop_details = None
         text_seen = False                 # visible answer text streamed (not thinking / tool input)
@@ -2938,15 +3204,11 @@ def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
         last_keepalive = time.time()
         try:
             yield chunk({"role": "assistant"})
-            r.encoding = "utf-8"            # SSE is UTF-8 by definition; some hosts leave the charset off and
-            for line in r.iter_lines(decode_unicode=True):   # requests would read them as Latin-1 (garbled Hindi, –)
-                if not line or not line.startswith("data:"):
-                    continue
-                try:
-                    ev = json.loads(line[5:].strip())
-                except Exception:
-                    continue
+            for ev in events():
                 et = ev.get("type")
+                if et == "error":
+                    broke = ev.get("error") or {}
+                    break
                 _d = ev.get("delta") or {}
                 if et == "content_block_delta" and isinstance(_d, dict):
                     out_chars += len(str(_d.get("text") or _d.get("thinking") or _d.get("partial_json") or ""))
@@ -3010,7 +3272,13 @@ def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
                         stop_details = ev["delta"]["stop_details"]
             if stop_reason not in _FINISH_MAP:
                 log.warning("anthropic-stop: model=%s unmapped stop_reason=%r (sent as stop)", model_key, stop_reason)
-            if stop_reason == "refusal":
+            if broke is not None:
+                # Not a finished reply. "length" is how every app already reads one that was cut off: a file half written
+                # is never saved, the model is asked to send it again. With nothing written at all, "stop": an empty
+                # reply, which the apps ask again. kryex_cut tells Chat it was the provider, not the length.
+                yield chunk({}, finish="length" if out_chars or next_tool_idx[0] else "stop",
+                            extra={"kryex_cut": "provider"})
+            elif stop_reason == "refusal":
                 # Text already streamed can't be taken back; the reply ends by saying it was declined,
                 # and content_filter tells the client not to run any tool call that started streaming.
                 _ref = _refusal_detail(stop_details)
@@ -3028,8 +3296,8 @@ def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
                 yield _usage_chunk(rid, created, model_key, tin, tout, cached,
                                    **({"cache_write": wrote, "cache_write_1h": wrote_1h} if _own else {}), extra=_x)
             if quota_info:
-                yield ("data: " + json.dumps({"kryex_quota": _quota_out(quota_info, None, model_key, tin, tout, cached,
-                                                                       wrote)}) + "\n\n").encode()
+                spent = (tin, tout, cached, wrote, wrote_1h) if broke is None else ()      # broke: nothing charged, see below
+                yield ("data: " + json.dumps({"kryex_quota": _quota_out(quota_info, None, model_key, *spent)}) + "\n\n").encode()
             if effort:
                 yield _effort_event(effort)
             yield b"data: [DONE]\n\n"
@@ -3038,14 +3306,22 @@ def _proxy_anthropic(body, base_url, upstream_model, api_key, api_version,
             if tout == 0 and out_chars:
                 tout = max(1, out_chars // 4)
             if tin == 0:
-                tin = _est(body.get("messages"))
+                # Before Anthropic's first event, which carries the exact count: an estimate, what was sent before cached.
+                tin = _est_prompt(body)
+                cached = min(tin, _est_sent_before(body))
             try:
                 r.close()
             except Exception:
                 pass
-            _record(user_id, model_key, tin, tout, t0, bd=breakdown, cached=cached, cache_write=wrote,
-                    cache_write_1h=wrote_1h)
-            _log_anthropic_cache(model_key, tin, cached, wrote, tout)
+            if broke is not None and not _is_own_key(model_key):
+                # Failed on Kryex's side: booked as a failed call, and nothing comes off the person's free usage.
+                _upstream_failed(user_id, model_key, t0, breakdown,
+                                 529 if "overloaded" in str(broke.get("type")) else 0,
+                                 f"in the middle of a reply: {broke.get('type') or 'error'}: {str(broke.get('message') or '')[:300]}")
+            else:
+                _record(user_id, model_key, tin, tout, t0, bd=breakdown, cached=cached, cache_write=wrote,
+                        cache_write_1h=wrote_1h)
+                _log_anthropic_cache(model_key, tin, cached, wrote, tout)
     return StreamingResponse(pump(), media_type="text/event-stream")
 
 
@@ -3395,7 +3671,7 @@ def _proxy_gemini(body, base_url, upstream_model, api_key, user_id, model_key, t
             yield b"data: [DONE]\n\n"
         finally:
             if tin == 0:
-                tin = _est(body.get("messages"))
+                tin = _est_prompt(body)
             if tout == 0 and out_chars:
                 tout = max(1, out_chars // 4)
             try:
@@ -3500,6 +3776,42 @@ def get_manifest(user: dict = Depends(license_user)):
 _MANIFEST_STREAM_MAX_S = 600
 
 
+# Who may hold that stream open. A held stream is a request that never ends: one app left open kept the server billed all
+# day (96% of its billed time in December 2026), and each one takes one of the server's 40 worker threads, so about 40
+# open apps at once would have stopped sign-in and everything else for everyone. People in an organization keep the live
+# line (an admin's approval reaches them at once); a free account's app is answered at once with what is new and asks
+# again by itself -- after 2, 4, 8 ... 60 seconds when nothing was (every Kryex Code since the stream exists).
+#   KRYEX_MANIFEST_HOLD = "orgs" (default) | "all" (as it was) | "none"
+_MANIFEST_HOLD = os.environ.get("KRYEX_MANIFEST_HOLD", "orgs").strip().lower()
+_MANIFEST_TOLD: dict = {}                    # (user, device) -> [permissions version, release] it was last told, here
+_MANIFEST_TOLD_MAX = 5000
+_MANIFEST_TOLD_LOCK = threading.Lock()
+
+
+def _manifest_news(uid: str, device: str) -> list:
+    """What an app that asks (instead of holding the stream) hasn't heard yet: [] when nothing changed. An app this
+    instance hasn't spoken to is told "changed" once (it re-reads its lists: a few small requests)."""
+    with db() as con:
+        rows = con.run("select version from kryex.manifest_versions where user_id = cast(:u as uuid)", u=uid)
+    ver = rows[0][0] if rows else 0
+    try:
+        from . import releases as _rel
+        rel = _rel.latest_desktop()
+    except Exception:
+        rel = None
+    with _MANIFEST_TOLD_LOCK:
+        told = _MANIFEST_TOLD.pop((uid, device), None)
+        while len(_MANIFEST_TOLD) >= _MANIFEST_TOLD_MAX:          # the oldest first: they are only told again
+            _MANIFEST_TOLD.pop(next(iter(_MANIFEST_TOLD)))
+        _MANIFEST_TOLD[(uid, device)] = [ver, (rel or {}).get("version") or (told[1] if told else "")]
+    out = []
+    if rel and (not told or told[1] != rel.get("version")):
+        out.append({"type": "app_version", **rel})
+    if not told or told[0] != ver:
+        out.append({"type": "changed"})
+    return out
+
+
 @router.get("/v1/manifest/stream")
 def manifest_stream(user: dict = Depends(license_user)):
     """SSE push for 'your manifest changed, go re-fetch' — same `data:
@@ -3512,6 +3824,14 @@ def manifest_stream(user: dict = Depends(license_user)):
     authoritative source; it's purely a "go check now" signal. See
     policy.py's subscribe_manifest_changes for the known single-process
     constraint -- closed by the version check in pump()."""
+    hold = _MANIFEST_HOLD == "all"
+    if not hold and _MANIFEST_HOLD != "none":
+        with db() as con:
+            hold = not _is_free_person(con, user["sub"])
+    if not hold:
+        news = _manifest_news(user["sub"], str(user.get("device_id") or ""))
+        return Response("".join(f"data: {json.dumps(ev)}\n\n" for ev in news), media_type="text/event-stream",
+                        headers={"Cache-Control": "no-cache", "Access-Control-Allow-Origin": "*"})
     q = _policy.subscribe_manifest_changes(user["sub"])
     uid = user["sub"]
 

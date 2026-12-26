@@ -525,13 +525,22 @@ _MODEL_SLOW = ("rate_limited", "request_rejected")
 
 
 def _check_models(con) -> tuple[bool, int, str]:
-    rows = con.run("""select kind, count(*) from kryex.model_incidents where status = 'open'
-                       and last_seen > now() - interval '30 minutes' group by kind""")
-    kinds = {k: int(n) for (k, n) in rows}
-    if any(k in kinds for k in _MODEL_DOWN):
-        return False, 0, "a Kryex model is failing"
-    if any(k in kinds for k in _MODEL_SLOW):
-        return True, 0, "slow"            # counted as up; shown as degraded by state below
+    """Kryex's own models only (an organization's own model with a wrong key is theirs). Down: the everyday model, or every
+    one of them, is failing; one of several failing is "degraded" -- another answers in its place."""
+    from . import gateway as _gw, policy as _policy
+    rows = con.run("""select i.kind, i.model_key from kryex.model_incidents i
+                        join kryex.gateway_models m on m.key = i.model_key and m.enabled
+                                                   and (m.org_id is null or m.org_id = cast(:o as uuid))
+                       where i.status = 'open' and i.last_seen > now() - interval '30 minutes'""", o=_policy.FREE_ORG)
+    down = {m for (k, m) in rows if k in _MODEL_DOWN}
+    if down:
+        on = {r[0] for r in con.run("""select key from kryex.gateway_models
+                                        where enabled and (org_id is null or org_id = cast(:o as uuid))""", o=_policy.FREE_ORG)}
+        if _gw._everyday(on) in down or on <= down:
+            return False, 0, "a Kryex model is failing"
+        return True, 0, "one model is failing"      # counted as up; shown as degraded by state below
+    if any(k in _MODEL_SLOW for (k, _m) in rows):
+        return True, 0, "slow"
     return True, 0, ""
 
 

@@ -1364,8 +1364,12 @@ async def _network_guard(request, call_next):
             return JSONResponse(status_code=403, content={
                 "detail": "Access from this network has been blocked by Kryex Labs. "
                           "If you think this is a mistake, email support@kryexlabs.com."})
+    # Every Kryex web user reaches us from the web service's one address, and an office of people from theirs: a refused
+    # call that Kryex itself signed for a known person (the web service's signature, a licence that has only expired) is
+    # not a stranger knocking, and never counts towards blocking that address for everyone behind it.
+    request.state.kx_known = False
     response = await call_next(request)
-    if ip and response.status_code in (401, 403, 404, 405):
+    if ip and response.status_code in (401, 403, 404, 405) and not request.state.kx_known:
         await run_in_threadpool(_free_guard.note_refused, db, ip)
     return response
 

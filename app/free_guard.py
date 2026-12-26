@@ -102,7 +102,12 @@ def settings(con) -> dict:
         raw = r[0][0] if r else None
         if isinstance(raw, str):
             raw = json.loads(raw)
-    except Exception:
+    except Exception as e:
+        # The settings hold the trusted offices and campuses: one failed read must not refuse them for a minute.
+        log.warning("free plan settings not read (%s): keeping the last ones", type(e).__name__)
+        if _SETTINGS["v"] is not None:
+            _SETTINGS["at"] = time.time()
+            return _SETTINGS["v"]
         raw = None
     v = clean(raw)
     _SETTINGS.update(at=time.time(), v=v)
@@ -159,8 +164,9 @@ def _free_user(con, user_id: str) -> dict | None:
     return {"user_id": user_id, "email": r[0][1]}
 
 
-def check_call(con, user_id: str, model_key: str, ip: str, side_model: str, names: dict) -> None:
-    """Before a call to one of Kryex's free models (gateway.chat_completions). Raises 429 or returns."""
+def check_call(con, user_id: str, model_key: str, ip: str, side_model: str, names: dict, count: bool = True) -> None:
+    """Before a call to one of Kryex's free models (gateway.chat_completions). Raises 429 or returns. count=False: a
+    request already counted (another model answers it in its place): every check but the pace."""
     try:
         who = _free_user(con, user_id)
         if not who:
@@ -168,6 +174,8 @@ def check_call(con, user_id: str, model_key: str, ip: str, side_model: str, name
         cfg = settings(con)
         _circuit(con, cfg, model_key, side_model, names)
         _network_accounts(con, cfg, user_id, ip)
+        if not count:
+            return
         n = _bump(con, [(f"m:{user_id}", _MIN), (f"h:{user_id}", _HOUR)])
     except HTTPException:
         raise
@@ -205,8 +213,8 @@ def check_call(con, user_id: str, model_key: str, ip: str, side_model: str, name
 def _network_accounts(con, cfg: dict, user_id: str, ip: str) -> None:
     """Many different free accounts using the free models from one network (/24, /64) in the same hour: what a proxy
     pooling farmed accounts looks like, and what the sign-up rules can't see once the accounts exist (made before a rule,
-    or one at a time). The first free_accounts_per_network_hour (10) accounts of the hour carry on; one more gets a
-    429 until the hour turns. Staff-trusted networks (an office, a university) are never counted."""
+    or one at a time). The first free_accounts_per_network_hour (10) accounts of the hour carry on; one more is refused
+    until the hour turns. Staff-trusted networks (an office, a university) are never counted."""
     lim = cfg.get("free_accounts_per_network_hour") or 0
     if not lim or not ip or trusted(con, ip):
         return
@@ -224,16 +232,15 @@ def _network_accounts(con, cfg: dict, user_id: str, ip: str) -> None:
                     where key like :p and bucket = date_trunc('hour', now())""", me=me, p=f"na:{net}:%")
     mine, total = int(r[0][0] or 0), int(r[0][1] or 0)
     if not mine and total >= lim:
-        now = _now()
-        retry = int(((now.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)) - now).total_seconds()) + 1
         log.warning("free guard: %s accounts already on network %s this hour; refused %s", total, net, user_id)
-        raise HTTPException(429, detail={"code": "rate_limited", "retry_after": retry, "reason": "network_accounts",
-                                         "message": (f"Too many different accounts are using Kryex's free models from this "
-                                                     f"network right now. Please wait {retry} seconds (about "
-                                                     f"{max(1, retry // 60)} minutes), or keep going right away with your "
-                                                     f"own model or API key (Settings → Models). Working from an office "
-                                                     f"or campus? Email support@kryexlabs.com and we'll trust your network.")},
-                            headers={"Retry-After": str(retry)})
+        # 403 in the circuit breaker's shape (_circuit), which every app shows at once. As a 429 with a wait of up to an
+        # hour, the desktop tried again ten times, a minute apart, and then said something was wrong with the provider.
+        raise HTTPException(403, detail={
+            "code": "free_plan_busy", "reason": "network_accounts",
+            "access": "no access to this model for free accounts right now",
+            "message": ("Too many different accounts are using Kryex's free models from this network right now. Your own "
+                        "model or API key still works (Settings → Models). Working from an office or campus? Email "
+                        "support@kryexlabs.com and we'll trust your network.")})
     _bump(con, [(me, _HOUR)])
 
 

@@ -44,7 +44,7 @@ _CONTEXT_PHRASES = (
     "too many input tokens", "token limit", "tokens, however",
 )
 _BILLING_RE = re.compile(r"credit balance|insufficient[_ ]credits|insufficient[_ ]quota|billing|payment required|"
-                         r"spend(ing)? limit|exceeded your current quota|out of credits|"
+                         r"spend(ing)?[ _]limit|exceeded your current quota|out of credits|"
                          r"api usage limits?|usage limits? (reached|exceeded)|reached your specified|regain access", re.I)
 _MODEL_GONE_RE = re.compile(r"model[^\n]{0,40}(not found|does not exist|is not available|has been deprecated|retired)|"
                             r"no such model|unknown model|not_found_error", re.I)
@@ -65,6 +65,10 @@ TITLES = {
 # None = never email (expected / self-healing).
 NOTIFY_AFTER = {"context_too_long": None, "rate_limited": 20, "unavailable": 5, "auth": 1, "billing": 1,
                 "model_gone": 1, "request_rejected": 3, "other": 5}
+# Still failing hours later: staff hear again. The key that expired on 26 Dec 2026 was emailed once, at 3 in the morning,
+# and nobody was told a second time while people kept hitting it.
+REMIND_AFTER_H = 6
+REMIND_KINDS = ("auth", "billing", "model_gone", "unavailable")
 # A good call proves these are over.
 CLEARED_BY_SUCCESS = ("rate_limited", "unavailable", "auth", "billing", "model_gone", "other")
 
@@ -149,16 +153,22 @@ def note_failure(db, model_key: str, user_id: str | None, status: int | None, te
                                    or cardinality(kryex.model_incidents.affected_users) >= 200
                               then kryex.model_incidents.affected_users
                               else kryex.model_incidents.affected_users || cast(:u as uuid) end
-                   returning id, occurrences, notified_at, cardinality(affected_users)""",
-                m=model_key, k=kind, t=TITLES[kind], d=detail, s=int(status or 0) or None, u=user_id)
-            iid, occ, notified, users = rows[0]
+                   returning id, occurrences, notified_at, cardinality(affected_users),
+                             notified_at < now() - make_interval(hours => :rh)""",
+                m=model_key, k=kind, t=TITLES[kind], d=detail, s=int(status or 0) or None, u=user_id, rh=REMIND_AFTER_H)
+            iid, occ, notified, users, stale = rows[0]
             with _OPEN_LOCK:
                 _OPEN.add(model_key)
             threshold = NOTIFY_AFTER.get(kind)
-            if threshold is not None and notified is None and occ >= threshold:
-                con.run("update kryex.model_incidents set notified_at = now() where id = :i", i=iid)
-                _notify_staff(iid, model_key, kind, detail, occ, users, status)
-        log.info("model-health: model=%s kind=%s status=%s detail=%s", model_key, kind, status, detail[:160])
+            first = threshold is not None and notified is None and occ >= threshold
+            # Claimed in one statement: of the calls that fail at the same moment, one sends the email.
+            if (first or (stale and kind in REMIND_KINDS)) and con.run(
+                    """update kryex.model_incidents set notified_at = now()
+                        where id = :i and (notified_at is null or notified_at < now() - make_interval(hours => :rh)) returning id""",
+                    i=iid, rh=REMIND_AFTER_H):
+                _notify_staff(iid, model_key, kind, detail, occ, users, status, again="" if first else f"-{occ}")
+        # A warning: nothing below that reaches Google Cloud's log, and on 26 Dec the reason for 38 failures wasn't in it.
+        log.warning("model-health: model=%s kind=%s status=%s detail=%s", model_key, kind, status, detail[:160])
     except Exception as e:
         log.warning("model incident not recorded (%s/%s): %s", model_key, kind, e)
     return kind
@@ -186,14 +196,14 @@ def note_success(db, model_key: str) -> None:
         log.warning("model incidents not resolved for %s: %s", model_key, e)
 
 
-def _notify_staff(iid, model_key, kind, detail, occurrences, users, status):
+def _notify_staff(iid, model_key, kind, detail, occurrences, users, status, again=""):
     try:
         from . import notify
         for addr in _alert_to():
             notify.send_async("model_incident", addr, {
                 "model": model_key, "kind": kind, "title": TITLES[kind], "detail": (detail or "")[:400],
                 "occurrences": occurrences, "users": users, "status": int(status or 0),
-            }, ref=f"model-incident-{iid}")
+            }, ref=f"model-incident-{iid}{again}")      # the same ref is only ever sent once
     except Exception as e:
         log.warning("model incident email skipped: %s", e)
 

@@ -75,6 +75,22 @@ EMPTY_NOTE = ("The model didn't answer this one (it may have declined). Try reph
 THOUGHT_ONLY_NOTE = "The model spent its whole reply thinking, so I asked again with less thinking."
 THOUGHT_ONLY_FAILED = "The model used all of its room to think and never replied. Try again, or pick another model."
 FALLBACK_NOTE = "The model you picked couldn't answer just now, so another Kryex model answered."
+# A reply that reached the longest one answer can be, or that the provider dropped half way (gateway: kryex_cut).
+LENGTH_NOTE = "This reply reached the longest a single answer can be. Say \"continue\" and I'll go on from here."
+DROPPED_NOTE = "The connection to the model broke and this reply was cut off. Say \"continue\" and I'll go on from here."
+# What the model reads when its tool call never arrived whole (Kryex Code's own words): never run with half its arguments.
+CUT_CALL = ("[Output cut off] Your reply was cut off while you were writing this {name} call, so the call was incomplete and "
+            "nothing was saved or changed. Do not send the same large content again in one call: make a short first version, "
+            "then add the rest in several smaller pieces.")
+BAD_CALL = ("[Malformed arguments] The arguments for {name} were not valid JSON, so nothing was run. Send the call again "
+            "with complete, valid arguments.")
+MAX_CUT_STEPS = 3             # steps in a row cut off in the middle of a call, then the turn ends in words
+CUT_STOP = ("I kept being cut off while writing this, so I stopped. Ask me for a smaller piece at a time, for example one "
+            "section per message.")
+MAX_SAME_STEPS = 5            # the same calls, word for word, in a row, then the turn ends in words
+LOOP_STOP = ("I stopped because I was repeating the same step and getting nowhere. Tell me what to do differently, or ask in "
+             "another way.")
+PACE_WAITS = 3                # how often a turn waits out the free plan's pace (requests a minute) before it says so
 # Retry (the error card's button): the desktop's own note, added only after a finished reply (see turn()).
 RETRY_NOTE = ("[[KRYEX_RETRY]] The previous attempt stopped with an error before it finished. Continue from exactly "
               "where you stopped: don't repeat steps that are already done, and check the current state first if unsure.")
@@ -151,7 +167,9 @@ def session_id_for(cid: str) -> str:
 
 def resolve_model(user: dict, mid: str) -> str:
     """The app's model id -> the gateway's model key. The app names a Kryex model "kryex-<name>" (kryex_account.py's
-    synced entries: "kryex-" + key.split("/", 1)[-1] with "/" -> "-"); keys, own-key ids (own:/byo:) pass through."""
+    synced entries: "kryex-" + key.split("/", 1)[-1] with "/" -> "-"); keys, own-key ids (own:/byo:) pass through.
+    A Kryex model that was switched off since the chat picked it still gets its own key, so the gateway knows which one
+    it was and another model answers (gateway._turned_off_stand_in)."""
     mid = str(mid or "").strip()
     if not mid or _ownkey.is_own(mid) or "/" in mid or not mid.startswith("kryex-"):
         return mid
@@ -161,6 +179,7 @@ def resolve_model(user: dict, mid: str) -> str:
             key = str((m or {}).get("id") or "")
             if key and "kryex-" + key.split("/", 1)[-1].replace("/", "-") == mid:
                 return key
+        return _gw.turned_off_key(mid) or mid
     except Exception as e:
         log.info("chat: couldn't map model %s (%s)", mid, type(e).__name__)
     return mid
@@ -742,17 +761,62 @@ def error_event(e=None, resp=None, model_id: str = "") -> dict:
     d = getattr(e, "detail", "")
     status = getattr(e, "status_code", 500)
     if isinstance(d, dict):
+        if d.get("reason") == "network_accounts" or (status == 429 and d.get("code") == "rate_limited"):
+            # Too many accounts on one network, or too fast: not a usage limit, and nothing here goes on by itself.
+            msg = str(d.get("message") or "").replace("; Kryex Code continues on its own.", ".")
+            return {"type": "error", "message": msg[:800] or "Too many requests at once. Wait a minute and send it again.",
+                    "detail": "pace"}
         if status == 429:
             return {"type": "quota_exceeded", "message": str(d.get("message") or "This model's limit is reached for now.")[:800],
                     "model_id": model_id, "quota": d}
-        return {"type": "error", "message": str(d.get("message") or json.dumps(d))[:800], "detail": d.get("code") or f"HTTP {status}"}
+        # A free person has no admin: under the plain code the page swaps these words for "your admin can grant it".
+        code = "model_not_available" if d.get("free_person") else d.get("code")
+        return {"type": "error", "message": str(d.get("message") or json.dumps(d))[:800], "detail": code or f"HTTP {status}"}
     return {"type": "error", "message": str(d)[:800] or "Something went wrong.", "detail": f"HTTP {status}"}
+
+
+def _pace_wait(e) -> int:
+    """Seconds until the free plan's pace (requests a minute, app/free_guard.py) lets the next step through, or 0: not that
+    refusal, or longer than a minute."""
+    d = getattr(e, "detail", None)
+    if getattr(e, "status_code", 0) != 429 or not isinstance(d, dict) or d.get("code") != "rate_limited":
+        return 0
+    try:
+        n = int(d.get("retry_after") or 0)
+    except (TypeError, ValueError):
+        return 0
+    return n if 0 < n <= 61 else 0
+
+
+def _down_event(model_key: str) -> dict | None:
+    """One of Kryex's own models couldn't answer and nothing could stand in: said in words. The provider's raw answer (it
+    is in the log) read to the person as if THEIR access had changed, with a Request access button that can't help. None
+    for an organization's own model: there the provider's words tell its admin what to fix."""
+    from .. import gateway as _gw
+    if not _gw.is_kryex_model(model_key):
+        return None
+    name = _failures.short_name(_gw.model_name(model_key) or "This model")
+    return {"type": "error", "detail": "kryex_model_down",
+            "message": f"{name} can't answer right now. That's on Kryex's side, not yours, and nothing was lost. Try again "
+                       f"in a few minutes, or use your own key or OpenRouter to keep going."}
+
+
+def _off_switch(user: dict, model_key: str, from_app: str) -> dict | None:
+    """The switch (_kryex_switch_info's dict) for a chat saved on one of Kryex's own models that has been switched off:
+    the turn runs on the model that takes its place, the person is told in one line, and the chat stays there. None when
+    the model is fine, isn't Kryex's own, or nothing can take its place. Never raises."""
+    try:
+        from .. import gateway as _gw
+        to = _gw.turned_off_switch(user, model_key)
+        return _kryex_switch_info(user, f"{model_key} -> {to}", from_app) if to else None
+    except Exception:
+        return None
 
 
 def _kryex_switch_info(user: dict, header: str, from_app: str) -> dict | None:
     """The fallback dict (the own-key stand-in's shape, app/chat/ownkey._switch_fields) for a Kryex model that answered
-    for another Kryex model (gateway._free_fallback's header "<from> -> <to>"), or None when the header can't be read.
-    Never raises."""
+    for another Kryex model (gateway.FALLBACK_HEADER "<from> -> <to>": the one asked for couldn't answer, or was switched
+    off), or None when the header can't be read. Never raises."""
     try:
         from .. import gateway as _gw
         from . import failures as _failures
@@ -763,14 +827,16 @@ def _kryex_switch_info(user: dict, header: str, from_app: str) -> dict | None:
         names = {}
         for m in ((_gw.list_models(user) or {}).get("data") or []):
             if isinstance(m, dict) and m.get("id"):
-                names[str(m["id"])] = str(m.get("name") or m.get("label") or m["id"])
-        f_short = _failures.short_name(names.get(src) or src)
+                names[str(m["id"])] = str(m.get("display_name") or m["id"])
+        gone = src not in names                                # not in their list any more: switched off, not failing
+        f_short = _failures.short_name(names.get(src) or (_gw.model_name(src) if gone else "") or src)
         t_short = _failures.short_name(names.get(dst) or dst)
-        return {"reason": "kryex_model", "from": src, "from_label": f_short, "to": dst, "to_label": t_short,
+        why = f"{f_short} isn't available any more" if gone else f"{f_short} couldn't answer just now"
+        return {"reason": "model_gone" if gone else "kryex_model", "from": src, "from_label": f_short,
+                "to": dst, "to_label": t_short,
                 "to_id": dst, "to_app_id": _failures.app_model_id(dst), "from_id": from_app or _failures.app_model_id(src),
                 "kryex": True, "picked": True, "switch": True, "credit_url": None,
-                "because": f"{f_short} couldn't answer just now", "hint": "",
-                "message": f"{f_short} couldn't answer just now, so {t_short} answered instead."}
+                "because": why, "hint": "", "message": f"{why}, so {t_short} answered instead."}
     except Exception:
         return None
 
@@ -807,6 +873,11 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
         yield _ev({"type": "error", "message": "Pick a model first.", "detail": "no_model"})
         yield _ev({"type": "done", "aborted": True, "conv_id": cid})
         return
+    off = None                                                 # this chat's Kryex model was switched off: who takes over
+    if not _ownkey.is_own(model_key):
+        off = await run_in_threadpool(_off_switch, user, model_key, app_model)
+        if off:
+            model_key = str(off["to"])
     own_spec = None
     if _ownkey.is_own(model_key):
         try:
@@ -936,6 +1007,13 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
         switched = None                                        # the stand-in this chat moved to (kept after the turn)
         thought_only_retried = False                           # one ask-again with less thinking per turn
         turn_credit = None                                     # Kryex's free credit after this turn (app/free_credit.py)
+        if off:
+            fallback_said, switched, turn_fallback = True, off, off
+            yield _ev({"type": "notice", "message": off["message"], "fallback": off})
+        # Made once: the same words in front of every step, so the provider reads the conversation from its cache. Made anew
+        # per step it named the page just saved, and each page made the whole chat be paid for again.
+        sys_text = await run_in_threadpool(_system, uid, cid, str(p.get("ui_language") or ""), about, bool(conn_defs))
+        cut_steps = pace_waits = 0
         while True:
             if await run_in_threadpool(_with_db, lambda con: _index.stop_requested(con, uid, cid)):
                 stopped = True
@@ -955,7 +1033,6 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
                                          "content": [{"type": "text", "text": s["text"]}]})
                 steer_applied.append(s["id"])
                 yield _ev({"type": "steer_applied", "id": s["id"], "text": s["text"], "msg_id": s["id"]})
-            sys_text = _system(uid, cid, str(p.get("ui_language") or ""), about, bool(conn_defs))
             budget = message_budget(limits, len(sys_text), tools_chars, effort, fit_scale)
             body = {"model": model_key, "stream": True, "stream_options": {"include_usage": True},
                     "messages": [{"role": "system", "content": sys_text}] + _wire(uid, conv, budget),
@@ -978,6 +1055,16 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
                     log.warning("chat: prompt too long for %s, fitting into %d%% (try %d)", model_key,
                                 int(fit_scale * 100), too_long_tries)
                     continue
+                wait = 0 if own_spec or pace_waits >= PACE_WAITS else _pace_wait(e)
+                if wait:
+                    pace_waits += 1
+                    yield _ev({"type": "status", "text": "Going at the free plan's pace"})
+                    until = time.time() + wait
+                    while time.time() < until and not await run_in_threadpool(
+                            _with_db, lambda con: _index.stop_requested(con, uid, cid)):
+                        await asyncio.sleep(min(3.0, max(0.1, until - time.time())))
+                        yield b": waiting\n\n"                   # keeps the stream open (not an event)
+                    continue                                     # Stop is read at the top of the loop
                 # The model that actually failed (a free stand-in later in the turn, after a switch, names itself).
                 failed_id = (f"own:{own_spec['key_id']}:{own_spec['model']}" if own_spec and own_spec.get("key_id")
                              else model_key)
@@ -993,6 +1080,10 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
                     break
                 ev = error_event(e, model_id=app_model)
                 rec.update(outcome=ev["type"], error=f"HTTP {e.status_code}: {str(ev.get('message') or '')[:160]}")
+                # The provider's side, or (a 503 in plain words) Kryex's own stored key can't be read.
+                if not own_spec and (_gw._provider_side(e) or str(e.detail).startswith("Upstream error 404")
+                                     or (e.status_code == 503 and isinstance(e.detail, str))):
+                    ev = await run_in_threadpool(_down_event, model_key) or ev
                 conv["messages"].append(_display_note(ev["type"], ev["message"], _model_id=app_model,
                                                       **({"_quota": ev.get("quota")} if ev["type"] == "quota_exceeded" else {})))
                 yield _ev(ev)
@@ -1024,7 +1115,8 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
                     yield _ev({"type": "notice", "message": FALLBACK_NOTE})
             content, calls, buf, last_check = "", {}, "", time.time()
             step_fallback = None                               # a free stand-in answered this step (kryex_fallback)
-            step_usage = None                                  # this model call's usage (the last one it sent)
+            step_usage = None                                  # this model call's usage, as the provider last gave it
+            finish, dropped = "", False                        # "length": cut off; dropped: by the provider, not its length
             think, think_t0, thinking = None, 0.0, []
             art_started: set = set()
             async for chunk in resp.body_iterator:
@@ -1066,18 +1158,13 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
                         err = j["error"]
                         yield _ev({"type": "notice", "message": (err.get("message") if isinstance(err, dict) else str(err))[:800]})
                         continue
-                    u = j.get("usage") or {}
-                    if u:
-                        step_usage = u
-                        out_tokens += int(u.get("completion_tokens") or 0)
-                        ptd = u.get("prompt_tokens_details") if isinstance(u.get("prompt_tokens_details"), dict) else {}
-                        cache_read += int(ptd.get("cached_tokens") or 0)
-                        cache_write += int(ptd.get("cache_write_tokens") or 0)
-                        if u.get("prompt_tokens"):
-                            in_tokens = int(u["prompt_tokens"])
-                            yield _ev({"type": "usage", "input_tokens": in_tokens})
+                    if isinstance(j.get("usage"), dict) and j["usage"]:
+                        # Counted when the step is over: some providers repeat the running total in every chunk.
+                        step_usage = {**(step_usage or {}), **j["usage"]}
+                    dropped = dropped or j.get("kryex_cut") == "provider"
                     for ch in j.get("choices") or []:
                         d = ch.get("delta") or {}
+                        finish = str(ch.get("finish_reason") or finish)
                         rc = d.get("reasoning_content") or d.get("reasoning")
                         if isinstance(rc, str) and rc:
                             if think is None:
@@ -1119,6 +1206,15 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
                     if await run_in_threadpool(_with_db, lambda con: _index.stop_requested(con, uid, cid)):
                         stopped = True
                         break
+            if step_usage:
+                out_tokens += int(step_usage.get("completion_tokens") or 0)
+                ptd = step_usage.get("prompt_tokens_details")
+                ptd = ptd if isinstance(ptd, dict) else {}
+                cache_read += int(ptd.get("cached_tokens") or 0)
+                cache_write += int(ptd.get("cache_write_tokens") or 0)
+                if step_usage.get("prompt_tokens"):
+                    in_tokens = int(step_usage["prompt_tokens"])
+                    yield _ev({"type": "usage", "input_tokens": in_tokens})
             if own_spec:
                 _count_cost(money, own_spec, step_usage)
             if think is not None:
@@ -1132,13 +1228,17 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
             for _, c in sorted(calls.items()):
                 if not c["name"]:
                     continue
+                args, bad = None, ""
+                raw = c["args"].strip()
+                if finish != "length" and raw in ("", "null", "[]", '""'):
+                    raw = "{}"                                 # how some models write "no arguments"
                 try:
-                    args = json.loads(c["args"] or "{}")
-                    if not isinstance(args, dict):
-                        args = {}
+                    args = json.loads(raw)
                 except Exception:
-                    args = {}
-                tcs.append({"id": c["id"] or ("toolu_" + uuid.uuid4().hex[:20]), "name": c["name"], "input": args})
+                    pass
+                if not isinstance(args, dict):
+                    args, bad = {}, (CUT_CALL if finish == "length" else BAD_CALL).format(name=c["name"])
+                tcs.append({"id": c["id"] or ("toolu_" + uuid.uuid4().hex[:20]), "name": c["name"], "input": args, "bad": bad})
             blocks = ([{"type": "text", "text": content}] if content else []) + \
                      [{"type": "tool_use", "id": t["id"], "name": t["name"], "input": t["input"]} for t in tcs]
             live["partial"] = ""
@@ -1147,10 +1247,26 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
                 # with its thinking turned down -- the gateway moves "off" to the lowest level this model really has
                 # (effort_caps.pick) -- and say so in one quiet line, before any "didn't answer".
                 thought_only_retried = True
+                if dropped:                                    # the provider broke off while it still thought: just again
+                    continue
                 effort = "off"
                 rec["thought_only_retry"] = True
                 yield _ev({"type": "notice", "message": THOUGHT_ONLY_NOTE, "effort_lowered": True})
                 continue
+            if not blocks and not stopped and dropped:
+                # The provider failed before it wrote a word (the gateway had already asked it again).
+                rec.update(outcome="error", error="the provider's stream failed before the reply began")
+                e = HTTPException(502, "The model's provider broke off before the reply began. Try again.")
+                e.kryex_status, e.kryex_said = 503, "The provider broke off before the reply began."
+                failure = (await run_in_threadpool(_gw._own_failure_card, e, f"own:{own_spec['key_id']}:{own_spec['model']}",
+                                                   user, own_spec.get("provider") or "")
+                           if own_spec and own_spec.get("key_id") else None)
+                ev = (failure_event(failure) if failure else
+                      (None if own_spec else await run_in_threadpool(_down_event, model_key)) or error_event(e, model_id=app_model))
+                conv["messages"].append(_display_note(ev["type"], ev["message"],
+                                                      **({"_failure": failure} if failure else {"_model_id": app_model})))
+                yield _ev(ev)
+                break
             if not blocks and not stopped:
                 # Nothing came back at all (the model declined, or answered empty): say so, never a blank reply.
                 note = THOUGHT_ONLY_FAILED if thinking else EMPTY_NOTE
@@ -1176,8 +1292,14 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
                 # (like Kryex Code), instead of ending and leaving it unread.
                 if await run_in_threadpool(_with_db, lambda con: _index.steer_pending(con, uid, cid)):
                     continue
+                if finish == "length":
+                    note = DROPPED_NOTE if dropped else LENGTH_NOTE
+                    conv["messages"].append(_display_note("soft_message", note))
+                    rec["cut_off"] = "provider" if dropped else "length"
+                    yield _ev({"type": "notice", "message": note})
                 break
-            sig = json.dumps([(t["name"], t["input"]) for t in tcs], sort_keys=True, ensure_ascii=False)
+            cut_steps = cut_steps + 1 if finish == "length" and any(t["bad"] for t in tcs) else 0
+            sig = json.dumps([(t["name"], t["input"], t["bad"]) for t in tcs], sort_keys=True, ensure_ascii=False)
             repeats = repeats + 1 if sig == last_sig else 0
             last_sig = sig
             results = []
@@ -1186,6 +1308,10 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
                 rec["tools"][name] = rec["tools"].get(name, 0) + 1
                 if stopped:          # Stop was pressed while an earlier call of this step waited: nothing more runs
                     res, is_err, extra_ev = "[Stopped by the person.]", True, None
+                elif t["bad"]:
+                    res, is_err, extra_ev = t["bad"], True, None
+                    yield _ev({"type": "tool_call", "id": t["id"], "name": name, "args": {}, "repo_root": ""})
+                    yield _ev({"type": "tool_result", "tool_id": t["id"], "result": res, "is_error": True})
                 elif repeats >= 2:
                     res, is_err, extra_ev = ("[Not run: this is the third identical call in a row. Stop repeating it; "
                                              "answer with what you have, or try something different.]"), True, None
@@ -1255,6 +1381,13 @@ async def turn(request, user: dict, cid: str, p: dict, own_key: dict | None = No
             conv["messages"].append({"role": "user", "_ts": time.time(), "content": results})
             await run_in_threadpool(_store.save_conv, uid, cid, conv)
             await run_in_threadpool(_with_db, lambda con: _index.renew_lease(con, uid, cid))
+            if not stopped and (cut_steps >= MAX_CUT_STEPS or repeats + 1 >= MAX_SAME_STEPS):
+                # Going round in circles, each round paid for: said in words, and the person decides.
+                note = CUT_STOP if cut_steps >= MAX_CUT_STEPS else LOOP_STOP
+                conv["messages"].append(_display_note("soft_message", note))
+                rec["outcome"] = "cut_off_stopped" if cut_steps >= MAX_CUT_STEPS else "loop_stopped"
+                yield _ev({"type": "notice", "message": note})
+                break
         if (not stopped and rec["outcome"] == "ok" and not mem_saved and user_text and mem_state.get("generate")
                 and "memory" in turn_names and not _memory.refused(user_text)):
             said = " ".join(_text_of(m.get("content")) for m in conv["messages"][turn_from:]

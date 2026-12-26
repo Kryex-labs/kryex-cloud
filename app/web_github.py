@@ -178,6 +178,7 @@ async def broker_user(request: Request) -> dict:
     want = broker_mac(uid, device, int(ts) if fresh else 0, request.method, request.url.path, body)
     if not fresh or not hmac.compare_digest(want, mac.lower()):
         raise HTTPException(401, "Invalid broker signature")
+    request.state.kx_known = True           # whatever this call is answered, it never counts against the shared address
 
     def _status():
         with db() as con:

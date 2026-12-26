@@ -41,7 +41,10 @@ BUILTIN = {
     "anthropic/claude-sonnet-5.5": {"pricing": {"prompt": "0.000002", "completion": "0.00001",
                                                 "input_cache_read": "0.0000001", "input_cache_write": "0.0000025"}},
     "anthropic/claude-haiku-5.5": {"pricing": {"prompt": "0.0000001", "completion": "0.0000005",
-                                               "input_cache_read": "0.00000001", "input_cache_write": "0.000000125"}},
+                                               "input_cache_read": "0.00000001", "input_cache_write": "0.000000125",
+                                               "overrides": [{"min_prompt_tokens": 100000, "prompt": "0.0000005",
+                                                              "completion": "0.0000025", "input_cache_read": "0.00000005",
+                                                              "input_cache_write": "0.000000625"}]}},
     "anthropic/claude-opus-5.5": {"pricing": {"prompt": "0.000004", "completion": "0.00002",
                                               "input_cache_read": "0.0000002", "input_cache_write": "0.000005"}},
 }
@@ -55,6 +58,21 @@ def _table(catalogue: dict | None) -> dict:
         except Exception:
             catalogue = {}
     return {**BUILTIN, **{str(k).lower(): v for k, v in (catalogue or {}).items()}}
+
+
+def _for_length(p: dict, prompt_tokens: int) -> dict:
+    """The rates for a prompt of this length. A model can have a second price list for long prompts (OpenRouter's
+    "overrides"): Claude Haiku 5.5 costs five times as much, on everything, once the whole prompt -- cache reads and
+    writes included -- is over 100,000 tokens."""
+    best, rates = -1, p
+    for o in p.get("overrides") or []:
+        try:
+            least = int(o.get("min_prompt_tokens") or 0)
+        except (AttributeError, TypeError, ValueError):
+            continue
+        if best < least < prompt_tokens:
+            best, rates = least, {**p, **o}
+    return rates
 
 
 def resolve(provider: str, model_id: str, catalogue: dict | None = None, base_url: str = "") -> str | None:
@@ -98,6 +116,10 @@ def calculated(provider: str, model_id: str, usage: dict, catalogue: dict | None
     if not pid:
         return None
     p = (table.get(pid) or {}).get("pricing") or {}
+    try:
+        p = _for_length(p, int(usage.get("prompt_tokens") or 0))
+    except (TypeError, ValueError):
+        return None
     prompt, completion = _num(p.get("prompt")), _num(p.get("completion"))
     if prompt is None or completion is None:
         return None

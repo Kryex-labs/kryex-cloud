@@ -5,6 +5,11 @@ Access & quotas > Free credit). One pot for all of them, so a cheap model simply
 the most Kryex can spend on free use in a day is exactly people x amount. Each call costs what the provider billed
 for it (Hopscotch's and OpenRouter's own figure; the model's list price only when a provider gives none).
 
+The day is the calendar day in UTC: everyone's amount starts again at midnight UTC. Until 2026-12-26 it ran 24 hours
+from each person's first call, so someone who used it up one evening was still refused the whole next morning ("you've
+used today's free usage" -- yesterday's), and each day's start drifted later. A window set to another length than 24
+hours still runs from the first call.
+
   settings(con)                    {daily_usd, hours, models}: the rule (free-users org settings, cached briefly)
   save(con, raw, actor)            staff change it (validated, audited)
   rule_for(con, model_key)         the rule when this model draws from the credit and it is on, else None
@@ -37,9 +42,11 @@ _MODELS = {"at": 0.0, "v": {}}       # model key -> (provider, upstream_model, b
 # A call no price is known for at all (neither the provider nor a list price): charged at this rate rather than
 # nothing, so free use can never go unmetered. $/token.
 FALLBACK_IN, FALLBACK_OUT = 0.5e-6, 2.0e-6
-# An everyday Chat reply (system prompt + some history in, a few paragraphs out), in tokens: what the model list uses
-# to say about how many replies a day's credit buys on each model (gateway.list_models free_credit_replies).
-TYPICAL_REPLY = (6000, 700)
+# An everyday Chat reply, in tokens at the full input price: what the model list uses to say about how many replies a
+# day's credit buys on each model (gateway.list_models free_credit_replies). Set so it gives what people really got in the
+# 30 days to 2026-12-26: a call cost $0.0024 on Haiku and $0.05-0.08 on Sonnet, and everyone who used Sonnet alone was out
+# after 3. (6,000 in, 700 out before: the app promised "about 8 replies a day" on Sonnet.)
+TYPICAL_REPLY = (18000, 1500)
 
 
 def _now():
@@ -81,6 +88,10 @@ def settings(con) -> dict:
         if isinstance(raw, str):
             raw = json.loads(raw)
     except Exception:
+        # One failed read doesn't change the rule: the last one read stays (and is read again on the next call). Before,
+        # free usage read as "off" for 20 seconds and people were held to token limits that aren't theirs.
+        if _SETTINGS["v"] is not None:
+            return _SETTINGS["v"]
         raw = None
     v = clean(raw)
     _SETTINGS.update(at=time.time(), v=v)
@@ -122,12 +133,35 @@ def rule_for(con, model_key: str) -> dict | None:
     return s if s["daily_usd"] > 0 and model_key in s["models"] else None
 
 
+def _day_start(now) -> datetime:
+    """Midnight UTC of `now`'s day (whatever zone `now` is in)."""
+    return now.astimezone(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+
+
+def _daily(hours) -> bool:
+    return int(hours or 24) == 24
+
+
+def _cut(hours, now) -> datetime:
+    """A window that started at or before this moment is over (`window_start <= :cut` in the statements below). A 24-hour
+    window is today's: one that started before midnight UTC is over the moment the day changes."""
+    if _daily(hours):
+        return _day_start(now) - timedelta(microseconds=1)
+    return now - timedelta(hours=int(hours))
+
+
+def _running(start, hours, now) -> bool:
+    """Whether a window that started at `start` still counts (None: no window yet)."""
+    return start is not None and start > _cut(hours, now)
+
+
 def _window(row, hours: int, now) -> tuple:
     """(used, reset_at) for a (window_start, used_usd) row or None: a window that ended reads as zero."""
-    span = timedelta(hours=int(hours or 24))
-    if row and row[0] is not None and now - row[0] < span:
-        return float(row[1] or 0), row[0] + span
-    return 0.0, now + span
+    live = bool(row) and _running(row[0], hours, now)
+    used = float(row[1] or 0) if live else 0.0
+    if _daily(hours):
+        return used, _day_start(now) + timedelta(days=1)
+    return used, (row[0] if live else now) + timedelta(hours=int(hours))
 
 
 def info(used: float, rule: dict, reset_at, extra: float = 0.0, base=None) -> dict:
@@ -155,10 +189,11 @@ def state(con, user_id: str, rule: dict, now=None) -> dict:
         r = con.run("select window_start, used_usd from kryex.user_credit_window where user_id = cast(:u as uuid)", u=user_id)
         ws, used_raw, extra_raw, daily = (r[0][0], r[0][1], 0, None) if r else (None, None, 0, None)
     used, reset_at = _window((ws, used_raw) if ws is not None else None, rule["hours"], now)
-    running = ws is not None and now - ws < timedelta(hours=int(rule["hours"]))
+    running = _running(ws, rule["hours"], now)
     out = info(used, rule, reset_at, extra=float(extra_raw or 0) if running else 0.0,
                base=float(daily) if daily is not None else None)
     out["own_amount"] = daily is not None          # staff set this person's own daily amount
+    out["started_at"] = ws.isoformat() if running and hasattr(ws, "isoformat") else None     # first use this window
     return out
 
 
@@ -167,7 +202,7 @@ def spent(st: dict) -> bool:
     return bool(st) and st["used"] >= st["limit"]
 
 
-def after(st: dict | None, cost) -> dict | None:
+def after(st: dict | None, cost, now=None) -> dict | None:
     """The credit as it stands once this call is paid for (what the app shows when the reply ends)."""
     if not st:
         return st
@@ -176,6 +211,12 @@ def after(st: dict | None, cost) -> dict | None:
     except (TypeError, ValueError):
         c = 0.0
     rule = {"daily_usd": st.get("base", st["limit"]), "hours": st.get("hours", 24)}
+    try:      # the window ended while the call ran (a long reply across midnight UTC): it is the new one's first call
+        now = now or _now()
+        if now >= datetime.fromisoformat(str(st["reset_at"])):
+            return info(c, rule, _window(None, rule["hours"], now)[1])
+    except (TypeError, ValueError):
+        pass
     return info(st["used"] + c, rule, st["reset_at"], extra=st.get("extra", 0.0))
 
 
@@ -186,7 +227,7 @@ def charge(con, user_id: str, usd, rule: dict, now=None) -> None:
     except (TypeError, ValueError):
         c = 0.0
     now = now or _now()
-    args = dict(u=user_id, now=now, c=round(c, 6), cut=now - timedelta(hours=int(rule["hours"])))
+    args = dict(u=user_id, now=now, c=round(c, 6), cut=_cut(rule["hours"], now))
     try:
         con.run("""insert into kryex.user_credit_window (user_id, window_start, used_usd)
                    values (cast(:u as uuid), :now, :c)
@@ -220,7 +261,8 @@ def _usd(v, lo=0.0, hi=MAX_USD) -> float:
 
 def add_extra(con, user_id: str, usd, rule: dict, now=None) -> None:
     """Staff give this person more for the window that is running (one opens now if none is). It ends with the
-    window; the next one is their normal amount again."""
+    window; the next one is their normal amount again. Always enough to let them go on: for someone already past their
+    amount (a last long reply can end well past it) it counts from what they have used, so "Give $0.05 more" is $0.05."""
     x = _usd(usd, 0.01, MAX_USD)
     now = now or _now()
     con.run("""insert into kryex.user_credit_window (user_id, window_start, used_usd, extra_usd)
@@ -231,8 +273,11 @@ def add_extra(con, user_id: str, usd, rule: dict, now=None) -> None:
                  used_usd     = case when kryex.user_credit_window.window_start <= :cut then 0
                                      else kryex.user_credit_window.used_usd end,
                  extra_usd    = case when kryex.user_credit_window.window_start <= :cut then :x
-                                     else kryex.user_credit_window.extra_usd + :x end""",
-            u=user_id, now=now, x=x, cut=now - timedelta(hours=int(rule["hours"])))
+                                     else greatest(kryex.user_credit_window.extra_usd,
+                                                   kryex.user_credit_window.used_usd - coalesce(
+                                                       (select o.daily_usd from kryex.user_credit_override o
+                                                         where o.user_id = cast(:u as uuid)), cast(:base as numeric))) + :x end""",
+            u=user_id, now=now, x=x, cut=_cut(rule["hours"], now), base=float(rule["daily_usd"]))
 
 
 def set_daily(con, user_id: str, usd, actor: str = "") -> None:
@@ -261,11 +306,13 @@ def money(v: float) -> str:
     return f"${v:,.2f}"
 
 
-def blocked_body(st: dict, model_key: str, model_name: str = "") -> dict:
+def blocked_body(st: dict, model_key: str, model_name: str = "", unavailable: bool = False) -> dict:
     """The 429 for a spent credit. `detail` is what every app shows; `code` lets the app offer its own key /
     Connect OpenRouter. No alternatives: every model in the credit shares it. The way forward is the person's own key:
     no refill time in the words (Deepak, 2026-11-26: "don't show the refill to the free users, they should be bringing
-    their key"); `reset_at` stays in the structured fields for Kryex staff tools."""
+    their key"); `reset_at` stays in the structured fields for Kryex staff tools.
+    unavailable: the model asked for is not in the credit but can't answer (its provider refused Kryex or is down), and
+    every model that could stand in for it is in the credit, which is spent (gateway._free_fallback)."""
     # "daily quota exhausted" is how every Kryex Code since 0.2.30 recognises a Kryex limit that waiting can't clear:
     # without it an older app reads the 429 as a provider rate limit and retries it.
     if float(st.get("limit") or 0) <= 0:      # staff set this person's own amount to $0
@@ -274,10 +321,13 @@ def blocked_body(st: dict, model_key: str, model_name: str = "") -> dict:
     else:
         detail = (f"You've used today's free usage (daily quota exhausted: {money(st['limit'])}). "
                   "Add your own key or connect OpenRouter to keep going.")
+    if unavailable:
+        detail = f"{model_name or model_key} isn't available right now. {detail}"
     return {"detail": detail,
             "code": "free_credit_used", "model": model_key, "model_name": model_name or model_key,
             "scope": "credit", "unit": "usd", "used": st["used"], "limit": st["limit"], "left": 0.0,
-            "reset_at": st["reset_at"], "alternatives": [], "actions": ["own_key", "openrouter"]}
+            "reset_at": st["reset_at"], "alternatives": [], "actions": ["own_key", "openrouter"],
+            **({"unavailable": True} if unavailable else {})}
 
 
 def call_cost(provider: str, upstream_model: str, base_url: str, usage: dict) -> float | None:
@@ -306,11 +356,14 @@ def _model_row(con, model_key: str):
     return _MODELS["v"][model_key]
 
 
-def estimate(con, model_key: str, tin: int, tout: int, cached=None, cache_write=None) -> float:
-    """What a call cost when the provider didn't say (the reply was cut off before its usage arrived): list price,
-    else the fallback rate. Never None: free use is always metered."""
+def estimate(con, model_key: str, tin: int, tout: int, cached=None, cache_write=None, cache_write_1h=None) -> float:
+    """What a call cost when the provider didn't say (Anthropic never does; a reply cut off before its usage arrived):
+    list price, else the fallback rate. cache_write_1h: the part of the writes kept for an hour, which costs more (until
+    2026-12-26 it was counted like the rest: 11% too little on Haiku, 20% on Sonnet). Never None: free use is always
+    metered."""
     usage = {"prompt_tokens": int(tin or 0), "completion_tokens": int(tout or 0),
-             "prompt_tokens_details": {"cached_tokens": int(cached or 0), "cache_write_tokens": int(cache_write or 0)}}
+             "prompt_tokens_details": {"cached_tokens": int(cached or 0), "cache_write_tokens": int(cache_write or 0),
+                                       "cache_write_1h_tokens": int(cache_write_1h or 0)}}
     try:
         provider, upstream, base = _model_row(con, model_key)
         c = call_cost(provider, upstream, base, usage)
@@ -331,11 +384,15 @@ def snapshot(con, user_id: str, now=None) -> dict | None:
     st = state(con, user_id, s, now)
     by_model = []
     try:
-        # The call that opens a window is recorded a moment before its charge sets the window's start: a minute's margin.
-        start = datetime.fromisoformat(st["reset_at"]) - timedelta(hours=s["hours"], minutes=1)
-        if st["used"] > 0:
+        if st["used"] > 0 and st.get("started_at"):
+            # The call that opens a window is recorded a moment before its charge sets the window's start: a minute's
+            # margin -- never before midnight, that was yesterday's usage.
+            start = datetime.fromisoformat(st["started_at"]) - timedelta(minutes=1)
+            if _daily(s["hours"]):
+                start = max(start, _day_start(now))
             rows = con.run("""select model, coalesce(sum(cost_usd), 0), count(*) from kryex.gateway_usage
                                where user_id = cast(:u as uuid) and ts >= :s and model = any(:ms)
+                                 and coalesce(client, '') <> 'server'
                                group by model order by 2 desc""", u=user_id, s=start, ms=s["models"])
             by_model = [{"key": k, "usd": round(float(c or 0), 6), "calls": int(n)} for k, c, n in rows]
     except Exception as e:

@@ -507,7 +507,7 @@ def backstop_prompt(st: dict, user_text: str, claimed: bool) -> str:
 
 # ── the daily pass: what was said in passing, once a day, on Kryex's own model ──────────────────────────────────────
 DAILY_ON = os.environ.get("KRYEX_MEMORY_DAILY", "off").strip().lower() == "on"
-DAILY_MODEL = os.environ.get("KRYEX_MEMORY_MODEL", "kryex/qwen-qwen3-coder-480b-a35b-instruct").strip()
+DAILY_MODEL = os.environ.get("KRYEX_MEMORY_MODEL", "kryex/claude-haiku-5-5").strip()
 DAILY_EVERY_S = 20 * 3600            # at most once a day per person (an hourly job spreads people over the day)
 DAILY_LOOKBACK_S = 3 * 86400         # never further back than this (a first pass reads the last day only)
 DAILY_USERS_PER_TICK = 20
@@ -623,6 +623,9 @@ def _daily_mark(con, uid: str, at: float, titles=None) -> None:
     _mutate(con, uid, change)
 
 
+_UNREADABLE: set = set()       # whose last pass gave nothing readable: one more try next hour, then that day is let go
+
+
 def daily_review(uid: str) -> dict:
     """One person's pass. -> {saved: n} | {skipped: why}. Their usage shows it as Kryex's background work."""
     from .. import gateway as _gw
@@ -637,7 +640,7 @@ def daily_review(uid: str) -> dict:
         if not msgs:
             _daily_mark(con, uid, now)
             return {"skipped": "nothing"}
-    text, why = _gw.system_completion(uid, DAILY_MODEL, DAILY_SYSTEM, daily_prompt(st, msgs), 1200)
+    text, why = _gw.system_completion(uid, DAILY_MODEL, DAILY_SYSTEM, daily_prompt(st, msgs), 4000)
     if why:
         if why in ("upstream_error", "upstream_429") or why.startswith("upstream_5"):
             return {"skipped": why}                       # a passing failure: tried again next hour
@@ -646,6 +649,10 @@ def daily_review(uid: str) -> dict:
         return {"skipped": why}
     with _db() as con:
         out = apply_daily(con, uid, text)
+        if not out.get("ok") and uid not in _UNREADABLE:
+            _UNREADABLE.add(uid)
+            return {"skipped": "unreadable"}
+        _UNREADABLE.discard(uid)
         _daily_mark(con, uid, now, out.get("titles") if out.get("ok") else None)
     return {"saved": out.get("changed", 0)} if out.get("ok") else {"skipped": "unreadable"}
 
@@ -670,7 +677,7 @@ def daily_tick() -> dict:
     """The scheduled job (background._jobs "chat-memory-daily", hourly): a batch of people, within a time budget."""
     if not (ENABLED and DAILY_ON):
         return {"skipped": "daily memory off"}
-    t0, out = time.time(), {"people": 0, "saved": 0, "skipped": {}}
+    t0, out, down = time.time(), {"people": 0, "saved": 0, "skipped": {}}, 0
     with _db() as con:
         uids = daily_candidates(con, DAILY_USERS_PER_TICK)
     for uid in uids:
@@ -685,6 +692,9 @@ def daily_tick() -> dict:
         out["saved"] += int(r.get("saved") or 0)
         if r.get("skipped"):
             out["skipped"][r["skipped"]] = out["skipped"].get(r["skipped"], 0) + 1
+        down = down + 1 if str(r.get("skipped") or "").startswith("upstream") else 0
+        if down >= 2:
+            break                       # the model's provider is down: the rest wait for the next hour's run
     return out
 
 

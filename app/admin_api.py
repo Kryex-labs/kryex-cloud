@@ -27,6 +27,7 @@ Upstream api_key material is NEVER returned — masked to last 4 chars.
 """
 import json
 import hmac
+import logging
 import os
 from datetime import date, datetime, timedelta
 
@@ -40,6 +41,8 @@ from . import quota as quota_mod
 from . import notify
 from . import policy as _model_policy
 from . import crypto_vault as _vault
+
+log = logging.getLogger("kryex.admin")
 
 router = APIRouter(prefix="/admin")
 
@@ -1898,6 +1901,16 @@ def upsert_model(body: ModelBody, admin: dict = Depends(admin_auth)):
         return _save_model(con, _caller_org(con, admin), body, admin)
 
 
+def _models_changed(con, oid: str) -> None:
+    """Everyone in the model's org hears that their model list changed: open apps re-read it on the manifest push instead
+    of keeping a model that is gone until their next refresh. Never raises."""
+    try:
+        _model_policy.bump_manifests(con, [r[0] for r in con.run(
+            f"select p.user_id::text from kryex.profiles p where {_ORG_SCOPE}", **_org_args(oid))])
+    except Exception as e:
+        log.warning("model change not pushed to org %s: %s", oid, e)
+
+
 class ToggleBody(BaseModel):
     key: str
     enabled: bool | None = None
@@ -1921,6 +1934,7 @@ def toggle_model(body: ToggleBody, admin: dict = Depends(admin_auth)):
         _model_policy.audit_event(
             con, "admin", get_current_admin_email(admin), "model.access_changed",
             {"key": body.key, "enabled": row[0][0], "open_to_all": row[0][1]}, org_id=oid)
+        _models_changed(con, oid)
     return {"ok": True, "enabled": row[0][0], "open_to_all": row[0][1],
             "access": "org" if row[0][1] else "selected"}
 
@@ -1941,6 +1955,7 @@ def delete_model(body: KeyBody, admin: dict = Depends(admin_auth)):
         _model_policy.audit_event(
             con, "admin", get_current_admin_email(admin), "model.deleted",
             {"key": body.key, "provider": row[2], "model_id": row[5], "grants_removed": int(n)}, org_id=oid)
+        _models_changed(con, oid)
     return {"ok": True, "grants_removed": int(n)}
 
 
